@@ -14,6 +14,7 @@ import { syncCopies } from './discord-copy.ts'
 import { extraFeatures } from './extras.ts'
 import { ALIVE_MOST, hubJson, hubSender, transient } from './hub-sender.ts'
 import { activityProducer } from './hub-activity.ts'
+import { PLAN_FEATURE } from './first-plan.ts'
 import { ASKS_FEATURE } from './hub-asks.ts'
 import { BACKGROUND_FEATURE } from './thread-background.ts'
 import { machineNode, nodeForHello } from './machine-node.ts'
@@ -230,7 +231,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     const node = await nodeForHello()
     const chats = await channelChats()
     if (!chats) return false
-    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...extraFeatures()] , ...(node && { node }), chats })
+    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...extraFeatures()] , ...(node && { node }), chats })
     if (!response || transient(response.status)) return false
     if (!response.ok) {
       if (response.status !== 404) return false

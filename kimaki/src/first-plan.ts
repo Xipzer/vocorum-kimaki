@@ -9,6 +9,8 @@ import { switchModel } from './sessions.ts'
 
 const logger = createLogger('PLAN')
 
+export const PLAN_FEATURE = 'first-plan-goes-on'
+
 const FAMILIES = ['claude-sonnet', 'gpt-sol', 'gemini', 'grok', 'glm', 'kimi-pro', 'kimi', 'deepseek-pro', 'deepseek-flash', 'minimax-m']
 const SPECIAL = /healthcare|fast|speed|lite|flash|mini|nano|image|video|audio|live|embed|preview|:free|latest/i
 
@@ -32,6 +34,7 @@ export function firstPlan(bot: Bot): Promise<unknown> {
 }
 
 async function take(bot: Bot) {
+  await withoutPlan.lookAgain(bot)
   const directory = withoutPlan.directory()
   if (!directory) return
   const location = { directory }
@@ -62,10 +65,23 @@ async function take(bot: Bot) {
       logger.warn(`model of ${view.sessionId}`, switched)
       continue
     }
-    const now = bot.store.getState().threads[threadId]
-    const failure = now?.waiting ?? (now?.turn ? null : now?.failure)
-    if (!now || !failure || Date.now() - parseInt(failure.attempt, 36) > DAY_MS) continue
-    const went = await carryOn(bot, { sessionId: view.sessionId, failure, waiting: failure === now.waiting, by: 'the new sign-in', model: `${model.providerID}/${model.id}` })
-    if (went instanceof Error) logger.warn(`resume of ${view.sessionId}`, went)
+    afterFailure(bot, { threadId, sessionId: view.sessionId, model: `${model.providerID}/${model.id}` })
   }
+}
+
+function afterFailure(bot: Bot, { threadId, sessionId, model }: { threadId: string; sessionId: string; model: string }) {
+  let off = () => {}
+  const look = () => {
+    const now = bot.store.getState().threads[threadId]
+    if (now?.sessionId === sessionId && now.turn && !now.waiting) return false
+    off()
+    const failure = now?.sessionId === sessionId ? (now.waiting ?? now.failure) : null
+    if (!now || !failure || Date.now() - parseInt(failure.attempt, 36) > DAY_MS) return true
+    if (failure.model && !failure.model.startsWith(`${FREE_PROVIDER}/`)) return true
+    void carryOn(bot, { sessionId, failure, waiting: failure === now.waiting, by: 'the new sign-in', model }).then((went) => {
+      if (went instanceof Error) logger.warn(`resume of ${sessionId}`, went)
+    })
+    return true
+  }
+  if (!look()) off = bot.store.subscribe(() => void look())
 }
