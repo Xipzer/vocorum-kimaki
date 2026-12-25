@@ -171,6 +171,65 @@ export const session_sleeps = s.sqliteTable('session_sleeps', {
   s.index('session_sleeps_status_wake_at_idx').on(table.status, table.wake_at),
 ])
 
+export const session_links = s.sqliteTable('session_links', {
+  session_id: s.text('session_id').notNull(),
+  linked_session_id: s.text('linked_session_id').notNull(),
+  source: s.text('source', { enum: ['send', 'parent', 'mention', 'manual', 'remote'] }).notNull(),
+  created_at: datetime('created_at').default(orm.sql`CURRENT_TIMESTAMP`),
+  last_contact_at: datetime('last_contact_at').default(orm.sql`CURRENT_TIMESTAMP`),
+  linked_thread_id: s.text('linked_thread_id'),
+  linked_machine: s.text('linked_machine'),
+  linked_title: s.text('linked_title'),
+}, (table) => [
+  s.primaryKey({ columns: [table.session_id, table.linked_session_id] }),
+  s.index('session_links_session_id_last_contact_at_idx').on(table.session_id, table.last_contact_at),
+])
+
+export const workspace_boards = s.sqliteTable('workspace_boards', {
+  thread_id: s.text().primaryKey().notNull(), session_id: s.text().notNull(),
+  version: s.integer().notNull(), digest: s.text(), message_id: s.text(), attachment_id: s.text(), applied: s.integer().notNull(),
+  create_nonce: s.text(), create_version: s.integer(),
+  title: s.text(), body: s.text(), bound_file: s.text(), bound_root: s.text(),
+  with_todos: s.integer({ mode: 'boolean' }).notNull(), steps: s.text(), todo_at: s.integer().notNull(),
+  with_changes: s.integer({ mode: 'boolean' }).notNull().default(false), changes: s.text(),
+  with_tests: s.integer({ mode: 'boolean' }).notNull().default(false), tests: s.text(),
+})
+
+export const asks = s.sqliteTable('asks', {
+  session_id: s.text('session_id').notNull(),
+  n: s.integer('n').notNull(),
+  part_of: s.integer('part_of'),
+  source: s.text('source').notNull(),
+  thread_id: s.text('thread_id').notNull(),
+  words: s.text('words'),
+  length: s.integer('length').notNull(),
+  state: s.text('state').notNull(),
+  note: s.text('note'),
+  created_at: datetime('created_at').notNull(),
+  updated_at: datetime('updated_at').notNull(),
+}, (table) => [
+  s.primaryKey({ columns: [table.session_id, table.n] }),
+  s.index('asks_source_idx').on(table.source),
+])
+
+export const askers = s.sqliteTable('askers', {
+  session_id: s.text('session_id').notNull(),
+  message_id: s.text('message_id').notNull(),
+  thread_id: s.text('thread_id').notNull(),
+  user_id: s.text('user_id'),
+  username: s.text('username'),
+  source: s.text('source').notNull(),
+  from_session: s.text('from_session'),
+  at: datetime('at').notNull(),
+  read_at: datetime('read_at'),
+  writers: s.text('writers'),
+  rights: s.text('rights'),
+  passes: s.text('passes'),
+}, (table) => [
+  s.primaryKey({ columns: [table.session_id, table.message_id] }),
+  s.index('askers_at_idx').on(table.at),
+])
+
 // `. btw` forks: they answer in the conversation they were asked in (a thread, or a
 // coordinator channel), not in a thread of their own. thread_id: that conversation.
 export const btw_sessions = s.sqliteTable('btw_sessions', {

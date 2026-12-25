@@ -6,6 +6,8 @@
 // Any new input in the thread cancels the sleep (prompt.ts dispatch).
 
 import crypto from 'node:crypto'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import * as orm from 'drizzle-orm'
 import dedent from 'string-dedent'
 
@@ -14,6 +16,8 @@ import { parseDuration } from './duration.ts'
 import { ConfigError, DbError } from './errors.ts'
 import { asSubtext } from './format-parts.ts'
 import { createLogger } from './logger.ts'
+import { choiceKind, type Claim } from './mirror-choice.ts'
+import { askPeers } from './mirror.ts'
 import { prompt } from './prompt.ts'
 import * as schema from './schema.ts'
 import { turnTexted } from './thread-reducer.ts'
@@ -101,16 +105,48 @@ function sleepRow(sessionId: string, deliveryId: string) {
 
 // New input supersedes a pending sleep of the session (prompt.ts dispatch, /abort).
 export async function cancelSleep(bot: Bot, sessionId: string): Promise<void> {
+  await cancelOwnSleep(bot, sessionId)
+  for (const dir of bot.peerDataDirs) {
+    const file = path.join(dir, 'kimaki.db')
+    const kept = onPeerDb(file, true, (db) => db.prepare("SELECT delivery_id FROM session_sleeps WHERE session_id = ? AND status = 'planned'").get(sessionId))
+    const id = kept && String(kept['delivery_id'])
+    if (!id || (await askPeers<Claim>({ peerDataDirs: [dir] }, 'choice.claim', { kind: 'sleep', sessionId, id, label: 'Cancelled' }, 3_000))) continue
+    onPeerDb(file, false, (db) => db.prepare("UPDATE session_sleeps SET status = 'cancelled' WHERE session_id = ? AND delivery_id = ? AND status = 'planned'").run(sessionId, id))
+  }
+}
+
+function onPeerDb<T>(file: string, readOnly: boolean, use: (db: DatabaseSync) => T): T | undefined {
+  try {
+    const db = new DatabaseSync(file, { readOnly, timeout: 1_000 })
+    try { return use(db) } finally { db.close() }
+  } catch (error) {
+    logger.warn('the sleeps of the other chat could not be read or changed', error)
+  }
+}
+
+export async function plannedWake(bot: Bot, sessionId: string): Promise<number | null> {
+  const own = await bot.db.query.session_sleeps.findFirst({ where: { session_id: sessionId, status: 'planned' } }).catch(() => undefined)
+  const at = own?.wake_at.getTime() ?? bot.peerDataDirs.map((dir) => onPeerDb(path.join(dir, 'kimaki.db'), true, (db) => db.prepare("SELECT wake_at FROM session_sleeps WHERE session_id = ? AND status = 'planned'").get(sessionId))).map((row) => row && Date.parse(String(row['wake_at']))).find(Boolean)
+  return at && Number.isFinite(at) ? at : null
+}
+
+choiceKind('sleep', async (bot, { sessionId, id, label }) => {
+  if (sessionId) await cancelOwnSleep(bot, sessionId, id)
+  return { chosen: true, label }
+})
+
+async function cancelOwnSleep(bot: Bot, sessionId: string, deliveryId?: string): Promise<void> {
   const cancelled = await bot.features.withSleepLock({
     sessionId,
     run: () =>
       bot.db.update(schema.session_sleeps).set({ status: 'cancelled' })
-        .where(orm.and(orm.eq(schema.session_sleeps.session_id, sessionId), orm.eq(schema.session_sleeps.status, 'planned')))
+        .where(deliveryId ? sleepRow(sessionId, deliveryId) : orm.and(orm.eq(schema.session_sleeps.session_id, sessionId), orm.eq(schema.session_sleeps.status, 'planned')))
         .returning({ sessionId: schema.session_sleeps.session_id })
         .catch((cause) => new DbError({ operation: 'cancel sleep', cause })),
   })
   if (cancelled instanceof Error) return logger.warn(cancelled)
   if (cancelled.length > 0) logger.log(`sleep of session ${sessionId} cancelled by new input`)
+  if (cancelled.length > 0) bot.features.queues.sleepChanged()
 }
 
 // `kimaki sleep`. One planned sleep per session; a new one replaces the old (new delivery ID).
@@ -147,7 +183,8 @@ export async function createSleep(
   if (saved instanceof Error) return saved
   bot.eventLoop.dispatch(threadId, { type: 'kimaki.sleep' })
   logger.log(`session ${root} sleeps until ${new Date(wakeAt).toISOString()}`)
-  const texted = turnTexted(bot.store.getState().threads[threadId])
+  bot.features.queues.sleepChanged()
+  const texted = turnTexted(bot.store.getState().threads[threadId] ?? bot.eventLoop.listenedView(threadId))
   return { sessionId: root, threadId, wakeAt: new Date(wakeAt).toISOString(), output: sleepOutput({ wakeAt, reason: why, texted }) }
 }
 
@@ -217,7 +254,7 @@ async function wake(bot: Bot, row: SleepRow): Promise<Error | void> {
         messageId: deliveryId,
         id: `msg_sleep_${deliveryId}`,
         // The session asked for this wake itself.
-        sender: { sessionId },
+        sender: { sessionId, kind: 'wake' },
       })
     })()
     if (!(sent instanceof Error)) return settle('consumed')

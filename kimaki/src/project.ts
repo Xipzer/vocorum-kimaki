@@ -15,11 +15,12 @@ import * as orm from 'drizzle-orm'
 
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError, DiscordError } from './errors.ts'
+import { singleCreates } from './single-create.ts'
 import * as schema from './schema.ts'
 
 // Typed Discord REST calls (the discord.js REST client returns unknown).
 export function createApi({ token, restUrl }: { token: string; restUrl?: string | null }): API {
-  return new API(new REST({ version: '10', ...(restUrl && { api: restUrl }) }).setToken(token))
+  return new API(singleCreates(new REST({ version: '10', ...(restUrl && { api: restUrl }) }).setToken(token)))
 }
 
 // Discord channel names: lowercase, [a-z0-9-], max 100 chars.
@@ -86,8 +87,20 @@ async function ensureCategory({
     .catch((e) => new DbError({ operation: 'read guild_categories', cause: e }))
   if (stored instanceof Error) return stored
   const categories = channels.filter((channel) => channel.type === ChannelType.GuildCategory)
+  const mapped = await db.query.channel_directories
+    .findMany({ where: { guild_id: guildId, channel_type: 'text' } })
+    .catch((e) => new DbError({ operation: 'read channel_directories', cause: e }))
+  if (mapped instanceof Error) return mapped
+  const ours = new Set(mapped.map((row) => row.channel_id))
+  const holding = new Map<string, number>()
+  for (const channel of channels) {
+    const parent = 'parent_id' in channel ? channel.parent_id : null
+    if (ours.has(channel.id) && parent) holding.set(parent, (holding.get(parent) ?? 0) + 1)
+  }
+  const usual = [...holding].sort((a, b) => b[1] - a[1]).find(([id]) => categories.some((channel) => channel.id === id))?.[0]
   const existing =
     categories.find((channel) => channel.id === stored?.category_id) ??
+    categories.find((channel) => channel.id === usual) ??
     categories.find((channel) => channel.name === name)
   const categoryId = await (async () => {
     if (existing) return existing.id
@@ -174,7 +187,7 @@ export async function replaceProjectChannel({
 }
 
 // Tables keyed by a project channel ID.
-const CHANNEL_SETTINGS = [
+export const CHANNEL_SETTINGS = [
   schema.channel_models,
   schema.channel_agents,
   schema.channel_worktrees,

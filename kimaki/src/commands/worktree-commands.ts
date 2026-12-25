@@ -134,10 +134,10 @@ async function listMessage(bot: Bot, { channelId, requestedPage = 0 }: { channel
     ...entries.map((tree, index) => `${index + 1}. \`${tree.branch ?? 'detached HEAD'}\`\n   \`${tree.directory.slice(0, 200)}\`${tree.locked ? ' (locked)' : ''}`),
   ]
   if (!entries.length) lines.push('No linked worktrees. Create one with /new-worktree.')
-  const button = ({ customId, label, disabled = false }: { customId: string; label: string; disabled?: boolean }) =>
-    ({ type: ComponentType.Button as const, style: ButtonStyle.Secondary, custom_id: customId, label, disabled })
+  const button = ({ customId, label, disabled = false, style = ButtonStyle.Secondary }: { customId: string; label: string; disabled?: boolean; style?: ButtonStyle.Secondary | ButtonStyle.Danger }) =>
+    ({ type: ComponentType.Button as const, style, custom_id: customId, label, disabled })
   const deletes = entries.map((tree, index) =>
-    button({ customId: `${REMOVE_PREFIX}${identity(tree)}`, label: `Delete ${index + 1}`, disabled: tree.locked || tree.prunable }),
+    button({ customId: `${REMOVE_PREFIX}${identity(tree)}`, label: `Delete ${index + 1}`, style: ButtonStyle.Danger, disabled: tree.locked || tree.prunable }),
   )
   const controls = [
     button({ customId: `${TOGGLE_PREFIX}${result.enabled ? 'off' : 'on'}`, label: result.enabled ? 'Disable auto-worktrees' : 'Enable auto-worktrees' }),

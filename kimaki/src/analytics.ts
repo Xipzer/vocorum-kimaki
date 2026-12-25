@@ -24,6 +24,7 @@ import path from 'node:path'
 import { flush, initStrada, track } from '@strada.sh/sdk'
 import * as errore from 'errore'
 
+import { ANALYTICS } from './edition.ts'
 import { ConfigError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import type { V2Event } from './opencode-server.ts'
@@ -201,7 +202,7 @@ export function createAnalytics({
 }): Analytics {
   const disabledByEnv = ['0', 'false'].includes(process.env['KIMAKI_STRADA_ENABLED'] ?? '')
   const underTest = process.env['KIMAKI_VITEST'] === '1' && !endpoint
-  if (!enabled || disabledByEnv || underTest) return disabledAnalytics
+  if (!ANALYTICS || !enabled || disabledByEnv || underTest) return disabledAnalytics
   const installId = readInstallId(dataDir)
   if (installId instanceof Error) {
     logger.warn(`analytics off`, installId)

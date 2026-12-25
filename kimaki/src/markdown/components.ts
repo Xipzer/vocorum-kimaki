@@ -97,6 +97,6 @@ export function segmentPayloads(segments: Segment[]): DiscordPayload[] {
 }
 
 // Model markdown -> Discord messages, in order.
-export function markdownPayloads(markdown: string): DiscordPayload[] {
-  return segmentPayloads(renderMarkdown(markdown))
+export function markdownPayloads(markdown: string, limit?: number): DiscordPayload[] {
+  return segmentPayloads(renderMarkdown(markdown, limit === undefined ? {} : { limit }))
 }

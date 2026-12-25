@@ -21,6 +21,7 @@ import { ConfigError, DbError, OpenCodeError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import { localTimestamp } from './system-prompt.ts'
 import type { ThreadEvent } from './thread-reducer.ts'
+import { openWorkspaceSteps } from './workspace-steps.ts'
 
 const logger = createLogger('EVENTS')
 
@@ -48,7 +49,9 @@ function truncateStrings(_key: string, value: unknown): unknown {
   return `${value.slice(0, MAX_STRING)}… [${value.length - MAX_STRING} chars truncated]`
 }
 
-export function createEventRecorder({ dataDir }: { dataDir: string }) {
+export function createEventRecorder({ dataDir, workspace = false }: { dataDir: string; workspace?: boolean }) {
+  let steps: ReturnType<typeof openWorkspaceSteps> | null = null
+  let retryAfter = 0
   const streams = new Map<string, { stream: fs.WriteStream; bytes: number }>()
   const created = { dir: false }
 
@@ -72,14 +75,24 @@ export function createEventRecorder({ dataDir }: { dataDir: string }) {
   }
 
   return {
-    record(threadId: string, event: ThreadEvent): void {
+    record(threadId: string, event: ThreadEvent, root?: string, belongs = false): void {
       if (SKIPPED_TYPES.has(event.type)) return
+      if (workspace && root && belongs && Date.now() >= retryAfter) {
+        try {
+          steps ??= openWorkspaceSteps(dataDir)
+          steps.record(threadId, root, event, belongs)
+        } catch (cause) {
+          retryAfter = Date.now() + 5_000
+          logger.warn('Cannot record Workspace steps; retaining the regular event journal', cause)
+        }
+      }
       const entry = open(threadId)
       const line = `${JSON.stringify({ at: Date.now(), event }, truncateStrings)}\n`
       entry.bytes += Buffer.byteLength(line)
       entry.stream.write(line)
     },
     async close(): Promise<void> {
+      steps?.close()
       await Promise.all(
         [...streams.values()].map(({ stream }) => new Promise<void>((resolve) => stream.end(() => resolve()))),
       )
@@ -114,7 +127,7 @@ type Session = Awaited<ReturnType<OpenCodeClient['session']['get']>>
 // Long enough for most edits, commands and subagent prompts; huge writes stay short.
 const TOOL_INPUT_LIMIT = 5000
 
-function renderMessage(message: Message, options: { thinking?: boolean; verbose?: boolean }): string {
+export function renderMessage(message: Message, options: { thinking?: boolean; verbose?: boolean }): string {
   const time = new Date(message.time.created).toISOString()
   if (message.type === 'user' || message.type === 'synthetic' || message.type === 'system') return `## ${message.type} ${time}\n\n${message.text}`
   if (message.type === 'compaction' && message.status !== 'failed') return `## compaction ${time}\n\n${message.summary}`
@@ -172,7 +185,7 @@ export function sessionUsage(messages: readonly Message[]): SessionUsage | null 
   return { contextTokens, runMs: start ? endedAt - start.time.created : null, endedAt, model }
 }
 
-function usageLine(usage: SessionUsage | null, now: number): string {
+export function usageLine(usage: SessionUsage | null, now: number): string {
   if (!usage) return ''
   const run = usage.runMs === null ? '' : `, last run took ${formatDuration(usage.runMs)}`
   return `\n\ncontext: ${formatTokens(usage.contextTokens)} tokens${run}, last active ${formatDuration(now - usage.endedAt)} ago (${localTimestamp(usage.endedAt)})`
@@ -244,6 +257,8 @@ function uploadedMedia(part: MessagePart): string[] {
     .flatMap((line) => [...line.matchAll(UPLOAD_URL)].map((match) => match[1]!))
 }
 
+export const uploadsOf = (run: readonly Message[]) => mediaBlock(run.flatMap((message) => (message.type === 'assistant' ? message.content.flatMap(uploadedMedia) : [])))
+
 function mediaBlock(urls: readonly string[]): string {
   return urls.length === 0 ? '' : `Media uploaded to Discord:\n${urls.map((url) => `- ${url}`).join('\n')}`
 }
@@ -256,7 +271,7 @@ function renderAnswers({ session, messages, usage = '' }: { session: Pick<Sessio
   const flush = () => {
     const answer = finalAnswer(turn)
     const last = turn.findLast((message) => message.type === 'assistant')
-    const media = mediaBlock(turn.flatMap((message) => (message.type === 'assistant' ? message.content.flatMap(uploadedMedia) : [])))
+    const media = uploadsOf(turn)
     if (answer && last?.type === 'assistant') blocks.push(`## assistant ${new Date(last.time.created).toISOString()} (${last.agent}, ${last.model.providerID}/${last.model.id})\n\n${answer}${media && `\n\n${media}`}`)
     turn = []
   }
@@ -293,7 +308,7 @@ export async function readSessionMarkdown({
 }): Promise<OpenCodeError | string> {
   const [session, messages] = await Promise.all([
     client.session.get({ sessionID: sessionId }).catch((e) => new OpenCodeError({ operation: 'session.get', cause: e })),
-    allMessages({ client, sessionId }),
+    allMessages({ client, sessionId, outputs: verbose }),
   ])
   if (session instanceof Error) return session
   if (messages instanceof Error) return messages
@@ -315,6 +330,19 @@ export function transcriptsDir({ dataDir }: { dataDir: string }): string {
   return path.join(dataDir, 'transcripts')
 }
 
+import { createHash } from 'node:crypto'
+const tails = new Map<string,{stamp:string; heading:string; anchor:string}>()
+const anchor = (m:Message) => createHash('sha256').update(m.id).update(renderMessage(m,{thinking:true})).digest('hex')
+async function stamp(file:string) {
+  const s = await fs.promises.stat(file)
+  return `${s.ino}:${s.size}:${s.ctimeMs}`
+}
+async function rememberTail(file:string, heading:string, message:Message | undefined) {
+  if (!message) return
+  tails.set(file,{stamp:await stamp(file),heading,anchor:anchor(message)})
+  if (tails.size > 500) tails.delete(tails.keys().next().value!)
+}
+
 export async function writeTranscript({ client, dataDir, session }: { client: OpenCodeClient; dataDir: string; session: Pick<Session, 'id' | 'title' | 'location'> & { time: Pick<Session['time'], 'updated'> } }): Promise<OpenCodeError | ConfigError | void> {
   const messages = await allMessages({ client, sessionId: session.id })
   if (messages instanceof Error) return messages
@@ -326,16 +354,51 @@ export async function writeTranscript({ client, dataDir, session }: { client: Op
     await fs.promises.writeFile(temp, `${renderSession({ session, messages, thinking: true })}\n`, { mode: 0o600 })
     await fs.promises.utimes(temp, session.time.updated / 1000, session.time.updated / 1000)
     await fs.promises.rename(temp, file)
+    await rememberTail(file, renderSession({session,messages:[]}), messages.at(-1))
   })().catch((cause) => new ConfigError({ reason: `Cannot write ${file}`, cause }))
   if (written instanceof Error) await fs.promises.rm(temp, { force: true }).catch((error) => logger.warn(`cannot remove ${temp}`, error))
   return written
 }
 
-// The bot calls this when a run ends, so transcripts of new sessions appear on their own.
+async function messagesSince({ client, sessionId, last }: { client: OpenCodeClient; sessionId: string; last: string }): Promise<Message[] | null> {
+  const fresh: Message[] = []
+  let cursor: string | undefined
+  for (let pages = 0; pages < 20; pages++) {
+    const page = await client.message.list({ sessionID: sessionId, limit: PAGE_MESSAGES, ...(cursor ? { cursor } : { order: 'desc' as const }) }).catch(() => null)
+    if (!page) return null
+    for (const message of page.data) {
+      if (anchor(message) === last) return fresh.some((m) => m.type === 'compaction' && m.status !== 'completed' && m.status !== 'failed') ? null : fresh.reverse()
+      fresh.push(slim(message))
+    }
+    if (!page.cursor.next) return null
+    cursor = page.cursor.next
+  }
+  return null
+}
+
+const syncing = new Map<string,Promise<unknown>>()
 export async function syncSessionTranscript({ client, dataDir, sessionId }: { client: OpenCodeClient; dataDir: string; sessionId: string }): Promise<OpenCodeError | ConfigError | void> {
+  const file = path.join(transcriptsDir({dataDir}), `${sessionId}.md`)
+  const work = (syncing.get(file) ?? Promise.resolve()).then(async () => {
   const session = await client.session.get({ sessionID: sessionId }).catch((cause) => new OpenCodeError({ operation: 'session.get', cause }))
   if (session instanceof Error) return session
+  const prior = tails.get(file)
+  if (prior && prior.heading === renderSession({session,messages:[]})) {
+    const fresh = await messagesSince({ client, sessionId, last: prior.anchor })
+    if (fresh && prior.stamp === await stamp(file).catch(()=>null)) {
+      try {
+        if (fresh.length) await fs.promises.appendFile(file, fresh.map(m=>`\n${renderMessage(m,{thinking:true})}\n`).join(''), {flush:true})
+        await fs.promises.utimes(file, session.time.updated/1000, session.time.updated/1000)
+        if (fresh.length) await rememberTail(file, prior.heading, fresh.at(-1))
+        else tails.set(file, {...prior, stamp: await stamp(file)})
+        return
+      } catch { tails.delete(file) }
+    }
+  }
   return writeTranscript({ client, dataDir, session })
+  })
+  syncing.set(file, work)
+  try { return await work } finally { if (syncing.get(file) === work) syncing.delete(file) }
 }
 
 export type SyncResult = { written: number; skipped: number; failed: number }
@@ -403,11 +466,27 @@ export async function collectPages<T>({
   return items
 }
 
-// Oldest first. A cursor must not be combined with `order`.
-export function allMessages({ client, sessionId, type }: { client: OpenCodeClient; sessionId: string; type?: 'user' }) {
+const PAGE_MESSAGES = 50
+
+function slim(message: Message): Message {
+  if (message.type !== 'assistant') return message
+  return {
+    ...message,
+    content: message.content.map((part) => {
+      if (part.type !== 'tool' || part.state.status !== 'completed') return part
+      const uploads = part.state.content.flatMap((item) => (item.type === 'text' && item.text.includes(UPLOAD_RESULT_PREFIX) ? item.text.split('\n').filter((line) => line.startsWith(UPLOAD_RESULT_PREFIX)) : []))
+      return { ...part, state: { status: part.state.status, input: part.state.input, content: [{ type: 'text', text: uploads.join('\n') }] } }
+    }),
+  }
+}
+
+export function allMessages({ client, sessionId, type, outputs }: { client: OpenCodeClient; sessionId: string; type?: 'user'; outputs?: boolean }) {
   return collectPages({
     operation: 'message.list',
-    page: (cursor) => client.message.list({ sessionID: sessionId, limit: 200, ...(type && { type }), ...(cursor ? { cursor } : { order: 'asc' as const }) }),
+    page: async (cursor) => {
+      const page = await client.message.list({ sessionID: sessionId, limit: PAGE_MESSAGES, ...(type && { type }), ...(cursor ? { cursor } : { order: 'asc' as const }) })
+      return outputs ? page : { data: page.data.map(slim), cursor: page.cursor }
+    },
   })
 }
 

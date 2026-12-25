@@ -5,13 +5,14 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import dedent from 'string-dedent'
 import { wrapJsonSchema, type Goke } from 'goke'
 
 import { distCliEntry, removeAutostartScript, stableNodePath, writeAutostartScript } from '../autostart.ts'
-import { parseDisabledPromptSections, parseDisabledSkills, PROMPT_SECTIONS } from '../builtin-skills.ts'
+import { BUILTIN_SKILL_IDS, parseDisabledPromptSections, parseDisabledSkills, PROMPT_SECTIONS } from '../builtin-skills.ts'
 import { callBot, DEFAULT_LOCK_PORT, RESTART_EXIT_CODE, startLockServer } from '../lock-server.ts'
 import { parseDuration } from '../duration.ts'
 import { createLogger, setLogFile } from '../logger.ts'
@@ -79,6 +80,8 @@ async function supervise(): Promise<never> {
   }
 }
 
+export const coordinatorAsked = (options: { coordinator?: boolean | undefined }) => 'coordinator' in options && options.coordinator !== false
+
 // `kimaki` with no subcommand.
 export function registerStartCommand(cli: Goke) {
   cli.command('', 'Start the bot. Runs onboarding on first start')
@@ -87,15 +90,17 @@ export function registerStartCommand(cli: Goke) {
     .option('--gateway', 'Use the shared Kimaki bot, no Discord app needed')
     .option('--gateway-callback-url <url>', 'Redirect here after the gateway install (appends ?guild_id=<id>)')
     .option('--install-url', 'Print the install URL and exit (non-interactive onboarding)')
+    .option('--peer-data-dir <dir>', 'Fork: data dir of another Kimaki on this machine serving the same sessions on another chat (Discord and a Vocorum hub); comma-separated for several')
     .option('--machine-name <name>', 'Name in this machine\'s category "Kimaki <name>" (default: hostname)')
     .option('--restart-onboarding', 'Choose credentials again')
+    .option('--default-channel <id>', 'Existing text channel the default project answers in (no channel or category of its own is made)')
     .option('--worktrees', 'Use a fresh Git worktree for new sessions unless the channel overrides it')
     .option('--allow-all-users', 'Every server member can use the bot (role "no-kimaki" still denies; provider login stays admin-only)')
     .option('--voice <name>', 'Voice of voice calls, saved for later starts (e.g. cove, juniper, sol). "default" resets it')
-    .option('--disable-skills <list>', 'Built-in Kimaki skills to turn off: "all" or a comma separated list (kimaki-debug,kimaki-tunnel)')
+    .option('--disable-skills <list>', `Built-in Kimaki skills to turn off: "all" or a comma separated list (${BUILTIN_SKILL_IDS.join(',')})`)
     .option('--disable-prompt <section>', wrapJsonSchema<string[]>({ type: 'array', items: { type: 'string' }, description: `System prompt section to remove from new sessions (repeatable): ${PROMPT_SECTIONS.join(', ')}` }))
     .option('--no-analytics', 'Disable anonymous usage analytics (same as KIMAKI_STRADA_ENABLED=0)')
-    .option('--coordinator [enabled]', wrapJsonSchema<boolean>({ type: 'boolean', default: true, description: 'Channel messages go to one long coordinator session that starts threads for the work. "false" turns it off (/toggle-coordinator sets one channel)' }))
+    .option('--coordinator [enabled]', wrapJsonSchema<boolean>({ type: 'boolean', description: 'Fork: off unless asked for. Channel messages go to one long coordinator session that starts threads for the work (/toggle-coordinator sets one channel)' }))
     .option('--sort-channels', 'Sort the channels of this machine\'s category by the last user message or interaction, latest first')
     .option('--no-autostart', 'Do not open a terminal with the bot when OpenCode starts (for bots run by launchd, systemd or pm2)')
     .option('--if-not-running', 'Start only if no bot runs; never stop the running one (used by autostart)')
@@ -110,6 +115,7 @@ export function registerStartCommand(cli: Goke) {
         { startBot },
         { ensureOpencode, runOnboarding, startCaffeinate },
         { emitEvent, gatewayCredentials, gatewayUrlsFromEnv, installUrlFor, readSavedCredentials, resolveCredentials, restApiUrl },
+        { hubBaseUrl },
         { openDb },
         { createAnalytics },
         { opencodeConfigDir, opencodeDbFile },
@@ -119,6 +125,7 @@ export function registerStartCommand(cli: Goke) {
         import('../main.ts'),
         import('../onboarding.ts'),
         import('../credentials.ts'),
+        import('../hub-icons.ts'),
         import('../db.ts'),
         import('../analytics.ts'),
         import('../opencode-server.ts'),
@@ -198,6 +205,7 @@ export function registerStartCommand(cli: Goke) {
       // Saved in SQLite, so restarts, crashes and autostart keep it without the flag.
       const savedVoice = resolved instanceof Error || voice === undefined ? undefined : await saveVoiceCallVoice({ db: opened.db, appId: resolved.credentials.appId, voice })
       opened.close()
+      delete process.env['KIMAKI_BOT_TOKEN']
       if (resolved instanceof Error) failStartup(resolved)
       if (savedVoice instanceof Error) failStartup(savedVoice)
       if (voice !== undefined) logger.log(`voice calls use ${voice === null ? 'the default voice' : `the voice ${voice}`}`)
@@ -218,6 +226,11 @@ export function registerStartCommand(cli: Goke) {
         appId: credentials.appId,
         machine,
         discordRestUrl: restApiUrl(credentials),
+        hubIconDataDirs: [dataDir, path.join(os.homedir(), '.kimaki')],
+        ...(options.peerDataDir && {
+          peerDataDirs: String(options.peerDataDir).split(',').map((dir) => dir.trim()).filter(Boolean),
+          home: restApiUrl(credentials) && hubBaseUrl({ restUrl: restApiUrl(credentials), token: credentials.token }) ? 'Vocorum' : 'Discord',
+        }),
         lock,
         opencodeServiceFile: process.env['KIMAKI_OPENCODE_SERVICE_FILE'],
         ensureOpencode: true,
@@ -228,7 +241,7 @@ export function registerStartCommand(cli: Goke) {
         allowAllUsers: Boolean(options.allowAllUsers),
         disabledSkills,
         disabledPrompt,
-        coordinator: options.coordinator,
+        coordinator: coordinatorAsked(options),
         sortChannels: Boolean(options.sortChannels),
       })
       if (bot instanceof Error) failStartup(bot)
@@ -242,7 +255,7 @@ export function registerStartCommand(cli: Goke) {
       process.once('disconnect', shutdown)
 
       const gateway = credentials.mode === 'gateway'
-      const onboarded = await runOnboarding({ bot, dataDir, guildId: options.guild ?? install?.guildId, installUrl, gateway, installerId: install?.installerId, machine })
+      const onboarded = await runOnboarding({ bot, dataDir, guildId: options.guild ?? install?.guildId, installUrl, gateway, installerId: install?.installerId, machine, ...(options.defaultChannel && { defaultChannel: String(options.defaultChannel) }) })
       // The bot keeps running; the next start retries onboarding.
       if (onboarded instanceof Error) {
         logger.error(`onboarding failed`, onboarded)
@@ -265,9 +278,11 @@ export function registerStartCommand(cli: Goke) {
           ...(options.disableSkills ? ['--disable-skills', options.disableSkills] : []),
           ...disabledPrompt.flatMap((section) => ['--disable-prompt', section]),
           ...(options.noAnalytics ? ['--no-analytics'] : []),
-          ...(options.coordinator ? [] : ['--coordinator', 'false']),
+          ...(coordinatorAsked(options) ? ['--coordinator'] : []),
           ...(options.sortChannels ? ['--sort-channels'] : []),
           ...(options.machineName ? ['--machine-name', options.machineName] : []),
+          ...(options.defaultChannel ? ['--default-channel', String(options.defaultChannel)] : []),
+          ...(options.peerDataDir ? ['--peer-data-dir', String(options.peerDataDir)] : []),
         ] })
         if (autostart instanceof Error) logger.warn('cannot write the autostart script', autostart)
       }

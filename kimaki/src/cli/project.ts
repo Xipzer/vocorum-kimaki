@@ -75,7 +75,7 @@ export function registerChannelPreferenceCommands(cli: Goke) {
     .action(async (value, options) => {
       await action({ route: 'channel.agent', dataDir: options.dataDir, input: { channelId: options.channel, directory: process.cwd(), agent: value, clear: options.clear } })
     })
-  cli.command('channel model [value]', 'Set channel model through the running bot')
+  cli.command('channel model [value]', 'Default for new sessions. Existing: kimaki session model provider/model --session <id>')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('-c, --channel <id>', 'Target channel (default: current project)')
     .option('--variant <name>', 'Thinking variant for model')

@@ -58,8 +58,8 @@ export async function openDb({
   if (!fs.existsSync(dbPath({ dataDir }))) return new DbNotMigratedError({ missing: DB_FILE })
   const client = createClient({ url: `file:${dbPath({ dataDir })}` })
   const setup = await (async () => {
-    await client.execute('PRAGMA journal_mode = WAL')
     await client.execute('PRAGMA busy_timeout = 5000')
+    await client.execute('PRAGMA journal_mode = WAL')
     const rows = await client.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     return new Set(rows.rows.map((row) => String(row.name)))
   })().catch((e) => new DbError({ operation: 'open', cause: e }))

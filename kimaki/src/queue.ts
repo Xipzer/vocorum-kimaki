@@ -1,31 +1,16 @@
-// Queue feature (spec 9.2, 27.6): the native OpenCode inbox shown in Discord.
-// Kimaki keeps no queue of its own; this slice only mirrors inbox events of
-// the root session to render them:
-//
-//   inbox.enqueued (queue, while busy) ─▶ "Queued at position N" ack
-//   inbox.enqueued (steer, echo)       ─▶ the echo line (wakes, scheduled runs, TUI prompts)
-//   inbox.delivered (or promoted)      ─▶ "Queued message sent" reply to the user message, ack says "Queued"
-//   inbox.cancelled                    ─▶ ack says "Removed from queue"
-//
-// Every acked item gets that reply when it starts, in threads and coordinator
-// channels alike. The prompt text is never posted again. Prompts without a Discord
-// message (CLI, routines, TUI) have nothing for the ack to reply to: the ack
-// shows the full prompt, and the "Queued message sent" reply goes to the ack.
-//
-// A queued prompt's inbox ID is msg_discord_<messageId> (prompt.ts), so a
-// message delete or an edit maps to the item by ID alone. Items without a
-// Discord source message (/queue, CLI, commands) are removed with /clear-queue.
-// The Discord handlers live in ingress.ts: this file must not import writers.
-
-import type { JsonValue, SessionInboxInfo, V2Event } from '@opencode/client'
-import type { Draft } from 'immer'
+import type { JsonValue, SessionInboxInfo, SessionMessageInfo, V2Event } from '@opencode/client'
+import { current, isDraft, type Draft } from 'immer'
 
 import type { Bot } from './bot.ts'
+import { peerRoutineEcho } from './held-routine.ts'
 import { asSubtext, textOnly } from './format-parts.ts'
+import { record, storedParts } from './merged-prompt.ts'
 import { stripTurnContext } from './system-prompt.ts'
+import { MERGED, QUEUE_KEY } from './queue-lines.ts'
 import { markdownPayloads, type DiscordPayload } from './markdown/components.ts'
 import { BLANK_QUOTE_LINE, DISCORD_TEXT_LIMIT } from './markdown/render-markdown.ts'
 import type { Emit, ThreadView } from './thread-reducer.ts'
+import { readVoiceNote, sourceId, type VoiceNote } from './voice-note.ts'
 
 // A root inbox user item not delivered yet, in inbox order.
 export type PendingInput = {
@@ -44,14 +29,42 @@ export type PendingInput = {
   acked: boolean
   // Line from the prompt metadata (scheduled runs) or for prompts sent outside Discord; shown on delivery even without an ack.
   echo: string | null
+  mirror?: MirroredPrompt
+  voiceNote?: VoiceNote
+  replaced?: string
+  added?: boolean
+  parts?: { id: string; messageId?: string; text: string; at: number }[]
+  echoParts?: string
+  sent?: string
+  question?: string
+  fromSession?: string
+  source?: { thread: string; machine?: string }
+}
+
+export type MirroredFile = { name: string; path: string; id?: string; contentType?: string }
+export type MirroredPrompt = { messageId: string; userId: string; username: string; label: string; text: string; files: MirroredFile[]; voiceNote?: VoiceNote }
+
+export function isCaptionlessUpload(prompt: MirroredPrompt): boolean {
+  return !prompt.voiceNote && !prompt.text.trim() && prompt.files.length > 0
+}
+
+function copyOnReceipt(prompt?: MirroredPrompt): boolean {
+  return !!prompt && (!!prompt.voiceNote || isCaptionlessUpload(prompt))
 }
 
 export function queuedItems(view: Pick<ThreadView, 'inbox'>): readonly PendingInput[] {
   return view.inbox.filter((item) => item.delivery === 'queue')
 }
 
+export function waitingItems(view: Pick<ThreadView, 'inbox'>): readonly PendingInput[] {
+  return [...view.inbox.filter((item) => item.delivery === 'steer' && item.added), ...queuedItems(view)]
+}
+
+export const FYI = 'kimaki-fyi'
+export const wasAdded = (metadata: unknown): boolean => record(record(metadata)['discord'])['added'] === true
+
 function ackKey(inboxID: string): string {
-  return `queue:${inboxID}`
+  return `${QUEUE_KEY}${inboxID}`
 }
 
 // CLI and scheduled prompts carry a UUID, not a Discord message to reply to.
@@ -59,20 +72,58 @@ export function discordMessageId(messageId: string): string | null {
   return /^\d+$/.test(messageId) ? messageId : null
 }
 
-// Who sent an inbox prompt and how the thread shows it. Also read for btw prompts (thread-reducer.ts).
-export function promptFields({ payload, channelId }: { payload: { text: string; metadata?: { readonly [key: string]: JsonValue } }; channelId: string }) {
-  const text = stripTurnContext(payload.text)
+export function originOf(metadata: unknown): Pick<PendingInput, 'sent' | 'question' | 'fromSession' | 'source'> {
+  const sender = record(record(metadata)['sender'])
+  const { kind, question, clicked, sessionId } = sender, { thread, machine } = record(sender['source'])
+  return { ...(Object.keys(sender).length > 0 && { sent: clicked === true ? 'click' : typeof kind === 'string' ? kind : 'terminal' }), ...(typeof question === 'string' && { question }),
+    ...(kind === 'agent' && typeof sessionId === 'string' && { fromSession: sessionId }), ...(typeof thread === 'string' && { source: { thread, ...(typeof machine === 'string' && { machine }) } }) }
+}
+
+export function promptFields(input: Parameters<typeof shownFields>[0]) {
+  return { ...shownFields(input), ...originOf(input.payload.metadata) }
+}
+
+function shownFields({ payload, channelId, home = null }: { payload: { text: string; metadata?: { readonly [key: string]: JsonValue } }; channelId: string; home?: string | null }) {
   const discord = payload.metadata?.['discord']
+  const stored = storedParts(payload.metadata)?.map((part) => ({ id: part.id, ...(part.messageId && { messageId: part.messageId }), text: payload.text.slice(part.start, part.end), at: part.at }))
   // Sent outside Discord (TUI, other clients): echo it like V1 external sync did.
   if (!discord || typeof discord !== 'object' || Array.isArray(discord)) {
-    return { external: true, text, username: null, messageId: null, replyTo: null, echo: text.trim() ? formatEcho({ username: 'user', text }) : null }
+    const text = stripTurnContext(payload.text)
+    return { external: true, text, username: null, messageId: null, replyTo: null, echo: text.trim() ? formatEcho({ username: 'user', text }) : null, mirror: undefined, ...(stored && { parts: stored }) }
+  }
+  const voiceNote = readVoiceNote(discord['voiceNote'])
+  const said = typeof discord['said'] === 'string' ? discord['said'] : stripTurnContext(payload.text)
+  const text = voiceNote?.transcript ?? (discord['captionless'] === true ? '' : said)
+  const from = discord['home']
+  if (home && typeof from === 'string' && from !== home) {
+    const name = typeof discord['username'] === 'string' ? discord['username'] : 'user'
+    const who = `${name} (${from})`
+    const [rawId, userId] = [discord['messageId'], discord['userId']]
+    const attached = Array.isArray(discord['attachments']) ? discord['attachments'] : []
+    const files = attached.flatMap((file): MirroredFile[] => {
+      if (!file || typeof file !== 'object' || Array.isArray(file) || typeof file['name'] !== 'string' || typeof file['path'] !== 'string' || !file['path']) return []
+      const id = file['id'], mime = file['contentType']
+      return [{ name: file['name'], path: file['path'], ...(typeof id === 'string' && sourceId.test(id) && { id }), ...(typeof mime === 'string' && { contentType: mime }) }]
+    })
+    const mirror = typeof rawId === 'string' && sourceId.test(rawId) && typeof userId === 'string' ? { messageId: rawId, userId, username: name, label: who, text, files, ...(voiceNote && { voiceNote }) } : undefined
+    const sender = payload.metadata?.['sender']
+    if (sender && typeof sender === 'object' && !Array.isArray(sender) && sender['clicked'] === true) {
+      return { external: true, text, username: who, messageId: null, replyTo: null, echo: null, mirror: undefined }
+    }
+    const own = typeof discord['echo'] === 'string' ? discord['echo'] : null
+    const parts = typeof discord['echoParts'] === 'string' ? discord['echoParts'] : null
+    return { external: true, text, username: who, messageId: null, replyTo: null, echo: own ?? (text.trim() ? formatEcho({ username: who, text }) : null), mirror: own ? undefined : mirror, ...(own && parts && { echoParts: parts }), ...(stored && { parts: stored }) }
   }
   const username = discord['username']
   const raw = discord['messageId']
   const echo = discord['echo']
+  const parts = discord['echoParts']
   const messageId = typeof raw === 'string' ? discordMessageId(raw) : null
   return {
     external: false,
+    ...(stored && { parts: stored }),
+    ...(voiceNote && { voiceNote }),
+    ...(discord['added'] === true && { added: true }),
     text,
     username: typeof username === 'string' ? username : null,
     messageId,
@@ -80,7 +131,16 @@ export function promptFields({ payload, channelId }: { payload: { text: string; 
     replyTo: discord['threadId'] === channelId ? messageId : null,
     // Shown when a prompt without a Discord message is taken (wake, scheduled run).
     echo: typeof echo === 'string' ? echo : null,
+    mirror: undefined,
+    ...(typeof echo === 'string' && typeof parts === 'string' && { echoParts: parts }),
   }
+}
+
+export function replayPeerMedia(message: Pick<Extract<SessionMessageInfo, { type: 'user' }>, 'text' | 'metadata'>, peer: { threadId: string; home: string }) {
+  const origin = message.metadata?.['discord']
+  if (!origin || typeof origin !== 'object' || Array.isArray(origin) || origin['threadId'] !== peer.threadId) return null
+  const fields = promptFields({ payload: message, channelId: peer.threadId, home: peer.home })
+  return fields.mirror && copyOnReceipt(fields.mirror) ? { type: 'send' as const, text: fields.echo ?? '', echo: true, mirror: fields.mirror } : null
 }
 
 function echoLine({ username, text }: { username: string | null; text: string }): string {
@@ -99,10 +159,8 @@ export function formatEcho(input: { username: string | null; text: string }): st
   return subtext(echoLine(input))
 }
 
-// A long echo (formatEcho) as several messages, split like model markdown.
-// Each piece gets its `-# ` again: a line cut at a word break would lose it.
-export function echoPayloads(echo: string): DiscordPayload[] {
-  return markdownPayloads(echo).map((payload) => ('content' in payload ? { content: subtext(payload.content.trim()) } : payload))
+export function echoPayloads(echo: string, limit = DISCORD_TEXT_LIMIT): DiscordPayload[] {
+  return markdownPayloads(echo, limit).map((payload) => ('content' in payload ? { content: subtext(payload.content.trim()) } : payload))
 }
 
 // A slash command reply stands in for the user message: one Discord message, long text is cut.
@@ -149,10 +207,19 @@ function ackContent(item: PendingInput, status: string | null): string {
   return `${cut(subtext(item.echo ?? echoLine(item)), DISCORD_TEXT_LIMIT - line.length)}${line}`
 }
 
+export function hubEcho(item: Pick<PendingInput, 'echo' | 'echoParts'>): string | undefined {
+  return item.echoParts && item.echo ? subtext(`» ${item.echo}\n${item.echoParts}`) : undefined
+}
+function hubAck(item: PendingInput, status: string | null): { hubContent?: string } {
+  const echo = item.messageId ? undefined : hubEcho(item)
+  return echo ? { hubContent: `${echo}${status ? `\n${asSubtext(status)}` : ''}` } : {}
+}
+
 type Slice = { draft: Draft<ThreadView>; emit: Emit }
 
 function closeAck({ emit }: Slice, item: PendingInput, status: string) {
-  if (item.acked) emit({ type: 'edit', key: ackKey(item.inboxID), messages: [textOnly(ackContent(item, status))] })
+  const remove = status === MERGED && item.echoParts !== undefined
+  if (item.acked) emit({ type: 'edit', key: ackKey(item.inboxID), messages: [textOnly(ackContent(item, status))], ...hubAck(item, status), ...(remove && { remove }) })
 }
 
 // An acked item starts running. The user message (or the ack without one)
@@ -160,7 +227,9 @@ function closeAck({ emit }: Slice, item: PendingInput, status: string) {
 // second copy. Also in a coordinator, where the answer may post no text (IDLE).
 function markStarted({ emit }: Slice, item: PendingInput) {
   const ack = textOnly(ackContent(item, item.messageId ? 'Queued' : null))
-  emit({ type: 'edit', key: ackKey(item.inboxID), messages: [ack], reply: asSubtext('Queued message sent'), replyTo: item.messageId })
+  const fallback = item.messageId ? undefined : item.echo ?? formatEcho(item)
+  const hubFallback = item.messageId ? undefined : hubEcho(item)
+  emit({ type: 'edit', key: ackKey(item.inboxID), messages: [ack], reply: asSubtext('Queued message sent'), replyTo: item.messageId, ...(fallback && { fallback }), ...(item.fromSession && { from: item.fromSession }), ...hubAck(item, item.messageId ? 'Queued' : null), ...(hubFallback && { hubFallback }) })
 }
 
 // Removes the item from the inbox; returns it when it was still queued.
@@ -177,18 +246,24 @@ export function enqueueInput(
   const { draft, emit, data, busy } = slice
   const { item, inboxID } = data
   if (item.type !== 'user' || draft.inbox.some((candidate) => candidate.inboxID === inboxID)) return
-  const { external, ...fields } = promptFields({ payload: item.payload, channelId: draft.channelId })
+  const { external, ...fields } = promptFields({ payload: item.payload, channelId: draft.channelId, home: draft.home })
   // The expanded prompt of a command Kimaki ran: the queue echo shows the typed command, never the template.
   const command = external ? draft.commandPending : null
   if (external) draft.commandPending = null
   const meta = command ? { ...fields, ...command } : fields
   // Idle with nothing pending: OpenCode runs it at once, like a normal message.
-  const acked = item.delivery === 'queue' && (busy || draft.inbox.length > 0)
+  const peerMedia = copyOnReceipt(meta.mirror)
+  const acked = !peerMedia && item.delivery === 'queue' && (busy || draft.inbox.length > 0)
   const pending: PendingInput = { inboxID, delivery: item.delivery, ...meta, acked }
   draft.inbox.push(pending)
-  if (item.delivery !== 'queue') {
-    if (!meta.echo) return
-    emit({ type: 'send', text: meta.echo, echo: true })
+  if (item.delivery !== 'queue' || peerMedia) {
+    if (meta.echoParts) {
+      emit({ type: 'show', key: `handed:${inboxID}`, messages: [textOnly(ackContent(pending, null))], replyTo: null, notify: false, echo: true, ...hubAck(pending, null) })
+      draft.lastKind = null
+      return
+    }
+    if (!meta.echo && !peerMedia) return
+    emit({ type: 'send', text: meta.echo ?? '', echo: true, ...(meta.mirror && { mirror: meta.mirror }), ...(meta.fromSession && { from: meta.fromSession }) })
     draft.lastKind = null
     return
   }
@@ -196,20 +271,25 @@ export function enqueueInput(
   const position = queuedItems(draft).length
   const remove = meta.messageId ? 'Delete the original message to remove it, or use' : 'Remove it with'
   const ack = textOnly(ackContent(pending, `Queued at position ${position}. ${remove} /clear-queue position:${position}`))
-  emit({ type: 'show', key: ackKey(inboxID), messages: [ack], replyTo: meta.messageId, notify: false, echo: true })
+  emit({ type: 'show', key: ackKey(inboxID), messages: [ack], replyTo: meta.messageId, notify: false, echo: true, ...(pending.fromSession && !pending.messageId && { from: pending.fromSession }), ...hubAck(pending, `Queued at position ${position}. ${remove} /clear-queue position:${position}`) })
 }
 
 export function deliverQueued(slice: Slice & { inboxID: string }) {
   const item = takeQueued(slice, slice.inboxID)
-  if (!item || (!item.acked && !item.echo)) return
+  if (!item || copyOnReceipt(item.mirror) || (!item.acked && !item.echo)) return
   slice.draft.lastKind = null
   if (item.acked) return markStarted(slice, item)
-  slice.emit({ type: 'send', text: item.echo ?? formatEcho(item), echo: true })
+  const mirror = item.mirror && isDraft(item.mirror) ? current(item.mirror) : item.mirror
+  slice.emit({ type: 'send', text: item.echo ?? formatEcho(item), echo: true, ...(mirror && { mirror }), ...(item.fromSession && { from: item.fromSession }) })
 }
 
 export function cancelQueued(slice: Slice & { inboxID: string }) {
   const item = takeQueued(slice, slice.inboxID)
-  if (item) closeAck(slice, item, 'Removed from queue')
+  if (item) closeAck(slice, item, item.replaced ?? 'Removed from queue')
+}
+
+export function replacingQueued({ draft }: Slice, { inboxIDs, status }: { inboxIDs: readonly string[]; status: string }) {
+  for (const item of draft.inbox) if (inboxIDs.includes(item.inboxID)) item.replaced = status
 }
 
 // Promoted to steer: it leaves the queue and runs at the next step, without an echo.
@@ -223,7 +303,7 @@ export function promoteQueued(slice: Slice & { inboxID: string }) {
 // After a (re)connect: the inbox as OpenCode has it now. Items this view does
 // not know were queued while the bot was away; their acks, if any, are from
 // an older process, so they count as acked for the echo.
-export function hydrateQueue(slice: Slice & { inbox: readonly SessionInboxInfo[] }) {
+export function hydrateQueue(slice: Slice & { inbox: readonly SessionInboxInfo[]; importedPeer?: string }) {
   const { draft, inbox } = slice
   const users = inbox.filter((item) => item.type === 'user')
   const pending = new Set(users.map((item) => item.id))
@@ -238,12 +318,14 @@ export function hydrateQueue(slice: Slice & { inbox: readonly SessionInboxInfo[]
       if (existing.acked) markStarted(slice, existing)
       return { ...existing, delivery: 'steer' }
     }
-    const { external: _external, ...fields } = promptFields({ payload: item.payload, channelId: draft.channelId })
+    const { external: _external, ...fields } = promptFields({ payload: item.payload, channelId: draft.channelId, home: draft.home })
+    const receipt = slice.importedPeer && peerRoutineEcho(item, slice.importedPeer, draft.home)
+    if (receipt) slice.emit({ type: 'send', text: receipt, echo: true })
+    if (copyOnReceipt(fields.mirror)) {
+      slice.emit({ type: 'send', text: fields.echo ?? '', echo: true, mirror: fields.mirror })
+      return { inboxID: item.id, delivery: item.delivery, ...fields, acked: false }
+    }
     return { inboxID: item.id, delivery: item.delivery, ...fields, acked: item.delivery === 'queue' }
   })
-}
-
-export function queuedItemFor(bot: Bot, { threadId, messageId }: { threadId: string; messageId: string }) {
-  const view = bot.store.getState().threads[threadId]
-  return (view && queuedItems(view).find((item) => item.messageId === messageId)) ?? null
+  slice.emit({ type: 'queue-now', keys: draft.inbox.map((item) => ackKey(item.inboxID)) })
 }

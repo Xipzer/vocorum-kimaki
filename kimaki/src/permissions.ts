@@ -11,6 +11,7 @@ import { ButtonStyle, MessageFlags, type ButtonInteraction } from 'discord.js'
 import type { PermissionRequest } from '@opencode/client'
 
 import { oc, type Bot } from './bot.ts'
+import { pressedLate } from './late-press.ts'
 import { createLogger } from './logger.ts'
 import { castDraft, type Draft } from 'immer'
 
@@ -39,29 +40,50 @@ function code(text: string): string {
   return `\`${text.replaceAll('`', 'ʼ')}\``
 }
 
-function describe(request: PendingPermission): string {
-  const lines = [
-    '**Permission required**',
-    request.label ? `**From:** ${code(request.label)}` : null,
-    `**Type:** ${code(request.action)}`,
-    request.action === 'external_directory' ? 'The agent is accessing files outside the project.' : null,
-    request.resources.length > 0 ? `**Pattern:** ${request.resources.map(code).join(', ')}` : null,
-  ]
-  return lines.filter((line) => line !== null).join('\n').slice(0, 1_900)
+const ROOM = 1_800
+const MOST_PARTS = 10
+
+export function describePermission(request: PendingPermission): { above: string[]; card: string } {
+  const pattern = request.resources.length > 0 ? `**Pattern:** ${request.resources.map(code).join(', ')}` : null
+  const short = card(request, pattern)
+  if (short.length <= ROOM) return { above: [], card: short }
+  const whole = request.resources.join('\n').replaceAll('`', 'ʼ')
+  const parts: string[] = []
+  let at = 0
+  while (at < whole.length && parts.length < MOST_PARTS) {
+    const end = /[\uD800-\uDBFF]/.test(whole[at + ROOM - 1] ?? '') ? at + ROOM - 1 : at + ROOM
+    parts.push(whole.slice(at, end))
+    at = end
+  }
+  const missing = Math.max(0, whole.length - at)
+  const said = missing > 0
+    ? `the text above. **Its last ${missing} of ${whole.length} characters are not shown.** If in doubt, deny it and ask the agent for a shorter one.`
+    : 'the text above, whole'
+  return { above: parts.map((part) => `\`\`\`\n${part}\n\`\`\``), card: card(request, `**Pattern:** ${said}`) }
 }
 
-function requestMessage({ requestID, request }: { requestID: string; request: PendingPermission }): UiMessage {
+function card(request: PendingPermission, pattern: string | null): string {
+  const lines = [
+    '**Permission required**',
+    request.label ? `**From:** ${code(request.label.slice(0, 200))}` : null,
+    `**Type:** ${code(request.action)}`,
+    request.action === 'external_directory' ? 'The agent is accessing files outside the project.' : null,
+    pattern,
+  ]
+  return lines.filter((line) => line !== null).join('\n')
+}
+
+function requestMessages({ requestID, request }: { requestID: string; request: PendingPermission }): UiMessage[] {
   const id = (decision: PermissionDecision) => `${PERMISSION_PREFIX}${requestID}:${decision}`
-  return {
-    content: describe(request),
-    components: [
-      buttonRow([
-        button({ customId: id('once'), label: 'Accept', style: ButtonStyle.Success }),
-        button({ customId: id('always'), label: 'Accept Always', style: ButtonStyle.Primary }),
-        button({ customId: id('reject'), label: 'Deny', style: ButtonStyle.Danger }),
-      ]),
-    ],
-  }
+  const { above, card } = describePermission(request)
+  const components = [
+    buttonRow([
+      button({ customId: id('once'), label: 'Accept', style: ButtonStyle.Success }),
+      button({ customId: id('always'), label: 'Accept Always', style: ButtonStyle.Success }),
+      button({ customId: id('reject'), label: 'Deny', style: ButtonStyle.Danger }),
+    ]),
+  ]
+  return [...above.map((text) => textOnly(text)), { content: card, components }]
 }
 
 export const STATUS: Record<PermissionDecision, string> = {
@@ -76,15 +98,15 @@ export function showPermission({ draft, emit, request, label }: Slice & { reques
   if (draft.permissions[request.id]) return
   const pending: PendingPermission = { sessionId: request.sessionID, action: request.action, resources: [...request.resources], label }
   draft.permissions[request.id] = castDraft(pending)
-  emit({ type: 'show', key: uiKey(request.id), messages: [requestMessage({ requestID: request.id, request: pending })], replyTo: null, notify: true })
+  emit({ type: 'show', key: uiKey(request.id), messages: requestMessages({ requestID: request.id, request: pending }), replyTo: null, notify: true, quiet: true, ifLost: '**Part of the text above could not be sent.** If in doubt, deny it.' })
 }
 
 export function closePermission({ draft, emit, requestID, status }: Slice & { requestID: string; status: string }) {
   const request = draft.permissions[requestID]
   if (!request) return
-  const text = `${describe(request)}\n${status}`
+  const { above, card } = describePermission(request)
   delete draft.permissions[requestID]
-  emit({ type: 'edit', key: uiKey(requestID), messages: [textOnly(text)] })
+  emit({ type: 'edit', key: uiKey(requestID), messages: [...above, `${card}\n${status}`].map((text) => textOnly(text)) })
 }
 
 // After a (re)connect: pending requests of one session as OpenCode has them.
@@ -105,7 +127,7 @@ async function handlePermissionButton(bot: Bot, interaction: ButtonInteraction):
   const decision = parseDecision(rawDecision)
   const request = requestID ? bot.store.getState().threads[interaction.channelId]?.permissions[requestID] : undefined
   if (!requestID || !decision || !request) {
-    await interaction.reply({ content: 'This permission request is no longer pending', flags: MessageFlags.Ephemeral })
+    await pressedLate(interaction, 'No longer pending')
     return
   }
   // The buttons go away when permission.replied arrives.
@@ -115,7 +137,7 @@ async function handlePermissionButton(bot: Bot, interaction: ButtonInteraction):
   )
   if (!(result instanceof Error)) return
   logger.warn(`reply ${requestID} failed`, result)
-  await interaction.followUp({ content: 'This permission request is no longer pending', flags: MessageFlags.Ephemeral })
+  await interaction.followUp({ content: 'This did not reach the agent. Press again.', flags: MessageFlags.Ephemeral })
 }
 
 export const permissionRoutes: InteractionRoutes = { buttons: { [PERMISSION_PREFIX]: handlePermissionButton } }

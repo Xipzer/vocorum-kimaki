@@ -25,8 +25,9 @@
 //          an error line when it fails; no banner, tool lines or footer
 //   its subagents and itself: questions and permissions, labelled "btw"
 
+import type { MirroredPrompt } from './queue.ts'
 import { ButtonStyle } from 'discord.js'
-import { castDraft, produce, type Draft } from 'immer'
+import { castDraft, current, isDraft, produce, type Draft } from 'immer'
 import { z } from 'zod'
 import type {
   FormInfo,
@@ -38,6 +39,8 @@ import type {
 } from '@opencode/client'
 
 import type { Verbosity } from './db.ts'
+import { thinkingDelta, thinkingEnded, thinkingStarted, type Thinking, type ThinkingEffect } from './thinking-status.ts'
+import { failureMessage, isBillingError, newFailure, newWaiting, readResumeMark, resumeKey, settledMessage, waitingMessage, type Failure, type Waiting } from './run-resume.ts'
 import {
   asSubtext,
   button,
@@ -67,7 +70,9 @@ import {
 import { IDLE_REPLY, splitReplies } from './plugin/coordinator.ts'
 import { closePermission, hydratePermissions, showPermission, STATUS, type PendingPermission } from './permissions.ts'
 import { closeForm, formatAnswer, hydrateForms, showForm, withAnswer, type PendingForm } from './questions.ts'
-import { cancelQueued, deliverQueued, enqueueInput, hydrateQueue, promoteQueued, promptFields, queuedItems, type PendingInput } from './queue.ts'
+import { cancelQueued, deliverQueued, FYI, replacingQueued, enqueueInput, hydrateQueue, promoteQueued, promptFields, queuedItems, replayPeerMedia, type PendingInput } from './queue.ts'
+
+export type RunEnd = { how: 'finished' | 'stopped' | 'failed' | 'waiting'; at: number }
 
 export type Turn = {
   startedAt: number
@@ -79,8 +84,18 @@ export type Turn = {
   slept: boolean
   // Discord message every answer text without a <reply-to> tag replies to (a coordinator prompt, queue.ts).
   replyTo: string | null
+  answers?: string
   // The current answer posted model text. A coordinator answer without it gets no footer.
   texted: boolean
+  promisedButtons?: boolean
+  showedButtons?: boolean
+}
+
+const BUTTONS_HERE = /\bbuttons? (?:below|above)(?=\s*(?:[.!:;,)]|$|to\b))/i
+const STARTS_WITH_BUTTONS = /^\W*(?:the )?buttons? (?:below|above)/i
+const CHOOSE = /\b(?:pick|choose|click|press|tap|use|select)\b/i
+function promisesButtons(text: string): boolean {
+  return text.split(/(?<=[.!?:])\s+|\n+/).some((sentence) => BUTTONS_HERE.test(sentence) && (STARTS_WITH_BUTTONS.test(sentence) || CHOOSE.test(sentence)))
 }
 
 // `kimaki buttons` and `kimaki sleep` tell the model if its answer reached Discord:
@@ -98,10 +113,11 @@ export type Child = {
 
 // Buttons and upload requests from `kimaki buttons` / `kimaki upload-request` (agent-ui.ts).
 export type AgentButton = { label: string; color: 'white' | 'blue' | 'green' | 'red' }
-export type AgentPrompt = { id: string; sessionId: string; buttons?: AgentButton[]; prompt?: string; maxFiles?: number }
+export type AgentPrompt = { id: string; sessionId: string; buttons?: AgentButton[]; prompt?: string; maxFiles?: number;  was?: string[] }
 
 // A tool call between session.tool.input.started and its success or failure.
 export type ToolCall = {
+  sessionId: string
   // session.tool.called has no name: it comes from input.started.
   name: string
   // 'called' after session.tool.called, when its tool line was posted.
@@ -115,8 +131,7 @@ export type ToolCall = {
 
 // A btw session of the thread (sessions.ts askBtw).
 export type Btw = {
-  // Its user inbox items not delivered yet: the Discord message each one came from, or the echo of one without.
-  pending: Readonly<Record<string, { messageId: string | null; echo: string | null }>>
+  pending: Readonly<Record<string, { messageId: string | null; echo: string | null; mirror?: MirroredPrompt }>>
   // Discord message the current answer replies to: the prompt it runs now.
   replyTo: string | null
   running: boolean
@@ -126,6 +141,8 @@ export type Btw = {
 
 export type ThreadView = {
   sessionId: string
+  home: string | null
+  seenAt: number
   // Project channel of the thread: its verbosity applies.
   channelId: string
   // The view is a coordinator channel itself, not a thread.
@@ -139,6 +156,7 @@ export type ThreadView = {
   // Running tool calls of root and children by "assistantMessageID:toolID".
   tools: Readonly<Record<string, ToolCall>>
   agentUi: readonly AgentPrompt[]
+  heldUi?: readonly string[]
   children: Readonly<Record<string, Child>>
   // Background shells: shell ID -> description, until their finish notice. null: no tool call
   // tells it, e.g. a shell an `execute` script started (Code Mode calls get no tool events).
@@ -155,7 +173,12 @@ export type ThreadView = {
   // Kimaki runs an OpenCode command (kimaki.command): the next root user item
   // without Discord metadata is its expanded prompt, shown as the typed command.
   // `echo` is set when no Discord message shows the command (CLI, routines).
-  commandPending: { text: string; username: string; messageId: string | null; echo: string | null } | null
+  commandPending: { text: string; username: string; messageId: string | null; echo: string | null; added?: true } | null
+  thinking: Thinking | null
+  failure: Failure | null
+  ended: RunEnd | null
+  waiting: Waiting | null
+  recentModels: readonly string[]
   // Questions and permission requests waiting for the user (root and children).
   forms: Readonly<Record<string, PendingForm>>
   permissions: Readonly<Record<string, PendingPermission>>
@@ -166,28 +189,21 @@ export type ThreadView = {
 export type UploadFile = { path: string; name: string; size: number }
 
 export type Effect =
-  // Bot-formatted Discord content (tool lines, banner, errors).
-  // Effects are silent unless `notify` is set (format-parts.ts message flags).
-  // `echo`: user text (a prompt echo), posted with mentions disabled.
-  | { type: 'send'; text: string; notify?: boolean; echo?: boolean }
-  // Model markdown, rendered and split by the executor.
-  // `replyTo`: the first message replies to this Discord message.
-  // `btw`: a btw session's answer; the executor records the posted messages for replies (btw_messages).
-  | { type: 'markdown'; text: string; blankLineBefore: boolean; replyTo: string | null; btw?: string }
+  | { type: 'send'; text: string; notify?: boolean; echo?: boolean; mirror?: MirroredPrompt; from?: string; btw?: string }
+  | { type: 'markdown'; text: string; blankLineBefore: boolean; replyTo: string | null; answers?: string; btw?: string }
   | { type: 'typing'; on: boolean }
-  // Files from `kimaki upload-to-discord` (never from the reducer). `settle`
-  // answers the waiting CLI call: the Discord URL of each file once posted, or why not.
-  | { type: 'attachments'; files: readonly UploadFile[]; settle: (result: Error | string[]) => void }
+  | ThinkingEffect
+  | { type: 'attachments'; files: readonly UploadFile[]; settle: (result: Error | string[]) => void; signal?: AbortSignal }
   // The executor adds the git branch of `directory` and the defaults of `channelId` when it posts.
   | { type: 'footer'; channelId: string; directory: string; durationMs: number; contextTokens: number; contextLimit: number | null; model: ModelRef; agent: string | null; notify: boolean; backgroundShells: number; backgroundTasks: number }
-  // Posts the messages in order; the first replies to `replyTo` when set. `echo`: holds user text, no mentions.
-  | { type: 'show'; key: string; messages: readonly UiMessage[]; replyTo: string | null; notify: boolean; echo?: boolean }
-  // Edits the messages `show` posted under `key` (by index; the last one covers the rest),
-  // then posts `reply` as a reply to `replyTo`, or to the first of them when null.
-  | { type: 'edit'; key: string; messages: readonly UiMessage[]; reply?: string; replyTo?: string | null }
+  | { type: 'show'; key: string; messages: readonly UiMessage[]; replyTo: string | null; notify: boolean; quiet?: boolean; ifLost?: string; echo?: boolean; hubContent?: string; from?: string }
+  | { type: 'edit'; key: string; messages: readonly UiMessage[]; reply?: string; replyTo?: string | null; fallback?: string; from?: string; hubContent?: string; hubFallback?: string; remove?: boolean; once?: string }
+  | { type: 'queue-now'; keys: readonly string[] }
   // Marks the root execution that went idle at `idle` as read in OpenCode, once
   // the lines before it are posted. Bots cannot see Discord read state.
   | { type: 'viewed'; sessionId: string; idle: number }
+  | { type: 'stop-run'; sessionId: string; at: number }
+  | { type: 'rename'; name: string }
 
 export type Emit = (effect: Effect) => void
 
@@ -210,7 +226,8 @@ export type KimakiEvent =
   // Kimaki is about to run an OpenCode command (prompt.ts). Prompts without
   // Discord metadata are echoed as sent from elsewhere; this one must not be.
   // TODO: pass metadata.discord to session.command once its payload accepts metadata, then drop this event.
-  | { type: 'kimaki.command'; text: string; username: string; messageId: string | null; echo: string | null }
+  | { type: 'kimaki.command'; text: string; username: string; messageId: string | null; echo: string | null; added?: true }
+  | { type: 'kimaki.queue.replacing'; inboxIDs: readonly string[]; status: string }
   // session.command failed, so no prompt follows.
   | { type: 'kimaki.command-failed' }
   // A session found by walking parentID after a bot restart. `parentId`: its parent, the root, a btw or a child.
@@ -218,10 +235,8 @@ export type KimakiEvent =
   // A btw session answers in this thread from now on (bound before its first prompt).
   | { type: 'kimaki.btw'; sessionId: string }
   // History of a resumed or forked session, oldest first, then a closing note.
-  | { type: 'kimaki.replay'; messages: readonly SessionMessageInfo[]; note: string }
-  // After a (re)connect: which sessions of the thread run, and what they wait on.
-  // `directory`: the root session's location now, null when it could not be read.
-  | { type: 'kimaki.snapshot'; at: number; directory: string | null; activeSessionIds: readonly string[]; activeShellIds: readonly string[]; sessions: readonly SessionSnapshot[] }
+  | { type: 'kimaki.replay'; messages: readonly SessionMessageInfo[]; note: string; mirrorFromThread?: string }
+  | { type: 'kimaki.snapshot'; at: number; directory: string | null; activeSessionIds: readonly string[]; activeShellIds: readonly string[]; sessions: readonly SessionSnapshot[]; model?: ModelRef | null; importedPeer?: string }
   // OpenCode's `experimental.job.updated` (see jobEvent).
   | { type: 'kimaki.job'; job: z.infer<typeof JobUpdated>['data']['info'] }
 
@@ -249,6 +264,9 @@ export type Prefs = {
   verbosity: Verbosity
   // "providerID/modelID" -> display name and context window size in tokens.
   models: Readonly<Record<string, { name: string; context: number }>>
+  preferredModels?: readonly string[]
+  retryNowAfterMs?: number
+  billingStopAfterMs?: number
 }
 
 const RETRY_NOTICE_INTERVAL_MS = 10_000
@@ -262,6 +280,7 @@ export function emptyView({
   directory,
   isNew,
   coordinator,
+  home = null,
   btws = [],
 }: {
   sessionId: string
@@ -269,11 +288,14 @@ export function emptyView({
   directory: string
   isNew: boolean
   coordinator: boolean
+  home?: string | null
   // btw sessions bound to this thread earlier (store `btws`).
   btws?: readonly string[]
 }): ThreadView {
   return {
     sessionId,
+    home,
+    seenAt: 0,
     channelId,
     coordinator,
     directory,
@@ -289,6 +311,11 @@ export function emptyView({
     compacted: false,
     inbox: [],
     commandPending: null,
+    thinking: null,
+    failure: null,
+    ended: null,
+    waiting: null,
+    recentModels: [],
     forms: {},
     permissions: {},
     btws: Object.fromEntries(btws.map((id) => [id, newBtw()])),
@@ -297,6 +324,18 @@ export function emptyView({
 
 function newTurn(startedAt: number): Turn {
   return { startedAt, model: null, agent: null, tokens: 0, slept: false, replyTo: null, texted: false }
+}
+
+export function runningWork(view: ThreadView | undefined): string | null {
+  if (!view || !isBusy(view)) return null
+  const calls = Object.values(view.tools).map((call) => {
+    if (call.subagent) return `subagent ${call.subagent.agent}: ${call.subagent.description}`
+    if (call.shell) return `shell: ${call.shell.description}`
+    return call.innerShell ? `${call.name} (running a shell command)` : call.name
+  })
+  const children = Object.values(view.children).filter((child) => child.running && !calls.some((call) => call.includes(child.description))).map((child) => `subagent ${child.agent}: ${child.description}`)
+  const all = [...calls, ...children].map((line) => line.replace(/\s+/g, ' ').trim().slice(0, 160))
+  return all.length > 0 ? all.slice(0, 4).join('; ') : 'writing its answer, no tool running'
 }
 
 function newBtw(): Btw {
@@ -321,8 +360,12 @@ function isTyping(view: ThreadView): boolean {
   return isActive(view) && !waitsForUser(view)
 }
 
+export function answersHere(view: Pick<ThreadView, 'btws' | 'sessionId'>, sessionId: string | null | undefined): sessionId is string {
+  return !!sessionId && (sessionId === view.sessionId || Object.hasOwn(view.btws, sessionId))
+}
+
 // The btw a session belongs to: the btw itself or one of its subagents.
-function btwOf(view: Pick<ThreadView, 'btws'>, sessionId: string): string | null {
+export function btwOf(view: Pick<ThreadView, 'btws'>, sessionId: string): string | null {
   if (view.btws[sessionId]) return sessionId
   return Object.entries(view.btws).find(([, btw]) => btw.children.includes(sessionId))?.[0] ?? null
 }
@@ -361,11 +404,15 @@ export function reduce({ view, event, prefs }: { view: ThreadView; event: Thread
   view: ThreadView
   effects: Effect[]
 } {
+  if (event.type === 'session.text.delta' || event.type === 'session.step.streamed') return { view, effects: [] }
   const effects: Effect[] = []
   const emit: Emit = (effect) => void effects.push(effect)
   const next = produce(view, (draft) => {
     if (isKimakiEvent(event)) applyKimaki({ draft, event, prefs, emit })
-    else applyOpencode({ draft, event, prefs, emit })
+    else {
+      if ('created' in event && typeof event.created === 'number' && event.created > draft.seenAt) draft.seenAt = event.created
+      applyOpencode({ draft, event, prefs, emit })
+    }
   })
   const typing = isTyping(next)
   // Typing goes first: on before the banner, off before the footer or a prompt.
@@ -460,9 +507,16 @@ function applyOpencode({ draft, event, prefs, emit }: Context & { event: V2Event
     if (parentID === draft.sessionId) draft.commandPending = null
     return
   }
-  // A new user message dismisses the agent's pending buttons and upload requests.
   if (event.type === 'session.inbox.enqueued' && event.data.item.type === 'user') {
-    dismissAgentPrompts({ draft, emit, ids: draft.agentUi.filter((prompt) => prompt.sessionId === event.data.sessionID).map((prompt) => prompt.id) })
+    const pending = draft.agentUi.filter((prompt) => prompt.sessionId === event.data.sessionID)
+    const sender = event.data.item.payload.metadata?.['sender']
+    const kind = sender && typeof sender === 'object' && !Array.isArray(sender) && typeof sender['kind'] === 'string' ? sender['kind'] : null
+    const clicked = event.data.item.payload.text.match(/^User clicked: (.+)$/)?.[1]
+    const which = sender && typeof sender === 'object' && !Array.isArray(sender) && typeof sender['buttons'] === 'string' ? sender['buttons'] : null
+    const match = !clicked ? undefined : which ?? pending.find((prompt) => prompt.buttons?.some((item) => item.label === clicked))?.id
+    const answered = match ? sameQuestion(pending, match) : []
+    if (answered.length > 0) dismissAgentPrompts({ draft, emit, ids: answered, result: `clicked "${clicked}"` })
+    if (!kind) dismissAgentPrompts({ draft, emit, ids: pending.filter((prompt) => !answered.includes(prompt.id)).map((prompt) => prompt.id) })
   }
   const sessionId = eventSessionId(event)
   if (!sessionId) return
@@ -483,14 +537,48 @@ function applyOpencode({ draft, event, prefs, emit }: Context & { event: V2Event
     case 'permission.replied':
       return closePermission({ draft, emit, requestID: event.data.requestID, status: STATUS[event.data.reply] })
   }
+  const news = event.type === 'session.inbox.enqueued' && event.data.item.type === 'synthetic' ? event.data.item.payload.metadata ?? {} : {}
+  if (news['source'] === FYI && typeof news['echo'] === 'string' && (btw ? btw === sessionId : !child)) {
+    emit({ type: 'send', text: news['echo'], echo: true, ...(typeof news['from'] === 'string' && { from: news['from'] }) })
+    draft.lastKind = null
+    return
+  }
   // The subagents of a btw show nothing else.
   if (btw) return btw === sessionId ? applyBtw({ draft, emit, event, btwId: btw }) : undefined
   if (event.type === 'session.inbox.enqueued' && event.data.item.type === 'synthetic') {
     const metadata = event.data.item.payload.metadata ?? {}
+    const mark = !child ? readResumeMark(metadata) : null
+    if (mark) {
+      const on = mark.model ? ` on ${prefs.models[mark.model]?.name ?? mark.model}` : ''
+      if (draft.failure?.attempt === mark.attempt) {
+        emit({ type: 'edit', key: resumeKey(mark.attempt), messages: [settledMessage(draft.failure, `Resumed${on} by ${mark.by}`)] })
+        draft.failure = null
+      }
+      if (draft.waiting?.attempt === mark.attempt) {
+        emit({ type: 'edit', key: resumeKey(mark.attempt), messages: [settledMessage(draft.waiting, mark.model ? `Switched to ${prefs.models[mark.model]?.name ?? mark.model} by ${mark.by}` : `Retried now by ${mark.by}`)] })
+        draft.waiting = null
+      }
+      return
+    }
     return finishShell({ draft, prefs, emit, metadata, label, render: !child?.background })
+  }
+  if (event.type === 'session.step.started' || event.type === 'session.execution.started') {
+    for (const [key, call] of Object.entries(draft.tools)) if (call.sessionId === event.data.sessionID) delete draft.tools[key]
   }
   if (child) return applyChild({ draft, prefs, emit, event, child })
   applyRoot({ draft, prefs, emit, event })
+}
+
+function closeThinking({ draft, prefs, emit }: Context) {
+  if (!draft.thinking) return
+  emit(thinkingEnded(draft.thinking, null, prefs.verbosity === 'tools'))
+  draft.thinking = null
+}
+
+function closeWaiting({ draft, emit }: Context) {
+  if (!draft.waiting) return
+  emit({ type: 'edit', key: resumeKey(draft.waiting.attempt), messages: [textOnly(draft.waiting.text)] })
+  draft.waiting = null
 }
 
 function addBtwChild(draft: Draft<ThreadView>, { btw, sessionId }: { btw: string; sessionId: string }) {
@@ -506,17 +594,18 @@ function applyBtw({ draft, emit, event, btwId }: Pick<Context, 'draft' | 'emit'>
     case 'session.inbox.enqueued': {
       const { item, inboxID } = event.data
       if (item.type !== 'user') return
-      const { messageId, echo } = promptFields({ payload: item.payload, channelId: draft.channelId })
-      btw.pending[inboxID] = { messageId, echo }
+      const { messageId, echo, mirror } = promptFields({ payload: item.payload, channelId: draft.channelId, home: draft.home })
+      btw.pending[inboxID] = castDraft({ messageId, echo, ...(mirror && { mirror }) })
       return
     }
     // Each prompt the btw takes gets its own replies. One without a Discord message (CLI) shows its echo instead.
     case 'session.inbox.delivered': {
-      const item = btw.pending[event.data.inboxID]
-      if (!item) return
+      const taken = btw.pending[event.data.inboxID]
+      if (!taken) return
+      const item = isDraft(taken) ? current(taken) : taken
       delete btw.pending[event.data.inboxID]
-      btw.replyTo = item.messageId
-      if (!item.messageId && item.echo) emit({ type: 'send', text: item.echo, echo: true })
+      btw.replyTo = item.messageId ?? item.mirror?.messageId ?? null
+      if (!item.messageId && (item.echo || item.mirror)) emit({ type: 'send', text: item.echo ?? '', echo: true, ...(item.mirror && { mirror: item.mirror, btw: btwId }) })
       return
     }
     case 'session.inbox.cancelled':
@@ -544,13 +633,23 @@ function applyBtw({ draft, emit, event, btwId }: Pick<Context, 'draft' | 'emit'>
 
 function applyRoot(context: Context & { event: V2Event }) {
   const { draft, event, prefs, emit } = context
+  if (draft.waiting && 'created' in event && event.created >= draft.waiting.until && event.type !== 'session.inbox.enqueued') closeWaiting(context)
   switch (event.type) {
+    case 'session.renamed':
+      if (event.data.sessionID === draft.sessionId && !draft.coordinator) emit({ type: 'rename', name: event.data.title })
+      return
     case 'session.moved':
       draft.directory = event.data.location.directory
       emit({ type: 'send', text: asSubtext(`Working directory changed to ${event.data.location.directory}`) })
       return
     case 'session.execution.started':
       draft.turn ??= newTurn(event.created)
+      draft.ended = null
+      closeWaiting(context)
+      if (draft.failure) {
+        emit({ type: 'edit', key: resumeKey(draft.failure.attempt), messages: [settledMessage(draft.failure, 'A newer run started')] })
+        draft.failure = null
+      }
       return
     // A new session's banner already shows its first model and agent.
     case 'session.model.selected': {
@@ -570,6 +669,8 @@ function applyRoot(context: Context & { event: V2Event }) {
       const { providerID, id, variant } = event.data.model
       draft.turn ??= newTurn(event.created)
       draft.turn.model = { providerID, id, ...(variant && { variant }) }
+      const ref = `${providerID}/${id}`
+      if (draft.recentModels[0] !== ref) draft.recentModels = [ref, ...draft.recentModels.filter((m) => m !== ref)].slice(0, 8)
       draft.turn.agent = event.data.agent
       if (draft.bannerPending) emit({ type: 'send', text: formatBanner({ model: event.data.model, agent: event.data.agent, coordinator: draft.coordinator }) })
       draft.bannerPending = false
@@ -595,23 +696,64 @@ function applyRoot(context: Context & { event: V2Event }) {
       draft.cached = { tokens: tokens.cache.read + tokens.cache.write, at: event.created }
       return
     }
+    case 'session.reasoning.started': {
+      const started = thinkingStarted(`thinking:${event.data.assistantMessageID}:${event.data.ordinal}`)
+      draft.thinking = started.thinking
+      emit(started.effect)
+      return
+    }
+    case 'session.reasoning.delta': {
+      if (draft.thinking?.key !== `thinking:${event.data.assistantMessageID}:${event.data.ordinal}`) return
+      const update = thinkingDelta(draft.thinking, event.data.delta)
+      if (update) emit(update)
+      return
+    }
+    case 'session.reasoning.ended': {
+      if (draft.thinking?.key !== `thinking:${event.data.assistantMessageID}:${event.data.ordinal}`) return
+      emit(thinkingEnded(draft.thinking, event.data.text ?? null, prefs.verbosity === 'tools'))
+      draft.thinking = null
+      return
+    }
     case 'session.text.ended': {
       // A coordinator turn with nothing for the user (a note, a started worker) answers IDLE_REPLY: Discord shows nothing.
+      let posted = false
       for (const part of splitReplies(event.data.text).filter((candidate) => candidate.text !== IDLE_REPLY)) {
+        posted = true
         // A <reply-to> tag picks the message a part answers; every other part replies to the turn's prompt.
         const replyTo = part.replyTo ?? draft.turn?.replyTo ?? null
         // The reply header already sets the text apart from the tool lines above.
-        emit({ type: 'markdown', text: part.text, blankLineBefore: draft.lastKind === 'tool' && !replyTo, replyTo })
+        emit({ type: 'markdown', text: part.text, blankLineBefore: draft.lastKind === 'tool' && !replyTo, replyTo, ...(draft.turn?.answers && { answers: draft.turn.answers }) })
         if (draft.turn) draft.turn.texted = true
+        if (draft.turn && promisesButtons(part.text)) draft.turn.promisedButtons = true
         draft.lastKind = 'text'
       }
+      if (posted) releaseHeldPrompts(context)
       return
     }
-    case 'session.retry.scheduled':
+    case 'session.retry.scheduled': {
+      if (isBillingError(event.data.error) && event.data.at - event.created >= (prefs.billingStopAfterMs ?? 5 * 60_000)) {
+        closeWaiting(context)
+        closeThinking(context)
+        const failure = newFailure({ error: event.data.error, at: event.created, model: draft.turn?.model ?? null })
+        if (draft.failure) emit({ type: 'edit', key: resumeKey(draft.failure.attempt), messages: [settledMessage(draft.failure, 'Stopped again on the same error')] })
+        draft.failure = failure
+        emit({ type: 'show', key: resumeKey(failure.attempt), messages: [failureMessage({ failure, models: prefs.models, first: [...draft.recentModels, ...(prefs.preferredModels ?? [])] })], replyTo: null, notify: true })
+        emit({ type: 'stop-run', sessionId: draft.sessionId, at: event.created })
+        return
+      }
+      if (event.data.at - event.created >= (prefs.retryNowAfterMs ?? 60_000)) {
+        closeWaiting(context)
+        const waiting = newWaiting({ error: event.data.error, at: event.created, until: event.data.at, attempt: event.data.attempt, model: draft.turn?.model ?? null })
+        draft.waiting = waiting
+        draft.lastRetryAt = event.created
+        emit({ type: 'show', key: resumeKey(waiting.attempt), messages: [waitingMessage({ waiting, models: prefs.models, first: [...draft.recentModels, ...(prefs.preferredModels ?? [])] })], replyTo: null, notify: true })
+        return
+      }
       if (draft.lastRetryAt !== null && event.created - draft.lastRetryAt < RETRY_NOTICE_INTERVAL_MS) return
       draft.lastRetryAt = event.created
       emit({ type: 'send', text: formatRetry({ attempt: event.data.attempt, delayMs: event.data.at - event.created, message: event.data.error.message }) })
       return
+    }
     // User `!cmd` (session.shell): shown at every verbosity.
     case 'session.shell.started':
       return toolLine(context, formatShellStarted(event.data.shell.command))
@@ -637,23 +779,42 @@ function applyRoot(context: Context & { event: V2Event }) {
     case 'session.compaction.failed':
       return toolLine(context, formatError(`compaction failed: ${event.data.error.message}`))
     case 'session.execution.succeeded': {
+      closeWaiting(context)
+      closeThinking(context)
       endCompaction(context)
+      releaseHeldPrompts(context)
       if (draft.turn) emitFooter({ ...context, turn: draft.turn, at: event.created, notify: !draft.turn.slept })
+      if (draft.turn?.model && draft.lastKind === null && !draft.turn.texted && !draft.turn.slept && !draft.coordinator) {
+        emit({ type: 'send', text: asSubtext('The agent ended this turn without a reply.') })
+      }
+      if (draft.turn?.promisedButtons && !draft.turn.showedButtons) emit({ type: 'send', text: asSubtext('The agent mentioned buttons, but sent none this turn. Reply in text instead.') })
+      draft.ended = draft.turn?.model ? { how: draft.agentUi.some((prompt) => prompt.sessionId === draft.sessionId) ? 'waiting' : 'finished', at: event.created } : null
       draft.turn = null
       draft.lastKind = null
       emit({ type: 'viewed', sessionId: draft.sessionId, idle: event.created })
       return
     }
-    case 'session.execution.failed':
+    case 'session.execution.failed': {
+      closeWaiting(context)
+      closeThinking(context)
       endCompaction(context)
+      const model = draft.turn?.model ?? null
+      releaseHeldPrompts(context)
       draft.turn = null
+      draft.ended = { how: 'failed', at: event.created }
       draft.lastKind = null
-      emit({ type: 'send', text: formatError(event.data.error.message), notify: true })
+      const failure = newFailure({ error: event.data.error, at: event.created, model })
+      draft.failure = failure
+      emit({ type: 'show', key: resumeKey(failure.attempt), messages: [failureMessage({ failure, models: prefs.models, first: [...draft.recentModels, ...(prefs.preferredModels ?? [])] })], replyTo: null, notify: true })
       emit({ type: 'viewed', sessionId: draft.sessionId, idle: event.created })
       return
+    }
     case 'session.execution.interrupted':
+      closeThinking(context)
       endCompaction(context)
+      releaseHeldPrompts(context)
       draft.turn = null
+      draft.ended = event.data.reason === 'user' ? { how: 'stopped', at: event.created } : event.data.reason === 'inactivity' ? { how: 'failed', at: event.created } : null
       draft.lastKind = null
       // A shutdown does not make the session idle in OpenCode.
       if (event.data.reason !== 'shutdown') emit({ type: 'viewed', sessionId: draft.sessionId, idle: event.created })
@@ -668,6 +829,8 @@ function applyRoot(context: Context & { event: V2Event }) {
       // Each user prompt the run takes gets its own reply; synthetic items keep the current one.
       // An acked item's "Queued message sent" reply already marks where its answer starts.
       if (item && draft.turn) draft.turn.replyTo = item.acked ? null : item.replyTo
+      const given = item?.messageId ?? item?.parts?.findLast((part) => part.messageId)?.messageId
+      if (given && draft.turn) draft.turn.answers = given
       if (queued && draft.turn?.model) {
         emitFooter({ ...context, turn: draft.turn, at: event.created, notify: false })
         draft.turn.startedAt = event.created
@@ -717,14 +880,14 @@ function applyTool(context: Context & { event: V2Event; label: string | undefine
   const { draft, event, prefs, label, render } = context
   switch (event.type) {
     case 'session.tool.input.started':
-      draft.tools[toolKey(event.data)] = { name: event.data.name, phase: 'input', subagent: null, innerShell: false, shell: null }
+      draft.tools[toolKey(event.data)] = { sessionId: event.data.sessionID, name: event.data.name, phase: 'input', subagent: null, innerShell: false, shell: null }
       return
     case 'session.tool.called': {
       const key = toolKey(event.data)
       const name = draft.tools[key]?.name ?? 'tool'
       const input = event.data.input
       const shell = name === 'shell' ? { id: null, description: stringInput(input, 'description') || stringInput(input, 'command') } : null
-      const tool: ToolCall = { name, phase: 'called', subagent: null, innerShell: false, shell }
+      const tool: ToolCall = { sessionId: event.data.sessionID, name, phase: 'called', subagent: null, innerShell: false, shell }
       if (name === 'subagent') {
         const reused = typeof input['sessionID'] === 'string' ? draft.children[input['sessionID']] : undefined
         const call = { agent: stringInput(input, 'agent'), description: stringInput(input, 'description'), background: input['background'] === true }
@@ -772,7 +935,7 @@ function applyTool(context: Context & { event: V2Event; label: string | undefine
       }
       delete draft.tools[key]
       if (event.type === 'session.tool.success' || !render) return
-      if (event.data.error.type === 'aborted' || name === 'question' || name.startsWith('kimaki_')) return
+      if (event.data.error.type === 'aborted' || event.data.metadata?.['interrupted'] === true || name === 'question' || name.startsWith('kimaki_')) return
       toolLine(context, formatToolFailed({ name, message: event.data.error.message, label }))
       return
     }
@@ -806,22 +969,57 @@ function finishShell({
 
 const BUTTON_STYLES = { white: ButtonStyle.Secondary, blue: ButtonStyle.Primary, green: ButtonStyle.Success, red: ButtonStyle.Danger } as const
 
+export function sameQuestion(prompts: readonly AgentPrompt[], id: string): string[] {
+  const labels = (prompt: AgentPrompt) => JSON.stringify([prompt.sessionId, prompt.buttons?.map((item) => item.label)])
+  const asked = prompts.find((prompt) => prompt.id === id || prompt.was?.includes(id))
+  if (!asked?.buttons) return asked ? [id] : []
+  return prompts.filter((prompt) => prompt.buttons && labels(prompt) === labels(asked)).map((prompt) => prompt.id)
+}
+
 function showAgentPrompt({ draft, emit, prompt }: Pick<Context, 'draft' | 'emit'> & { prompt: AgentPrompt }) {
-  const buttons = prompt.buttons?.map((item, index) => button({ customId: `action_button:${prompt.id}:${index}`, label: item.label, style: BUTTON_STYLES[item.color] }))
-    ?? [button({ customId: `file_upload_btn:${prompt.id}`, label: 'Upload files' })]
   draft.agentUi.push(prompt)
+  if (draft.turn && prompt.buttons) {
+    draft.heldUi = [...(draft.heldUi ?? []), prompt.id]
+    return
+  }
+  postAgentPrompt({ draft, emit, prompt })
+}
+
+function postAgentPrompt({ draft, emit, prompt }: Pick<Context, 'draft' | 'emit'> & { prompt: AgentPrompt }) {
+  const buttons = prompt.buttons?.map((item, index) => button({ customId: `action_button:${prompt.id}:${index}`, label: item.label, style: BUTTON_STYLES[item.color] }))
+    ?? [button({ customId: `file_upload_btn:${prompt.id}`, label: 'Upload files', style: ButtonStyle.Success })]
   emit({ type: 'show', key: `agent:${prompt.id}`, replyTo: null, notify: true, messages: [{ content: prompt.prompt ?? '', components: [buttonRow(buttons)] }] })
+  if (!prompt.buttons) return
+  const older = sameQuestion(draft.agentUi, prompt.id).filter((id) => id !== prompt.id)
+  const was = draft.agentUi.flatMap((other) => (older.includes(other.id) ? [other.id, ...(other.was ?? [])] : []))
+  draft.agentUi = draft.agentUi.filter((other) => !older.includes(other.id)).map((other) => (other.id === prompt.id && was.length > 0 ? { ...other, was } : other))
+  for (const id of older) emit({ type: 'edit', key: `agent:${id}`, messages: [], remove: true, once: `agent:${prompt.id}` })
+}
+
+function releaseHeldPrompts({ draft, emit }: Pick<Context, 'draft' | 'emit'>) {
+  const held = draft.heldUi ?? []
+  if (held.length === 0) return
+  draft.heldUi = []
+  for (const [index, id] of held.entries()) {
+    const prompt = draft.agentUi.find((candidate) => candidate.id === id)
+    if (!prompt) continue
+    if (prompt.buttons && sameQuestion(draft.agentUi, id).some((other) => held.indexOf(other) > index)) draft.agentUi = draft.agentUi.filter((other) => other.id !== id)
+    else postAgentPrompt({ draft, emit, prompt })
+  }
 }
 
 function dismissAgentPrompts({ draft, emit, ids, result = 'dismissed' }: Pick<Context, 'draft' | 'emit'> & { ids: readonly string[]; result?: string }) {
   if (ids.length === 0) return
   draft.agentUi = draft.agentUi.filter((prompt) => !ids.includes(prompt.id))
-  for (const id of ids) emit({ type: 'edit', key: `agent:${id}`, messages: [textOnly(asSubtext(result))] })
+  const held = new Set(draft.heldUi ?? [])
+  draft.heldUi = (draft.heldUi ?? []).filter((id) => !ids.includes(id))
+  for (const id of ids) if (!held.has(id)) emit({ type: 'edit', key: `agent:${id}`, messages: [textOnly(asSubtext(result))] })
 }
 
 function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEvent }) {
   switch (event.type) {
     case 'kimaki.agent-ui':
+      if (draft.turn && event.prompt.buttons) draft.turn.showedButtons = true
       return showAgentPrompt({ draft, emit, prompt: event.prompt })
     case 'kimaki.agent-ui-dismiss':
       return dismissAgentPrompts({ draft, emit, ids: [event.id], result: event.result })
@@ -829,13 +1027,15 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
       if (draft.turn) draft.turn.slept = true
       return
     case 'kimaki.command':
-      draft.commandPending = { text: event.text, username: event.username, messageId: event.messageId, echo: event.echo }
+      draft.commandPending = { text: event.text, username: event.username, messageId: event.messageId, echo: event.echo, ...(event.added && { added: event.added }) }
       return
+    case 'kimaki.queue.replacing':
+      return replacingQueued({ draft, emit }, event)
     case 'kimaki.command-failed':
       draft.commandPending = null
       return
     case 'kimaki.replay':
-      for (const effect of replayEffects({ messages: event.messages, prefs, note: event.note })) emit(effect)
+      for (const effect of replayEffects({ messages: event.messages, prefs, note: event.note, ...(event.mirrorFromThread && draft.home && { peer: { threadId: event.mirrorFromThread, home: draft.home } }) })) emit(effect)
       draft.lastKind = null
       return
     case 'kimaki.child': {
@@ -860,23 +1060,34 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
       if (event.directory) draft.directory = event.directory
       // Executions that started or ended while disconnected. Their footer is lost.
       const active = new Set(event.activeSessionIds)
-      for (const [id, child] of Object.entries(draft.children)) child.running = active.has(id)
-      for (const [id, btw] of Object.entries(draft.btws)) btw.running = active.has(id)
+      const stale = draft.seenAt > event.at
+      for (const [id, child] of Object.entries(draft.children)) child.running = active.has(id) || (stale && child.running)
+      for (const [id, btw] of Object.entries(draft.btws)) btw.running = active.has(id) || (stale && btw.running)
       const activeShells = new Set(event.activeShellIds)
       for (const id of Object.keys(draft.shells)) {
-        if (!activeShells.has(id)) delete draft.shells[id]
+        if (!activeShells.has(id) && !stale) delete draft.shells[id]
       }
-      if (!active.has(draft.sessionId)) draft.turn = null
-      else draft.turn ??= newTurn(event.at)
+      if (!stale) for (const id of activeShells) if (draft.shells[id] === undefined) draft.shells[id] = null
+      if (!active.has(draft.sessionId)) {
+        if (!stale) {
+          releaseHeldPrompts({ draft, emit })
+          if (draft.turn) draft.ended = null
+          draft.turn = null
+        }
+      } else {
+        draft.turn ??= newTurn(event.at)
+        draft.ended = null
+        if (!draft.turn.model && event.model) draft.turn.model = event.model
+      }
       // Nothing runs: tool calls whose end was missed while disconnected are over.
-      if (!isBusy(draft)) draft.tools = {}
+      if (!isBusy(draft) && !stale) draft.tools = {}
       for (const session of event.sessions) {
         const isRoot = session.sessionId === draft.sessionId
         const child = draft.children[session.sessionId]
         const btw = btwOf(draft, session.sessionId)
         if (!isRoot && !child && !btw) continue
         const label = btw ? 'btw' : (child?.agent ?? null)
-        if (session.inbox) hydrateQueue({ draft, emit, inbox: session.inbox })
+        if (session.inbox) hydrateQueue({ draft, emit, inbox: session.inbox, importedPeer: isRoot ? event.importedPeer : undefined })
         hydrateForms({ draft, emit, sessionId: session.sessionId, forms: session.forms, label })
         hydratePermissions({ draft, emit, sessionId: session.sessionId, requests: session.permissions, label })
       }
@@ -885,19 +1096,23 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
   }
 }
 
-// The last text and tool blocks of the assistant messages, like live output
-// (V1 /resume and /fork showed the last 30 parts). User messages are skipped.
 export function replayEffects({
   messages,
   prefs,
   note,
+  peer,
 }: {
   messages: readonly SessionMessageInfo[]
   prefs: Prefs
   note: string
+  peer?: { threadId: string; home: string }
 }): Effect[] {
-  type Block = { kind: 'text' | 'tool'; text: string }
+  type Block = { kind: 'text' | 'tool'; text: string } | { kind: 'media'; effect: NonNullable<ReturnType<typeof replayPeerMedia>> }
   const blocks = messages.flatMap((message): Block[] => {
+    if (peer && message.type === 'user') {
+      const effect = replayPeerMedia(message, peer)
+      return effect ? [{ kind: 'media', effect }] : []
+    }
     if (message.type !== 'assistant') return []
     return message.content.flatMap((part): Block[] => {
       if (part.type === 'text') {
@@ -916,6 +1131,7 @@ export function replayEffects({
   const kept = blocks.slice(-REPLAY_LIMIT)
   const skipped = blocks.length - kept.length
   const effects = kept.map((block, index): Effect => {
+    if (block.kind === 'media') return block.effect
     const previous = kept[index - 1]?.kind ?? null
     if (block.kind === 'text') return { type: 'markdown', text: block.text, blankLineBefore: previous === 'tool', replyTo: null }
     return { type: 'send', text: previous === 'text' ? `\n${block.text}` : block.text }

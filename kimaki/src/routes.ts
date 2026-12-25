@@ -1,19 +1,8 @@
-// Input parsers: every Discord input becomes one Route (spec 9.4). Pure.
-// Text messages, slash commands and voice transcriptions all produce the
-// same shape, so dispatch never knows where a route came from.
-//
-//   "!pnpm test"            shell
-//   "text. btw" / "\nbtw"   btw        (a fork answers here, as a reply)
-//   "text. fork"            fork       (fork into a new thread)
-//   "text. queue" / ". q"   queue      (after the current run)
-//   "/review args"          command    (if OpenCode knows the command)
-//   anything else           steer      (interrupts the current run)
-
 export type Route =
   // `agent`: a voice message asked for this agent (spec 9.4).
-  | { kind: 'steer' | 'queue' | 'btw' | 'fork' | 'new-session'; text: string; agent?: string }
+  | { kind: 'steer' | 'add' | 'queue' | 'btw' | 'fork' | 'new-session'; text: string; agent?: string }
   | { kind: 'shell'; command: string }
-  | { kind: 'command'; name: string; arguments: string; queue: boolean }
+  | { kind: 'command'; name: string; arguments: string; queue: boolean; add?: boolean }
   // `/<skill>-skill args`: a prompt with the skill attached.
   | { kind: 'skill'; id: string; arguments: string }
 

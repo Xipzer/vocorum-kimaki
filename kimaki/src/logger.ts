@@ -17,6 +17,7 @@ import { log as clackLog, S_BAR, S_ERROR, S_INFO, S_WARN } from '@clack/prompts'
 import * as errore from 'errore'
 
 import { ConfigError } from './errors.ts'
+import { maskSecrets } from './secret-mask.ts'
 
 type LogArg = string | number | Error
 type Level = 'log' | 'info' | 'warn' | 'error'
@@ -105,10 +106,9 @@ function time(): string {
 }
 
 function write({ level, prefix, args }: { level: Level; prefix: string; args: LogArg[] }) {
-  // Strings joined by spaces; an Error after text is joined with ": ".
-  const text = args
+  const text = maskSecrets(args
     .map((arg, index) => `${index === 0 ? '' : arg instanceof Error ? ': ' : ' '}${arg instanceof Error ? errorChain(arg) : String(arg)}`)
-    .join('')
+    .join(''))
   const error = level === 'error' ? args.find((arg): arg is Error => arg instanceof Error) : undefined
   const stack = error && rootStack(error)
   const fd = logTarget.fd

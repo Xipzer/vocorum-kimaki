@@ -2,6 +2,7 @@
 // and binds sessions to them (spec 27.2). New sessions, /resume, /fork,
 // /fork-subagent, `. fork` threads, `. btw` sessions, the session marker and the instructions entry.
 
+import { createLocationLists, type LocationLists } from './location-lists.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -33,17 +34,22 @@ import {
 import { noteWorkerStarted } from './coordinator.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import { asSubtext, SILENT_MESSAGE_FLAGS } from './format-parts.ts'
+import { isPeerMarker } from './mirror.ts'
 import { createLogger } from './logger.ts'
 import type { OpenCodeClient, OpencodeEndpoint } from './opencode-server.ts'
 import { logPrompt, prompt, runInSession, type Sender } from './prompt.ts'
+import { boundChannel } from './bound-channels.ts'
 import { replaceProjectChannel } from './project.ts'
 import { discordMessageId, formatEcho, formatEchoReply } from './queue.ts'
+import type { VoiceNote } from './voice-note.ts'
 import type { Route } from './routes.ts'
 import * as schema from './schema.ts'
 import { disabledSkillRules } from './builtin-skills.ts'
+import { recordPromptLinks } from './session-links.ts'
 import { transcriptsDir } from './session-events.ts'
 import { baseInstructions, INSTRUCTION_KEY, type ScheduledRun } from './system-prompt.ts'
 import { createWorktree, isLinkedWorktree, resolveWorkingDirectory } from './worktrees.ts'
+import { JOB_INSTRUCTIONS } from './jobs.ts'
 
 const logger = createLogger('SESSIONS')
 
@@ -225,6 +231,13 @@ export async function primaryAgents(bot: Pick<Bot, 'opencode'>, directory: strin
   return agents.data.filter((agent) => agent.mode !== 'subagent' && !agent.hidden)
 }
 
+const agentLists = new WeakMap<object, LocationLists<Exclude<Awaited<ReturnType<typeof primaryAgents>>, Error>[number]>>()
+export function listedAgents(bot: Pick<Bot, 'opencode'>, directory: string) {
+  let lists = agentLists.get(bot)
+  if (!lists) agentLists.set(bot, (lists = createLocationLists((dir) => primaryAgents(bot, dir))))
+  return lists(directory)
+}
+
 // What a new session of the channel starts with: its project folder, and the channel agent or OpenCode's default agent.
 export async function channelDefaults(bot: Pick<Bot, 'db' | 'opencode'>, channelId: string) {
   const row = await bot.db.query.channel_directories
@@ -247,8 +260,18 @@ export async function agentSelection(bot: Bot, { directory, agent }: { directory
   return { agent: selected.id, model }
 }
 
-// Models with credentials in this location, with their thinking levels (`variants`).
-export async function enabledModels(bot: Pick<Bot, 'opencode'>, directory: string) {
+const modelLists = new WeakMap<object, LocationLists<EnabledModel>>()
+type EnabledModel = Exclude<Awaited<ReturnType<typeof loadEnabledModels>>, Error>[number]
+
+export function enabledModels(bot: Pick<Bot, 'opencode'>, directory: string) {
+  let lists = modelLists.get(bot)
+  if (!lists) modelLists.set(bot, (lists = createLocationLists((dir) => loadEnabledModels(bot, dir), { machineWide: true })))
+  return lists(directory)
+}
+
+const shownProviders = new WeakMap<object, Map<string, string[]>>()
+
+async function loadEnabledModels(bot: Pick<Bot, 'opencode'>, directory: string) {
   const location = { directory }
   const load = () =>
     Promise.all([
@@ -256,11 +279,19 @@ export async function enabledModels(bot: Pick<Bot, 'opencode'>, directory: strin
       oc(bot, 'provider.list', (client) => client.provider.list({ location })),
     ])
   let [models, providers] = await load()
-  // TODO: drop the retry once OpenCode awaits location load. model.list and provider.list return
-  // empty data on the first call for a cold location (reproduced on v2.0.26 with a fresh directory).
-  for (let attempt = 0; attempt < 5 && !(models instanceof Error) && models.data.length === 0; attempt++) {
+  const before = shownProviders.get(bot.opencode)?.get(directory)
+  const providersOf = (list: typeof models) => (list instanceof Error ? [] : [...new Set(list.data.map((model) => model.providerID))].sort())
+  let last: string | null = null
+  for (let attempt = 0; attempt < 5 && !(models instanceof Error); attempt++) {
+    const now = providersOf(models)
+    if (now.length > 0 && (before ? before.every((id) => now.includes(id)) : now.join() === last)) break
+    last = now.join()
     await sleep(300)
     ;[models, providers] = await load()
+  }
+  if (!(models instanceof Error) && models.data.length > 0) {
+    if (!shownProviders.has(bot.opencode)) shownProviders.set(bot.opencode, new Map())
+    shownProviders.get(bot.opencode)!.set(directory, providersOf(models))
   }
   if (models instanceof Error) return models
   if (providers instanceof Error) return providers
@@ -394,12 +425,16 @@ async function putInstructions(
     disabled: bot.disabledPrompt,
   })
   const put = await oc(bot, 'instructions.entry.put', (client) =>
-    client.session.instructions.entry.put({ sessionID: sessionId, key: INSTRUCTION_KEY, value }),
+    client.session.instructions.entry.put({ sessionID: sessionId, key: INSTRUCTION_KEY, value: `${value}\n\n${JOB_INSTRUCTIONS}` }),
   )
   if (put instanceof Error) return put
 }
 
-export type PluginWait = (directory: string) => Promise<ConfigError | OpenCodeUnavailableError | OpenCodeError | void>
+export type PluginWait = (directory: string, waiting?: () => void) => Promise<ConfigError | OpenCodeUnavailableError | OpenCodeError | void>
+
+function waitingForPlugin(conversation: Conversation) {
+  void conversation.send({ content: '-# OpenCode is starting. Your message is queued and will run automatically.', allowedMentions: { parse: [] } }).catch((error:Error)=>logger.warn('plugin wait notice',error))
+}
 
 // The bot writes plugins/kimaki/ on start (opencode-server.ts), but
 // OpenCode's watcher picks it up a moment later: wait for it, bounded.
@@ -408,11 +443,13 @@ export type PluginWait = (directory: string) => Promise<ConfigError | OpenCodeUn
 // would silently run without it (no KIMAKI_TOOL_CALL, no turn context).
 // One per bot (bot.features.waitForPlugin).
 export function createPluginWait(bot: Pick<Bot, 'opencode'>): PluginWait {
-  return async (directory) => {
+  return async (directory, waiting) => {
     const location = { directory }
-    const deadline = Date.now() + 10_000
-    let loadError: string | undefined
-    while (Date.now() < deadline) {
+    const deadline = Date.now() + 180_000
+    const timer = waiting ? setTimeout(waiting,10_000) : undefined
+    using notice = { [Symbol.dispose]() { clearTimeout(timer) } }
+    let delay = 200
+    while (waiting || Date.now() < deadline) {
       const endpoint = bot.opencode.endpoint
       if (!endpoint) return new OpenCodeUnavailableError({ reason: 'not connected' })
       // The integration catalog waits for activations OpenCode already started; plugin.list does not.
@@ -426,16 +463,11 @@ export function createPluginWait(bot: Pick<Bot, 'opencode'>): PluginWait {
       if (plugins.data.some((plugin) => plugin.id === 'kimaki' && plugin.state.status === 'active')) return
       // A plugin that fails to load has no ID: find the shim directory by its path.
       const failed = plugins.data.find((plugin) => plugin.source.type === 'local' && path.basename(plugin.source.path) === 'kimaki')
-      loadError = failed?.state.status === 'failed' ? (failed.state.ref ?? failed.state.error) : undefined
-      await sleep(200)
-    }
-    if (loadError) {
-      // TODO: remove the restart hint once OpenCode's Bun evicts failed ESM loads. Bun 1.4.4 (OpenCode
-      // 2.2.5) keeps a link error of any non-entry module forever, `delete require.cache` included
-      // (1.4.1 recovers), so a reload in the middle of `pnpm build` stays broken after the build ends.
-      return new ConfigError({
-        reason: `Kimaki plugin failed to load in OpenCode (${loadError}); the OpenCode log has the cause. If it names code that no longer exists, OpenCode kept a stale failed load: run \`opencode service restart\``,
-      })
+      if (failed?.state.status === 'failed') {
+        return new ConfigError({reason:'The Kimaki plugin failed to load. Your message did not run. Check the OpenCode log before retrying.'})
+      }
+      await sleep(delay)
+      delay = Math.min(2_000,delay * 2)
     }
     return new ConfigError({
       reason: `Kimaki plugin is not active in OpenCode for ${directory}. Kimaki writes it to <OpenCode config dir>/plugins/kimaki/ on start; check \`opencode plugin list\` and the OpenCode logs`,
@@ -464,12 +496,13 @@ export async function ensureSessionMarker(
     userId: string
   },
 ): Promise<ConfigError | OpenCodeUnavailableError | OpenCodeError | DiscordError | void> {
-  const plugin = await bot.features.waitForPlugin(directory)
+  const plugin = await bot.features.waitForPlugin(directory,()=>waitingForPlugin(conversation))
   if (plugin instanceof Error) return plugin
   const info = await oc(bot, `get session ${sessionId}`, (client) => client.session.get({ sessionID: sessionId }))
   if (info instanceof Error) return info
   const marker = readMarker(info.metadata)
   if (marker && marker.dataDir === bot.dataDir && marker.lockPort === bot.lockPort) return
+  if (isPeerMarker(bot, marker)) return
   // Instructions first: the marker means "set up", so a failure here is retried on the next input.
   if (!marker) {
     logger.log(`adopting legacy session ${sessionId} of conversation ${conversation.id}`)
@@ -500,6 +533,7 @@ export async function refreshCliContext(bot: Bot) {
     const marker = readMarker(info.metadata)
     if (!marker) continue
     if (marker.dataDir === bot.dataDir && marker.lockPort === bot.lockPort) continue
+    if (isPeerMarker(bot, marker)) continue
     const metadata = { ...info.metadata, kimaki: { ...marker.fields, ...cliContext(bot) } }
     const result = await oc(bot, 'refresh Kimaki CLI context', (client) => client.session.update({ sessionID: sessionId, metadata }))
     if (result instanceof Error) return result
@@ -560,6 +594,7 @@ export async function startSession(
     showInput = startMessageId === null,
     threadName: explicitName,
     files: requestedFiles = [],
+    voiceNote,
     model: explicitModel,
     variant,
     permissions,
@@ -589,6 +624,7 @@ export async function startSession(
     // Default: the input text, flattened and cut to 80 chars.
     threadName?: string
     files?: readonly PromptFile[]
+    voiceNote?: VoiceNote
     // Overrides the channel model for this session.
     model?: ModelChoice
     // Thinking level of the session's model, checked against the model (`kimaki send --variant`).
@@ -641,7 +677,9 @@ export async function startSession(
       : null
     if (checkout instanceof Error) return checkout
     const directory = checkout?.directory ?? input.directory
-    const plugin = await bot.features.waitForPlugin(directory)
+    const plugin = await bot.features.waitForPlugin(directory,()=>{
+      void creating.then(created=>{ if (!(created instanceof Error)) waitingForPlugin(created.thread) })
+    })
     if (plugin instanceof Error) return plugin
     const chosen = await agentAndModel(bot, { defaults, route, directory, explicitModel, variant })
     if (chosen instanceof Error) return chosen
@@ -695,6 +733,7 @@ export async function startSession(
 
   const bound = await bindThread(bot, { threadId: thread.id, sessionId: session.id, channelId, directory, isNew: true })
   if (bound instanceof Error) return bound
+  await recordPromptLinks(bot, { sessionId: session.id, text, senderSessionId: sender?.sessionId, parentSessionId })
   if (!run) {
     const ready = checkout ? [`Worktree ready: \`${directory}\``, `Branch: \`${checkout.branch ?? 'detached'}\``] : []
     const posted = await thread
@@ -715,7 +754,7 @@ export async function startSession(
     bot.effects.run(thread.id, [{ type: 'send', text: formatEcho({ username: author.username, text: shown }), echo: true }])
   }
 
-  const base = { sessionId: session.id, threadId: thread.id, threadName, author, messageId, files, sender }
+  const base = { sessionId: session.id, threadId: thread.id, threadName, author, messageId, files, voiceNote, sender }
   // A new session has no run, question or permission to cancel: prompt directly instead of steer().
   const sent = route.kind === 'steer'
     ? await prompt(bot, { ...base, text: route.text, delivery: 'steer' })
@@ -735,12 +774,14 @@ export async function startCoordinator(
     author,
     messageId,
     files = [],
+    voiceNote,
   }: {
     channel: TextChannel
     route: Exclude<Route, { kind: 'btw' | 'fork' | 'new-session' | 'queue' }>
     author: Author
     messageId: string
     files?: readonly PromptFile[]
+    voiceNote?: VoiceNote
   },
 ): Promise<Error | { threadId: string; sessionId: string }> {
   logPrompt({ route, author, target: `new coordinator in channel ${channel.id}`, files })
@@ -750,7 +791,7 @@ export async function startCoordinator(
   if (defaults instanceof Error) return defaults
   if (!defaults) return new ConfigError({ reason: 'This channel is not configured with a project directory' })
   const directory = defaults.directory
-  const plugin = await bot.features.waitForPlugin(directory)
+  const plugin = await bot.features.waitForPlugin(directory,()=>waitingForPlugin(channel))
   if (plugin instanceof Error) return plugin
   const chosen = await agentAndModel(bot, { defaults, route, directory })
   if (chosen instanceof Error) return chosen
@@ -780,6 +821,7 @@ export async function startCoordinator(
     author,
     messageId,
     files,
+    voiceNote,
   })
   if (sent instanceof Error) return sent
   return { threadId: channel.id, sessionId: session.id }
@@ -913,20 +955,38 @@ export async function channelForSession(bot: Bot, sessionId: string) {
 
 export async function channelForDirectory(bot: Bot, directory: string) {
   const projects = await bot.db.query.channel_directories
-    .findMany()
+    .findMany({ orderBy: () => orm.sql`rowid` })
     .catch((cause) => new DbError({ operation: 'read channel_directories', cause }))
   if (projects instanceof Error) return projects
-  projects.sort((a, b) => b.directory.length - a.directory.length)
-  // Stored directories may be symlink aliases of the real path.
+  const live = await firstLive(bot, await projectsHolding(projects, directory))
+  if (live instanceof Error) return live
+  return live?.channel_id ?? new ConfigError({ reason: `No project channel for ${directory}. Pass --channel.` })
+}
+
+export async function projectsHolding<T extends { directory: string }>(projects: readonly T[], directory: string): Promise<T[]> {
   const matches = await Promise.all(
     projects.map(async (row) => !(await resolveWorkingDirectory({ projectDirectory: row.directory, candidate: directory }) instanceof Error)),
   )
-  const project = projects.find((_, index) => matches[index])
-  if (!project) return new ConfigError({ reason: `No project channel for ${directory}. Pass --channel.` })
-  const live = await liveProject(bot, project)
-  if (live instanceof Error) return live
-  return live.channel_id
+  return projects.filter((_, index) => matches[index]).sort((a, b) => b.directory.length - a.directory.length)
 }
+
+export async function projectAt(bot: Bot, directory: string) {
+  const rows = await bot.db.query.channel_directories
+    .findMany({ where: { directory: path.resolve(directory) }, orderBy: () => orm.sql`rowid` })
+    .catch((cause) => new DbError({ operation: 'read channel_directories', cause }))
+  return rows instanceof Error ? rows : firstLive(bot, rows)
+}
+
+async function firstLive<T extends Parameters<typeof liveProject>[1]>(bot: Bot, projects: readonly T[]) {
+  for (const project of projects) {
+    const live = await liveProject(bot, project)
+    if (live instanceof Error && isGone(live) && boundChannel(bot.dataDir, project.channel_id)) continue
+    return live
+  }
+  return null
+}
+
+const isGone = (error: Error) => error.cause instanceof DiscordAPIError && error.cause.code === RESTJSONErrorCodes.UnknownChannel
 
 // A project row with a channel that still exists in Discord. A text channel the
 // user deleted gets a new one for the same directory, and the row moves to it.
@@ -938,8 +998,7 @@ export async function liveProject<T extends { channel_id: string; directory: str
     .fetch(project.channel_id)
     .catch((cause) => new DiscordError({ operation: `fetch channel ${project.channel_id}`, cause }))
   if (!(fetched instanceof Error)) return project
-  const deleted = fetched.cause instanceof DiscordAPIError && fetched.cause.code === RESTJSONErrorCodes.UnknownChannel
-  if (!deleted || project.channel_type !== 'text' || !project.guild_id) return fetched
+  if (!isGone(fetched) || boundChannel(bot.dataDir, project.channel_id) || project.channel_type !== 'text' || !project.guild_id) return fetched
   const replaced = await replaceProjectChannel({
     api: new API(bot.discord.rest),
     db: bot.db,
@@ -1090,6 +1149,7 @@ export async function forkWithPrompt(
     author,
     messageId,
     files = [],
+    voiceNote,
     agent,
     model,
     parentSessionId,
@@ -1102,6 +1162,7 @@ export async function forkWithPrompt(
     author: Author
     messageId: string
     files?: readonly PromptFile[]
+    voiceNote?: VoiceNote
     // Another agent for the fork (voice message, `kimaki send --agent`); default keeps the source agent.
     agent?: string
     // `kimaki send --model/--variant` with `. fork`: only the fork switches, the source keeps its model.
@@ -1183,10 +1244,12 @@ export async function forkWithPrompt(
     threadId: thread.id,
     threadName: thread.name,
     text: forkPrompt({ text, parentSessionId: sourceSessionId, sourceThreadId: source.id, sessionId: forked.id, threadId: thread.id }),
+    said: text,
     author,
     messageId,
     delivery: 'steer',
     files,
+    voiceNote,
     sender,
   })
   if (sent instanceof Error) return sent
@@ -1221,6 +1284,7 @@ export async function askBtw(
     author,
     messageId,
     files = [],
+    voiceNote,
     agent,
     model,
     parentSessionId,
@@ -1235,6 +1299,7 @@ export async function askBtw(
     // The question's Discord message (or the /btw reply): the answer replies to it.
     messageId: string
     files?: readonly PromptFile[]
+    voiceNote?: VoiceNote
     // Another agent for the btw (/btw agent option, voice message); default keeps the source agent.
     agent?: string
     model?: ModelChoice | null
@@ -1292,10 +1357,12 @@ export async function askBtw(
     threadId: source.id,
     threadName: source.name,
     text: btwPrompt({ text, parentSessionId: sourceSessionId, sessionId: forked.id }),
+    said: text,
     author,
     messageId,
     delivery: 'steer',
     files,
+    voiceNote,
     sender,
     echo,
   })

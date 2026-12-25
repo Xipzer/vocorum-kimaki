@@ -12,9 +12,8 @@
 // Task runs are in-process calls of the same `send` action as `kimaki send`;
 // the task ID goes in session metadata.
 
-import { exec } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import { CronExpressionParser } from 'cron-parser'
 import {
   ButtonStyle,
@@ -29,18 +28,20 @@ import * as errore from 'errore'
 import * as orm from 'drizzle-orm'
 
 import { modelFlags, oc, projectOf, threadOfSession, type Bot } from './bot.ts'
+import { markRoutineThread } from './hub-threads.ts'
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError, DiscordError } from './errors.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { createLogger } from './logger.ts'
 import type { SendInput } from './lock-routes.ts'
+import { namedModel } from './commands/preference-commands.ts'
 import { send } from './prompt.ts'
-import { liveProject } from './sessions.ts'
+import { mayWrite } from './thread-questions.ts'
+import { liveProject, projectAt } from './sessions.ts'
 import * as schema from './schema.ts'
 import { parseFutureUtc, runDueWakes } from './sleeps.ts'
 
 const logger = createLogger('ROUTINE')
-const execAsync = promisify(exec)
 
 export type Clock = { now(): number }
 
@@ -202,6 +203,10 @@ function routineModel(flags: { model?: string; variant?: string }) {
   return { model: parsed.model ? `${parsed.model.providerID}/${parsed.model.id}` : undefined, variant: parsed.variant ?? undefined }
 }
 
+function knownLevel(bot: Bot, { model, variant, directory }: { model?: string; variant?: string; directory: string }) {
+  return namedModel(bot, { value: model && variant ? `${model}#${variant}` : model, directory })
+}
+
 function preview(prompt: string): string {
   const flat = prompt.replace(/\s+/g, ' ').trim()
   return flat.length <= 120 ? flat : `${flat.slice(0, 117)}...`
@@ -283,25 +288,57 @@ type RunOutcome =
   | { kind: 'busy'; sessionId: string }
   | { kind: 'skipped'; reason: string }
 
+const PRE_RUN_OUTPUT_LIMIT = 1024 * 1024
+
+function runCheck(command: string, { cwd, signal }: { cwd: string; signal: AbortSignal }) {
+  return new Promise<{ code: number | string; stdout: string; stderr: string }>((resolve) => {
+    const group = process.platform !== 'win32'
+    const child = spawn(command, { cwd, shell: true, detached: group, stdio: ['ignore', 'pipe', 'pipe'] })
+    const out = { stdout: '', stderr: '' }
+    const end = (code: number | string) => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', stop)
+      resolve({ code, ...out })
+    }
+    const kill = (why: string) => {
+      try { if (group) process.kill(-child.pid!, 'SIGTERM'); else child.kill() } catch {  }
+      end(why)
+    }
+    const stop = () => kill('stopped')
+    const timer = setTimeout(() => kill('it took more than 10 minutes'), PRE_RUN_TIMEOUT_MS)
+    signal.addEventListener('abort', stop)
+    for (const name of ['stdout', 'stderr'] as const) {
+      child[name].setEncoding('utf8').on('data', (text: string) => {
+        out[name] += text
+        if (out[name].length > PRE_RUN_OUTPUT_LIMIT) kill('too much output')
+      })
+    }
+    child.on('error', (error) => end(error.message))
+    child.on('close', (code, by) => end(code ?? by ?? 'an error'))
+    if (signal.aborted) stop()
+  })
+}
+
 // Exit 0 runs the task with stdout appended; any other exit skips this occurrence.
-async function preRun({ row, job }: { row: TaskRow; job: TaskJob }): Promise<ConfigError | { prompt: string } | { skip: string }> {
+async function preRun({ row, job, signal }: { row: TaskRow; job: TaskJob; signal: AbortSignal }): Promise<ConfigError | { prompt: string } | { skip: string } | 'stopped'> {
   const command = job.preRun
   const prompt = job.send.prompt
   if (!command) return { prompt }
   if (!row.project_directory) return new ConfigError({ reason: `Routine ${row.id} has a pre-run command but no project directory` })
-  const result = await execAsync(command, { cwd: row.project_directory, timeout: PRE_RUN_TIMEOUT_MS })
-    .catch((cause: Error & { code?: number | string; stdout?: string; stderr?: string }) => cause)
+  const result = await runCheck(command, { cwd: row.project_directory, signal })
+  if (result.code !== 0 && signal.aborted) return 'stopped'
   if (result.stderr) logger.log(`routine ${row.id} pre-run stderr:\n${result.stderr}`)
-  if (result instanceof Error) {
-    logger.log(`routine ${row.id} pre-run exited with ${result.code ?? 'an error'}, skipping this run`)
-    return { skip: `pre-run exited with ${result.code ?? result.message}` }
+  if (result.code !== 0) {
+    const ended = typeof result.code === 'number' ? `exited with ${result.code}` : `ended: ${result.code}`
+    logger.log(`routine ${row.id} pre-run ${ended}, skipping this run`)
+    return { skip: `pre-run ${ended}` }
   }
   const output = result.stdout.trim()
   logger.log(`routine ${row.id} pre-run passed`)
   return { prompt: output ? `${prompt}\n\n## Pre-run command output\n\n${output}` : prompt }
 }
 
-async function execute(bot: Bot, row: TaskRow): Promise<Error | RunOutcome> {
+async function execute(bot: Bot, row: TaskRow, signal: AbortSignal): Promise<Error | RunOutcome | 'stopped'> {
   const job = decodeTaskPayload(row.payload_json)
   if (job instanceof Error) return job
   if (job.send.permissions?.length && (job.send.threadId || job.send.notifyOnly)) {
@@ -314,8 +351,8 @@ async function execute(bot: Bot, row: TaskRow): Promise<Error | RunOutcome> {
     if (active instanceof Error) return active
     if (lastSession in active) return { kind: 'busy', sessionId: lastSession }
   }
-  const checked = await preRun({ row, job })
-  if (checked instanceof Error) return checked
+  const checked = await preRun({ row, job, signal })
+  if (checked instanceof Error || checked === 'stopped') return checked
   if ('skip' in checked) return { kind: 'skipped', reason: checked.skip }
   // Deleted or edited during the pre-run: this occurrence no longer exists.
   const current = await bot.db.query.scheduled_tasks
@@ -339,10 +376,12 @@ async function execute(bot: Bot, row: TaskRow): Promise<Error | RunOutcome> {
   }
   const sent = await send(bot, input, { localOnly: true, task })
   if (sent instanceof Error) return sent
+  if (!job.send.threadId && sent.threadId) await markRoutineThread(bot, sent.threadId)
   return { kind: 'ran', threadId: sent.threadId, sessionId: sent.sessionId }
 }
 
 const running = orm.eq(schema.scheduled_tasks.status, 'running')
+const stopping = new WeakMap<Bot, AbortController>()
 
 async function finish(
   bot: Bot,
@@ -396,26 +435,33 @@ async function runTask(bot: Bot, { id, dueAt }: { id: number; dueAt: Date | null
   const row = claimed[0]
   if (!row) return new ConfigError({ reason: `Routine #${id} is already running or no longer planned` })
   logger.log(`running routine ${row.id}`)
-  const outcome = await execute(bot, row)
+  const outcome = await execute(bot, row, stopping.get(bot)?.signal ?? new AbortController().signal)
+  if (outcome === 'stopped') return { kind: 'skipped', reason: `Kimaki stopped during its pre-run. ${row.next_run_at.getTime() <= time ? 'It runs again after the start.' : 'Run it again after the start.'}` }
   const finished = await finish(bot, { row, nextRunAt: nextRunOf({ row, now: time }), outcome })
   if (finished instanceof Error) return finished
   return outcome
 }
 
 
-// Wakes first: they are quick, while a task can wait for its pre-run.
-// One at a time: runs share the OpenCode service and Discord rate limits.
-async function runDueTasks(bot: Bot): Promise<void> {
+async function runDueTasks(bot: Bot): Promise<Promise<void>[]> {
   const time = bot.clock.now()
   await runDueWakes(bot, { time, limit: DUE_BATCH })
   const tasks = await bot.db.query.scheduled_tasks
     .findMany({ where: { status: 'planned', next_run_at: { lte: new Date(time) } }, orderBy: { next_run_at: 'asc', id: 'asc' }, limit: DUE_BATCH })
     .catch((cause) => new DbError({ operation: 'read due routines', cause }))
-  if (tasks instanceof Error) return logger.error(tasks)
-  for (const row of tasks) {
+  if (tasks instanceof Error) return logger.error(tasks), []
+  const run = async (row: TaskRow) => {
     const ran = await runTask(bot, { id: row.id, dueAt: row.next_run_at })
     if (ran instanceof Error) logger.warn(ran)
   }
+  const checks = (row: TaskRow) => {
+    const job = decodeTaskPayload(row.payload_json)
+    return !(job instanceof Error) && Boolean(job.preRun)
+  }
+  const [slow, quick] = [tasks.filter(checks), tasks.filter((row) => !checks(row))]
+  const beside = slow.map((row) => run(row).catch((cause) => logger.error(`routine ${row.id} failed`, cause)))
+  for (const row of quick) await run(row)
+  return beside
 }
 
 // --- Writers behind the lock server and /routines.
@@ -434,6 +480,8 @@ export async function createTask(bot: Bot, { send: input, options }: { send: Sen
   if ((input.threadId || input.sessionId) && (!threadId || !roots[threadId])) {
     return new ConfigError({ reason: 'Schedule thread routines on the machine that owns the thread (no local session for it)' })
   }
+  const no = threadId && input.senderSessionId ? await mayWrite(bot, { sessionId: input.senderSessionId, to: threadId }) : null
+  if (no) return no
   if (threadId && input.notifyOnly) return new ConfigError({ reason: '--notify-only needs --channel or --project, not a thread' })
   if (threadId && input.permissions?.length) return new ConfigError({ reason: '--permission applies only to new sessions, not a thread' })
   const project = await (async () => {
@@ -445,14 +493,17 @@ export async function createTask(bot: Bot, { send: input, options }: { send: Sen
       if (!channelId) return null
       return projectOf(bot, channelId)
     }
+    if (!input.channelId) return projectAt(bot, input.project!)
     const row = await bot.db.query.channel_directories
-      .findFirst({ where: input.channelId ? { channel_id: input.channelId } : { directory: path.resolve(input.project!) } })
+      .findFirst({ where: { channel_id: input.channelId } })
       .catch((cause) => new DbError({ operation: 'resolve routine project', cause }))
     if (row instanceof Error || !row) return row
     return liveProject(bot, row)
   })()
   if (project instanceof Error) return project
   if (!project) return new ConfigError({ reason: 'Schedule routines on the machine that owns the channel (no local project for it)' })
+  const known = await knownLevel(bot, { ...model, directory: project.directory })
+  if (known instanceof Error) return known
   // The encoder keeps only the fields of the target kind.
   const target = threadId ? { threadId } : { channelId: project.channel_id }
   const payload = encodeTaskPayload({
@@ -495,6 +546,8 @@ export async function editTask(bot: Bot, edit: TaskEdit) {
   if (user instanceof Error) return user
   const model = routineModel({ model: edit.model === undefined ? job.send.model : edit.model || undefined, variant: edit.variant || undefined })
   if (model instanceof Error) return model
+  const known = edit.model || edit.variant ? await knownLevel(bot, { ...model, directory: row.project_directory ?? '' }) : null
+  if (known instanceof Error) return known
   const when = edit.sendAt === undefined ? null : parseSendAt({ value: edit.sendAt, now: bot.clock.now() })
   if (when instanceof Error) return when
   // Empty strings clear optional values, like V1.
@@ -574,8 +627,8 @@ async function renderTasks(bot: Bot, { notice, guildId }: { notice: string | nul
       {
         type: ComponentType.ActionRow,
         components: [
-          ...(task.status === 'planned' ? [{ type: ComponentType.Button as const, style: ButtonStyle.Primary as const, label: 'Run now', custom_id: `${TASK_RUN_PREFIX}${task.id}` }] : []),
-          { type: ComponentType.Button, style: ButtonStyle.Secondary, label: 'Delete', custom_id: `${TASK_DELETE_PREFIX}${task.id}` },
+          ...(task.status === 'planned' ? [{ type: ComponentType.Button as const, style: ButtonStyle.Success as const, label: 'Run now', custom_id: `${TASK_RUN_PREFIX}${task.id}` }] : []),
+          { type: ComponentType.Button, style: ButtonStyle.Danger, label: 'Delete', custom_id: `${TASK_DELETE_PREFIX}${task.id}` },
         ],
       },
     ]
@@ -640,16 +693,24 @@ export function createScheduler({
   intervalMs: number | null
 }) {
   const loop: { timer: ReturnType<typeof setInterval> | null; tick: Promise<void> | null } = { timer: null, tick: null }
+  const beside = new Set<Promise<void>>()
+  stopping.set(bot, new AbortController())
+
+  async function runDue(): Promise<Promise<void>[]> {
+    const runs = await runDueTasks(bot)
+    for (const run of runs) beside.add(run), void run.finally(() => beside.delete(run))
+    return runs
+  }
 
   function tick(): void {
     if (loop.tick) return
-    loop.tick = runDueTasks(bot)
+    loop.tick = runDue().then(() => undefined)
       .catch((cause) => logger.error('scheduler tick failed', cause))
       .finally(() => { loop.tick = null })
   }
 
   return {
-    runDueTasks: () => runDueTasks(bot),
+    runDueTasks: async () => void (await Promise.all(await runDue())),
     // A bot that died mid-run left its tasks "running"; this process runs none yet.
     async start(): Promise<DbError | void> {
       const recovered = await bot.db.update(schema.scheduled_tasks).set({ status: 'planned', running_started_at: null })
@@ -664,7 +725,9 @@ export function createScheduler({
     async stop(): Promise<void> {
       if (loop.timer) clearInterval(loop.timer)
       loop.timer = null
+      stopping.get(bot)?.abort()
       await loop.tick
+      await Promise.all(beside)
     },
   }
 }

@@ -3,6 +3,7 @@
 // /redo) and info (/context-usage, /session-id, /diff). They only call the
 // writers in prompt.ts and sessions.ts; session output comes from events.
 
+import { createLocationLists, type LocationLists } from '../location-lists.ts'
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -34,7 +35,7 @@ import { abort, clearQueue, dispatch, redo, undo } from '../prompt.ts'
 import { formatCleared } from '../queue.ts'
 import type { Route } from '../routes.ts'
 import { formatDuration, type Message } from '../session-events.ts'
-import { askBtw, endCoordinator, primaryAgents } from '../sessions.ts'
+import { askBtw, endCoordinator, listedAgents } from '../sessions.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -126,6 +127,7 @@ async function queueInput(bot: Bot, { interaction, conversation, route, echo }: 
   const author = authorOf(interaction)
   const reply = await replyWithEcho(interaction, { author, text: echo })
   if (reply instanceof Error) return replyError(interaction, reply)
+  bot.features.askers.heard(reply.id, interaction.user.id)
   const result = await dispatch(bot, { conversation, route, author, messageId: reply.id })
   if (result instanceof Error) return replyError(interaction, result)
 }
@@ -143,15 +145,28 @@ async function queueOpencodeCommand(bot: Bot, interaction: ChatInputCommandInter
   return queueInput(bot, { interaction, conversation, route: { kind: 'command', name, arguments: args, queue: true }, echo })
 }
 
+const commandListsOf = new WeakMap<Bot, LocationLists<{ name: string; description?: string }>>()
+function commandLists(bot: Bot) {
+  let lists = commandListsOf.get(bot)
+  if (!lists) {
+    lists = createLocationLists(async (directory) => {
+      const commands = await oc(bot, 'command.list', (client) => client.command.list({ location: { directory } }))
+      return commands instanceof Error ? commands : commands.data
+    })
+    commandListsOf.set(bot, lists)
+  }
+  return lists
+}
+
 async function queueCommandChoices(bot: Bot, interaction: AutocompleteInteraction) {
   const target = await resolveTarget(bot, interaction.channelId)
   if (target instanceof Error) return respondChoices(interaction, target)
-  const commands = await oc(bot, 'command.list', (client) => client.command.list({ location: { directory: target.directory } }))
+  const commands = await commandLists(bot)(target.directory)
   if (commands instanceof Error) return respondChoices(interaction, commands)
   const query = interaction.options.getFocused().toLowerCase()
   return respondChoices(
     interaction,
-    commands.data
+    commands
       .filter((command) => !SKIPPED_COMMANDS.has(command.name) && command.name.toLowerCase().includes(query))
       .map((command) => ({ name: `/${command.name}${command.description ? ` - ${command.description}` : ''}`, value: command.name })),
   )
@@ -164,6 +179,17 @@ async function clearQueueCommand(bot: Bot, interaction: ChatInputCommandInteract
   const count = result.cleared.length
   const status = count === 0 ? 'No queued messages' : `Cleared ${count} queued message${count > 1 ? 's' : ''}`
   await interaction.editReply({ content: formatCleared({ status, texts: result.cleared }), allowedMentions: { parse: [] } })
+}
+
+async function mergeQueueCommand(bot: Bot, interaction: ChatInputCommandInteraction, { conversation }: SessionTarget) {
+  await interaction.deferReply()
+  const auto = interaction.options.getBoolean('auto')
+  if (auto !== null) bot.features.queueMerge.setAuto(bot, conversation.id, auto)
+  const result = auto === false ? { merged: 0 } : await bot.features.queueMerge.merge(bot, conversation.id)
+  if (result instanceof Error) return replyError(interaction, result)
+  const done = result.merged > 1 ? `Merged ${result.merged} queued messages into one.` : 'Fewer than two messages are queued: nothing to merge.'
+  const setting = auto === null ? '' : auto ? ' From now on this thread merges them by itself.' : ' This thread no longer merges them by itself.'
+  await interaction.editReply({ content: asSubtext(`${auto === false ? '' : done}${setting}`.trim()), allowedMentions: { parse: [] } })
 }
 
 // The echo reply holds the question: the btw answers it with Discord replies, like a `. btw` message.
@@ -180,7 +206,7 @@ async function btwCommand(bot: Bot, interaction: ChatInputCommandInteraction, { 
 async function btwAgentChoices(bot: Bot, interaction: AutocompleteInteraction) {
   const target = await resolveTarget(bot, interaction.channelId)
   if (target instanceof Error) return respondChoices(interaction, target)
-  const agents = await primaryAgents(bot, target.directory)
+  const agents = await listedAgents(bot, target.directory)
   if (agents instanceof Error) return respondChoices(interaction, agents)
   const query = interaction.options.getFocused().toLowerCase()
   return respondChoices(
@@ -374,6 +400,13 @@ export const threadRoutes: InteractionRoutes = {
         .setDescription('Remove queued messages')
         .addIntegerOption((option) => option.setName('position').setDescription('Only this position (1 = next)').setMinValue(1)),
       run: inThread(clearQueueCommand),
+    },
+    'merge-queue': {
+      definition: new SlashCommandBuilder()
+        .setName('merge-queue')
+        .setDescription('Fold the queued messages into one, answered in one turn')
+        .addBooleanOption((option) => option.setName('auto').setDescription('Keep doing it in this thread whenever two or more wait (false stops it)')),
+      run: inThread(mergeQueueCommand),
     },
     'queue-command': {
       definition: new SlashCommandBuilder()

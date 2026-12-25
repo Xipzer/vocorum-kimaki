@@ -151,7 +151,7 @@ export async function startLockServer({ port, dataDir, supervised = false, evict
     let size = 0
     for await (const chunk of req) {
       size += chunk.length
-      if (size > 1_048_576) return json(413, { error: 'Request is larger than 1 MiB' })
+      if (size > 8 * 1_048_576) return json(413, { error: 'Request is larger than 8 MiB' })
       chunks.push(Buffer.from(chunk))
     }
     const parsed = errore.try(() => ({ input: JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }),
@@ -198,6 +198,7 @@ export async function startLockServer({ port, dataDir, supervised = false, evict
   const written = await fs.promises.mkdir(dataDir, { recursive: true, mode: 0o700 })
     .then(() => fs.promises.writeFile(tokenFile, token, { mode: 0o600 }))
     .then(() => fs.promises.chmod(tokenFile, 0o600))
+    .then(() => fs.promises.writeFile(path.join(dataDir, 'lock-port'), String(port), { mode: 0o600 }))
     .catch((cause) => new LockPortError({ port, reason: 'cannot write lock-token', cause }))
   if (written instanceof Error) {
     await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -216,6 +217,39 @@ export async function startLockServer({ port, dataDir, supervised = false, evict
   }
 }
 
+export type PeerAnswer = { ok: true; data: unknown } | { ok: false; reason: string; said: string | null }
+export async function callPeerBot({ dataDir, route, input, timeoutMs }: { dataDir: string; route: string; input: Record<string, unknown>; timeoutMs: number }): Promise<PeerAnswer | null> {
+  const [token, port] = await Promise.all(['lock-token', 'lock-port'].map((file) => fs.promises.readFile(path.join(dataDir, file), 'utf8').then((text) => text.trim(), () => '')))
+  if (!token || !port || !/^\d{1,5}$/.test(port)) return null
+  const response = await fetch(`http://127.0.0.1:${port}/kimaki/${route}`, {
+    method: 'POST',
+    redirect: 'error',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(timeoutMs),
+  }).catch((error: Error) => error)
+  if (response instanceof Error) return { ok: false, reason: response.message, said: null }
+  const text = await response.text().catch(() => '')
+  const body = errore.try(() => ({ data: JSON.parse(text) as unknown }), () => new ConfigError({ reason: 'not JSON' }))
+  if (response.ok) return body instanceof Error ? { ok: false, reason: 'an answer that is not JSON', said: null } : { ok: true, data: body.data }
+  const error = body instanceof Error ? null : (body.data as { error?: unknown } | null)?.error
+  return { ok: false, reason: `${response.status} ${String(error ?? text).replace(/\s+/g, ' ').slice(0, 300)}`.trim(), said: typeof error === 'string' ? error : null }
+}
+
+function postLocal({ port, route, token, body, signal }: { port: number; route: string; token: string; body: string; signal: AbortSignal }) {
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }
+    const request = http.request({ host: '127.0.0.1', port, path: `/kimaki/${route}`, method: 'POST', agent: false, signal, headers }, (response) => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk: Buffer) => chunks.push(chunk))
+      response.on('error', reject)
+      response.on('end', () => resolve({ status: response.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }))
+    })
+    request.on('error', reject)
+    request.end(body)
+  })
+}
+
 // Typed by the route table; imports only its types, so the CLI loads no bot code.
 export async function callBot<N extends LockRouteName>({ dataDir, route, input, signal }: {
   dataDir: string
@@ -226,20 +260,16 @@ export async function callBot<N extends LockRouteName>({ dataDir, route, input, 
   const token = await fs.promises.readFile(path.join(dataDir, 'lock-token'), 'utf8')
     .catch((cause) => new BotNotRunningError({ cause }))
   if (token instanceof Error) return token
-  const port = Number(process.env['KIMAKI_LOCK_PORT'] || DEFAULT_LOCK_PORT)
-  const response = await fetch(`http://127.0.0.1:${port}/kimaki/${route}`, {
-    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify(input), signal: signal ?? AbortSignal.timeout(30_000),
-  }).catch((cause: Error) =>
-    // A timeout means the bot runs but is slow: only a refused connection means no bot.
-    cause.name === 'TimeoutError' || cause.name === 'AbortError'
-      ? new ConfigError({ reason: `Kimaki bot did not answer ${route} in time. Check kimaki logs`, cause })
-      : new BotNotRunningError({ cause }))
+  const saved = await fs.promises.readFile(path.join(dataDir, 'lock-port'), 'utf8').then((text) => text.trim(), () => '')
+  const port = Number(/^\d{1,5}$/.test(saved) ? saved : process.env['KIMAKI_LOCK_PORT'] || DEFAULT_LOCK_PORT)
+  const response = await postLocal({ port, route, token, body: JSON.stringify(input), signal: signal ?? AbortSignal.timeout(30_000) }).catch((cause: NodeJS.ErrnoException) =>
+    cause.code === 'ECONNREFUSED' ? new BotNotRunningError({ cause })
+      : new ConfigError({ reason: cause.name === 'AbortError' ? `Kimaki bot did not answer ${route} in time. Check kimaki logs` : `Kimaki stopped before it answered ${route}: a restart, most likely. Look whether it was done before you try again`, cause }))
   if (response instanceof Error) return response
-  const body = await response.json().then((data: unknown) => ({ data }))
+  const body = await Promise.resolve(response.text).then((text) => ({ data: JSON.parse(text) as unknown }))
     .catch((cause) => new ConfigError({ reason: 'Invalid bot response. Check kimaki logs.', cause }))
   if (body instanceof Error) return body
-  if (!response.ok) {
+  if (response.status < 200 || response.status > 299) {
     const value = body.data
     const reason = value && typeof value === 'object' && 'error' in value && typeof value.error === 'string' ? value.error : `Bot returned HTTP ${response.status}`
     return new ConfigError({ reason })

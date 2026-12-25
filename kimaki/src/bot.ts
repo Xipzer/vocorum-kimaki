@@ -19,6 +19,17 @@ import type { EffectsRunner } from './effects.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import type { EventLoop } from './event-loop.ts'
 import type { Ingress } from './ingress.ts'
+import type { HubQueues } from './hub-queues.ts'
+import type { HubLive } from './hub-live.ts'
+import type { WorkspaceBoards } from './workspace-board.ts'
+import type { WorkspaceItems } from './workspace-items.ts'
+import type { QueueMerge } from './queue-merge.ts'
+import type { Askers } from './askers.ts'
+import type { ThreadQuestions } from './thread-questions.ts'
+import type { Asks } from './asks.ts'
+import type { Jobs } from './jobs.ts'
+import type { SiteRelay } from './workspace-relay.ts'
+import type { RemoteWaits } from './remote-wait.ts'
 import { createLogger } from './logger.ts'
 import type { OpenCodeClient, OpencodeConnection } from './opencode-server.ts'
 import type { Route } from './routes.ts'
@@ -30,12 +41,13 @@ import { threadFollowers } from './session-events.ts'
 import type { ScheduledRun } from './system-prompt.ts'
 import type { TranscriptionBaseUrls } from './voice.ts'
 import type { RealtimeBaseUrls, VoiceCalls } from './voice-call.ts'
+import type { MachineStatus } from './machine-status.ts'
 
 const logger = createLogger('BOT')
 
 export type Author = { id: string; username: string }
 
-export type PromptFile = { uri: string; name: string }
+export type PromptFile = { uri: string; name: string; source?: { id: string; contentType?: string }; missing?: true }
 
 // Prompt cache warmup windows (plugin/coordinator.ts): a keep-alive every
 // intervalMs while a coordinator's channel is busy (at most maxMs after its
@@ -44,8 +56,8 @@ export type WarmupTimers = { intervalMs: number; maxMs: number }
 
 export type ModelChoice = { providerID: string; id: string; variant: string | null }
 
-// Operations of feature-owned state that non-interaction code needs. Wizard
-// and form state is only reachable from the slash registry (slash-commands.ts).
+export const HUB_TEXT_LIMIT = 1_000_000
+
 export type BotFeatures = {
   withSleepLock: SleepLock
   waitForPlugin: PluginWait
@@ -53,6 +65,18 @@ export type BotFeatures = {
   voiceCalls: VoiceCalls
   coordinatorNotes: CoordinatorNotes
   ingress: Ingress
+  boards: WorkspaceBoards
+  items: WorkspaceItems
+  queueMerge: QueueMerge
+  jobs: Jobs
+  asks: Asks
+  askers: Askers
+  siteRelay: SiteRelay
+  remoteWaits: RemoteWaits
+  threadQuestions: ThreadQuestions
+  machineStatus: MachineStatus
+  queues: HubQueues
+  live: HubLive
 }
 
 export type Bot = {
@@ -88,11 +112,16 @@ export type Bot = {
   disabledSkills: readonly string[]
   // `kimaki --disable-prompt`: static instruction parts left out of new sessions.
   disabledPrompt: readonly PromptSection[]
-  // Default for channels without a channel_coordinator row (`kimaki --coordinator`, on unless false):
-  // project channel messages go to one long coordinator session in the channel.
   coordinatorDefault: boolean
   // Short warmup windows (tests), written into session markers; null uses the plugin defaults.
   warmupTimers: WarmupTimers | null
+  home: string | null
+  peerDataDirs: readonly string[]
+  hubUrl: string | null
+  hubGateway: string | null
+  outbox?: import('./hub-outbox.ts').Outbox
+  mentions?: ReturnType<typeof import('./mention-links.ts').mentionLinks>
+  textLimit?: number
   features: BotFeatures
 }
 
@@ -229,23 +258,17 @@ export async function globalModel(bot: Bot): Promise<DbError | ModelChoice | nul
     .findFirst({ where: { app_id: bot.appId } })
     .catch((cause) => new DbError({ operation: 'read global_models', cause }))
   if (row instanceof Error) return row
-  const model = parseModel(row?.model_id, row?.variant)
-  return model ? { ...model, variant: row?.variant ?? null } : null
+  return parseModel(row?.model_id, row?.variant)
 }
 
 // `provider/model`, or OpenCode's `provider/model#variant` (Model.Ref.parse in
 // @opencode/schema). An explicit `variant` wins over the `#variant` suffix.
 export function parseModel(value: string | null | undefined, variant: string | null | undefined) {
   if (!value) return null
-  const slash = value.indexOf('/')
-  if (slash <= 0) return null
-  const hash = value.indexOf('#', slash + 1)
-  const providerID = value.slice(0, slash)
-  const id = value.slice(slash + 1, hash === -1 ? undefined : hash)
-  const suffix = hash === -1 ? undefined : value.slice(hash + 1)
-  if (!id || providerID.includes('#') || (suffix !== undefined && (!suffix || suffix.includes('#')))) return null
-  const selected = variant || suffix
-  return { providerID, id, ...(selected && { variant: selected }) }
+  const [name = '', inName] = value.split('#')
+  const slash = name.indexOf('/')
+  if (slash <= 0 || slash === name.length - 1 || value.split('#').length > 2 || inName === '') return null
+  return { providerID: name.slice(0, slash), id: name.slice(slash + 1), variant: variant || inName || null }
 }
 
 // `--model provider/model[#variant]` and `--variant` of `kimaki send` and routines.

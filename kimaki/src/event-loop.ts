@@ -14,7 +14,9 @@
 //   cold thread      a bound thread without a view yet (bound in an earlier
 //                    bot run): read its project channel and directory once.
 
-import { ChannelType, DiscordAPIError, RESTJSONErrorCodes, type Client } from 'discord.js'
+import { once } from 'node:events'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { ChannelType, DiscordAPIError, Events, RESTJSONErrorCodes, type Client } from 'discord.js'
 
 import type { Analytics } from './analytics.ts'
 import { verbosityFromV1, type KimakiDb } from './db.ts'
@@ -37,12 +39,14 @@ import {
   type Prefs,
   type SessionSnapshot,
   type ThreadEvent,
+  type ThreadView,
 } from './thread-reducer.ts'
 
 const logger = createLogger('EVENTS')
 
 const LOAD_RETRIES = 5
 const LOAD_RETRY_MS = 2_000
+const DISCORD_READY_WAIT_MS = 30_000
 const MAX_HELD_EVENTS = 1_000
 // Events that can change model context windows (opencode client data.ts does the same).
 const CATALOG_EVENTS: ReadonlySet<string> = new Set(['model.updated', 'provider.updated', 'integration.updated', 'credential.updated', 'credential.switched'])
@@ -74,6 +78,11 @@ export function createEventLoop({
   analytics,
   onRunEnded,
   onTranscriptDue,
+  home = null,
+  adopt,
+  observe,
+  waitedBefore = () => [],
+  catalogChanged,
 }: {
   store: BotStore
   db: KimakiDb
@@ -85,15 +94,20 @@ export function createEventLoop({
   onRunEnded: (run: RunEnded) => void
   // A root session stopped running (also after an interrupt): its transcript file is stale.
   onTranscriptDue: (sessionId: string) => void
+  home?: string | null
+  adopt?: (sessionId: string, held: readonly ThreadEvent[]) => Promise<string | null>
+  observe?: (view: ThreadView, event: ThreadEvent) => void
+  waitedBefore?: () => readonly string[]
+  catalogChanged?: () => void
 }) {
   // The client of the current connection, set before hydration starts.
   const connection: { client: OpenCodeClient | null } = { client: null }
-  // Model names and context window sizes ("providerID/modelID" -> info) by directory.
-  // Cleared on connect; reloaded when the catalog changes (a /login adds a
-  // provider). `models` is null while the first load runs; a reload keeps the
-  // old models until it finishes. Failed loads are removed so the next call retries.
+  const PREFERRED_MODELS = (process.env['KIMAKI_RESUME_MODELS'] ?? '').split(',').map((m) => m.trim()).filter(Boolean)
+  const RETRY_NOW_AFTER_MS = /^\d+$/.test(process.env['KIMAKI_RETRY_NOW_AFTER_MS'] ?? '') ? Number(process.env['KIMAKI_RETRY_NOW_AFTER_MS']) : undefined
+  const BILLING_STOP_AFTER_MS = /^\d+$/.test(process.env['KIMAKI_BILLING_STOP_AFTER_MS'] ?? '') ? Number(process.env['KIMAKI_BILLING_STOP_AFTER_MS']) : undefined
   const modelCatalog = new Map<string, { load: Promise<void>; models: Prefs['models'] | null }>()
   const coldThreads = new Map<string, Held>()
+  const goneThreads = new Set<string>()
   const unknownSessions = new Map<string, Held>()
   const ignoredSessions = new Set<string>()
 
@@ -142,9 +156,10 @@ export function createEventLoop({
     const state = store.getState()
     const view = state.threads[threadId]
     if (!view) return
+    observe?.(view, event)
     const verbosity = state.verbosity[view.channelId] ?? verbosityFromV1(null)
     const models = modelCatalog.get(view.directory)?.models ?? {}
-    const result = reduce({ view, event, prefs: { verbosity, models } })
+    const result = reduce({ view, event, prefs: { verbosity, models, preferredModels: PREFERRED_MODELS, ...(RETRY_NOW_AFTER_MS !== undefined && { retryNowAfterMs: RETRY_NOW_AFTER_MS }), ...(BILLING_STOP_AFTER_MS !== undefined && { billingStopAfterMs: BILLING_STOP_AFTER_MS }) } })
     if (result.view === view) effects.run(threadId, result.effects)
     else commit({ threadId, effects: result.effects, update: (current) => ({ threads: { ...current.threads, [threadId]: result.view } }) })
     if (event.type === 'session.moved' && event.data.sessionID === view.sessionId) void loadModels(event.data.location.directory)
@@ -189,7 +204,9 @@ export function createEventLoop({
   // Every event of a thread enters here exactly once.
   function deliver(threadId: string, event: ThreadEvent) {
     logRun(threadId, event)
-    recorder.record(threadId, event)
+    const state = store.getState(), root = state.roots[threadId]
+    const source = isKimakiEvent(event) ? null : eventSessionId(event)
+    recorder.record(threadId, event, root, !!source && (source === root || !!state.threads[threadId]?.children[source]))
     if (!isKimakiEvent(event)) analytics.observe(event, store.getState().roots[threadId] === eventSessionId(event))
     // Interrupted runs are skipped: a new message or /abort caused them.
     if ((event.type === 'session.execution.succeeded' || event.type === 'session.execution.failed') && isTopSession(threadId, event.data.sessionID)) {
@@ -202,8 +219,20 @@ export function createEventLoop({
       onTranscriptDue(event.data.sessionID)
     }
     if (store.getState().threads[threadId] && !coldThreads.has(threadId)) return fold(threadId, event)
+    if (goneThreads.has(threadId) && !discord.channels.cache.has(threadId)) return listen(threadId, event)
+    if (goneThreads.delete(threadId)) listened.delete(threadId)
     hold(coldThreads, threadId, event)
     void loadView(threadId)
+  }
+
+  const listened = new Map<string, ThreadView>()
+  function listen(threadId: string, event: ThreadEvent) {
+    const sessionId = store.getState().roots[threadId]
+    if (!sessionId) return
+    const known = listened.get(threadId)
+    const view = known?.sessionId === sessionId ? known : emptyView({ sessionId, channelId: '', directory: '', isNew: false, coordinator: false, home })
+    observe?.(view, event)
+    listened.set(threadId, reduce({ view, event, prefs: { verbosity: verbosityFromV1(null), models: {} } }).view)
   }
 
   // A thread bound in an earlier run: its channel (for verbosity) and the
@@ -215,7 +244,11 @@ export function createEventLoop({
     const sessionId = store.getState().roots[threadId]
     const loaded = await (async () => {
       if (!sessionId) return null
-      const thread = await discord.channels.fetch(threadId).catch((e) => e instanceof DiscordAPIError && e.code === RESTJSONErrorCodes.UnknownChannel ? null : new DiscordError({ operation: `fetch thread ${threadId}`, cause: e }))
+      if (!discord.isReady()) {
+        const ready = await Promise.race([once(discord, Events.ClientReady).then(() => true), sleep(DISCORD_READY_WAIT_MS, false, { ref: false })])
+        if (!ready) return new DiscordError({ operation: `fetch thread ${threadId} before Discord is ready` })
+      }
+      const thread = await discord.channels.fetch(threadId).catch((e) => e instanceof DiscordAPIError && e.code === RESTJSONErrorCodes.UnknownChannel ? (goneThreads.add(threadId), null) : new DiscordError({ operation: `fetch thread ${threadId}`, cause: e }))
       if (thread instanceof Error) return thread
       // A coordinator channel is its own conversation.
       const channelId = thread?.isThread() ? thread.parentId : thread?.type === ChannelType.GuildText ? thread.id : null
@@ -241,11 +274,12 @@ export function createEventLoop({
     coldThreads.delete(threadId)
     // Unbound, rebound or gone meanwhile: the held events belong to no view.
     if (!sessionId || !loaded || loaded instanceof Error || store.getState().roots[threadId] !== sessionId) {
-      logger.warn(`dropping ${entry.events.length} events of thread ${threadId}`, loaded instanceof Error ? loaded : '(no project channel)')
+      logger.warn(goneThreads.has(threadId) ? `thread ${threadId} was deleted in this chat: its session's events are only listened to` : `dropping ${entry.events.length} events of thread ${threadId}`, loaded instanceof Error ? loaded : '')
+      for (const event of entry.events) listen(threadId, event)
       return
     }
     if (!store.getState().threads[threadId]) {
-      const view = emptyView({ sessionId, channelId: loaded.channelId, directory: loaded.directory, isNew: false, coordinator: threadId === loaded.channelId, btws: btwsOf(threadId) })
+      const view = emptyView({ sessionId, channelId: loaded.channelId, directory: loaded.directory, isNew: false, coordinator: threadId === loaded.channelId, home, btws: btwsOf(threadId) })
       commit({ threadId, update: (current) => ({ threads: { ...current.threads, [threadId]: view } }) })
     }
     for (const event of entry.events) fold(threadId, event)
@@ -287,19 +321,22 @@ export function createEventLoop({
     const entry = unknownSessions.get(sessionId)
     const client = connection.client
     if (!entry || entry.loading || !client) return
+    if (adopt && entry.events[0]?.type === 'session.forked' && !entry.events.some((event) => event.type === 'session.metadata.updated')) return
     entry.loading = true
     const found = await findAncestorThread({ client, sessionId })
-    entry.loading = false
+    if (found || !adopt) entry.loading = false
     if (found instanceof Error) {
       // Keep the held events; the next event of this session retries.
       logger.warn(`cannot resolve session ${sessionId}`, found)
       return
     }
-    unknownSessions.delete(sessionId)
     if (!found) {
-      ignoredSessions.add(sessionId)
+      const adopted = adopt ? await adopt(sessionId, entry.events).catch((error: Error) => (logger.warn(`adopt ${sessionId}`, error), null)) : null
+      unknownSessions.delete(sessionId)
+      if (!adopted) ignoredSessions.add(sessionId)
       return
     }
+    unknownSessions.delete(sessionId)
     adoptChain(found)
     for (const event of entry.events) deliver(found.threadId, event)
   }
@@ -322,9 +359,17 @@ export function createEventLoop({
     // Called after adopting children, right before the state reads start.
     beforeRead?: () => void
   }): Promise<OpenCodeError | ThreadSnapshot[]> {
+    const at = Date.now()
     const active = await client.session.active({ signal }).catch((e) => new OpenCodeError({ operation: 'session.active', cause: e }))
     if (active instanceof Error) return active
-    const unknown = Object.keys(active).filter((id) => !store.getState().sessionThreads[id] && !ignoredSessions.has(id))
+    const shells = await client.debug.location.list({ signal }).then(async (locations) => {
+      const pages = await Promise.all(locations.map((location) => client.shell.list({ location }, { signal })))
+      return pages.flatMap(({ data }) => data.flatMap(({ id, status, metadata: { sessionID, callID, background } }) => status === 'running'
+        ? [{ id, owner: typeof sessionID === 'string' && typeof callID === 'string' && (background === true || !active[sessionID]) ? sessionID : null }] : []))
+    }).catch((cause) => new OpenCodeError({ operation: 'sync running shells', cause }))
+    if (shells instanceof Error) return shells
+    const owners = shells.flatMap(({ owner }) => owner ?? [])
+    const unknown = [...new Set([...Object.keys(active), ...owners])].filter((id) => !store.getState().sessionThreads[id] && !ignoredSessions.has(id))
     const found = await Promise.all(unknown.map((sessionId) => findAncestorThread({ client, sessionId, signal })))
     if (signal.aborted) return new OpenCodeError({ operation: 'sync (superseded)' })
     for (const result of found) {
@@ -333,16 +378,8 @@ export function createEventLoop({
     beforeRead?.()
     const { threads, sessionThreads, roots } = store.getState()
     const activeIds = Object.keys(active)
-    const targets = threadIds ?? [...new Set([...Object.keys(threads), ...activeIds.flatMap((id) => sessionThreads[id] ?? [])])]
-    const at = Date.now()
-    const knownShells = targets.some((threadId) => Object.keys(threads[threadId]?.shells ?? {}).length > 0)
-    const activeShellIds = knownShells
-      ? await client.debug.location.list({ signal }).then(async (locations) => {
-        const pages = await Promise.all(locations.map((location) => client.shell.list({ location }, { signal })))
-        return pages.flatMap(({ data }) => data.flatMap((shell) => shell.status === 'running' ? [shell.id] : []))
-      }).catch((cause) => new OpenCodeError({ operation: 'sync running shells', cause }))
-      : []
-    if (activeShellIds instanceof Error) return activeShellIds
+    const waited = new Set(waitedBefore())
+    const targets = threadIds ?? [...new Set([...Object.keys(threads), ...[...activeIds, ...owners].flatMap((id) => sessionThreads[id] ?? []), ...waited])]
     const results = await Promise.all(
       targets.map(async (threadId): Promise<OpenCodeError | ThreadSnapshot | null> => {
         const root = roots[threadId]
@@ -350,7 +387,7 @@ export function createEventLoop({
         const view = threads[threadId]
         const activeSessionIds = activeIds.filter((id) => sessionThreads[id] === threadId)
         const shown = view ? [...Object.values(view.forms), ...Object.values(view.permissions)].map((item) => item.sessionId) : []
-        const queued = view && queuedItems(view).length > 0 ? [root] : []
+        const queued = (view && queuedItems(view).length > 0) || waited.has(threadId) ? [root] : []
         const sessionIds = [...new Set([...activeSessionIds, ...shown, ...queued])]
         const [info, sessions] = await Promise.all([
           // A deleted session keeps its last known directory.
@@ -366,8 +403,9 @@ export function createEventLoop({
           at,
           directory,
           activeSessionIds,
-          activeShellIds: activeShellIds.filter((id) => view?.shells[id] !== undefined),
+          activeShellIds: shells.flatMap(({ id, owner }) => view?.shells[id] !== undefined || (owner && sessionThreads[owner] === threadId) ? [id] : []),
           sessions: sessions.filter((session): session is SessionSnapshot => !(session instanceof Error)),
+          model: info?.model ? { providerID: info.model.providerID, id: info.model.id, ...(info.model.variant && { variant: info.model.variant }) } : null,
         }
         return { threadId, event }
       }),
@@ -430,7 +468,7 @@ export function createEventLoop({
       directory: string
       // New sessions show a banner on their first step; forks do not.
       isNew: boolean
-      first?: readonly KimakiEvent[]
+      first?: readonly ThreadEvent[]
     }): Promise<void> {
       ignoredSessions.delete(sessionId)
       coldThreads.delete(threadId)
@@ -441,7 +479,7 @@ export function createEventLoop({
           roots: { ...current.roots, [threadId]: sessionId },
           // A rebound thread (a gone session replaced) keeps routing its btws.
           sessionThreads: { ...current.sessionThreads, ...Object.fromEntries(btws.map((id) => [id, threadId])), [sessionId]: threadId },
-          threads: { ...current.threads, [threadId]: emptyView({ sessionId, channelId, directory, isNew, coordinator: threadId === channelId, btws }) },
+          threads: { ...current.threads, [threadId]: emptyView({ sessionId, channelId, directory, isNew, coordinator: threadId === channelId, home, btws }) },
         }),
       })
       // Same synchronous turn as the routing change: no live event can come first.
@@ -450,15 +488,14 @@ export function createEventLoop({
       await loadModels(directory)
     },
 
-    // A btw session answers in this thread (sessions.ts): before its first prompt, and again
-    // before a follow-up, which also reaches a btw that a rebind or a cold view lost.
-    bindBtw({ threadId, sessionId }: { threadId: string; sessionId: string }): void {
+    bindBtw({ threadId, sessionId, first = [] }: { threadId: string; sessionId: string; first?: readonly ThreadEvent[] }): void {
       ignoredSessions.delete(sessionId)
       store.setState((current) => ({
         btws: { ...current.btws, [sessionId]: threadId },
         sessionThreads: { ...current.sessionThreads, [sessionId]: threadId },
       }))
       deliver(threadId, { type: 'kimaki.btw', sessionId })
+      for (const event of first) deliver(threadId, event)
     },
 
     // A thread loses its session (`/resume` moved the session to a new thread).
@@ -479,13 +516,13 @@ export function createEventLoop({
     // An existing session was bound to this thread (`/resume`, `/fork`). Its
     // live events wait until the snapshot is folded, so a newer event (an
     // execution that ended meanwhile) is never overwritten by older state.
-    async syncThread(threadId: string): Promise<OpenCodeError | void> {
+    async syncThread(threadId: string, importedPeer: string | null = null): Promise<OpenCodeError | void> {
       const client = connection.client
       if (!client || coldThreads.has(threadId)) return
       const entry: Held = { events: [], loading: true, failures: 0 }
       const result = await snapshots({ client, signal: AbortSignal.timeout(10_000), threadIds: [threadId], beforeRead: () => coldThreads.set(threadId, entry) })
       if (coldThreads.get(threadId) === entry) coldThreads.delete(threadId)
-      if (!(result instanceof Error)) for (const snapshot of result) deliver(snapshot.threadId, snapshot.event)
+      if (!(result instanceof Error)) for (const snapshot of result) deliver(snapshot.threadId, importedPeer ? { ...snapshot.event, importedPeer } : snapshot.event)
       for (const event of entry.events) fold(threadId, event)
       if (result instanceof Error) return result
     },
@@ -501,6 +538,14 @@ export function createEventLoop({
       for (const snapshot of result) deliver(snapshot.threadId, snapshot.event)
     },
 
+    listenedView(threadId: string): ThreadView | undefined {
+      return store.getState().threads[threadId] ? undefined : listened.get(threadId)
+    },
+
+    reconsiderIgnored(): void {
+      ignoredSessions.clear()
+    },
+
     // Internal events (agent UI) go through the same fold as OpenCode events.
     dispatch(threadId: string, event: KimakiEvent): void {
       deliver(threadId, event)
@@ -513,6 +558,7 @@ export function createEventLoop({
         for (const directory of directories) {
           if (modelCatalog.has(directory)) void loadModels(directory, { reload: true })
         }
+        catalogChanged?.()
         return
       }
       const event = jobEvent(raw) ?? raw

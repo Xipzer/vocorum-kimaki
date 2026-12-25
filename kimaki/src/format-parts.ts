@@ -202,7 +202,13 @@ export function truncate(text: string, max: number): string {
 
 // One subtext line: Discord only renders `-# ` up to the first line break.
 export function formatError(message: string): string {
-  return asSubtext(`✗ ${truncate(message.replace(/\s+/g, ' ').trim() || 'unknown error', 400)}`)
+  return asSubtext(`✗ ${truncate(explainError(message).replace(/\s+/g, ' ').trim() || 'unknown error', 400)}`)
+}
+
+function explainError(message: string): string {
+  const missing = message.match(/Location not found: (\S+)/)?.[1]
+  if (!missing) return message
+  return `This channel or session points at ${missing}, which no longer exists. Move the project back, or run \`kimaki project add <new path>\` and start a new session there.`
 }
 
 // The provider error is the whole point: "retrying" alone says nothing.
@@ -392,7 +398,8 @@ export function formatExecuteError({
 }
 
 export function formatToolFailed({ name, message, label }: { name: string; message: string; label?: string }): string {
-  const firstLine = message.split('\n').find((line) => line.trim()) ?? 'failed'
+  const lines = message.split('\n').filter((line) => line.trim() && !/^\[.*output file: .*\]$/.test(line))
+  const firstLine = lines.some((line) => line.startsWith('Command interrupted by the user')) ? 'stopped before it finished' : (lines[0] ?? 'failed')
   const prefix = label ? `${inline(label)} ⋅ ` : ''
   return asSubtext(` ⨯  ${prefix}${inline(name)} _${inline(firstLine, 150)}_`)
 }
@@ -401,7 +408,6 @@ export function formatSubagentFinished({ agent, description }: { agent: string; 
   return asSubtext(`${inline(agent)} finished: ${inline(description)}`)
 }
 
-// `state` is OpenCode's job state; any value other than "completed" is shown.
 export function formatShellFinished({
   description,
   state,
@@ -414,11 +420,13 @@ export function formatShellFinished({
   label?: string
 }): string {
   const prefix = label ? `${inline(label)} ⋅ ` : ''
+  const name = description ? `: _${inline(description)}_` : ''
+  if (state === 'completed' && exit === 143) return asSubtext(`${prefix}background shell stopped${name}`)
   const notes = [
     state && state !== 'completed' ? inline(state) : null,
     exit !== null && exit !== 0 ? `exit ${exit}` : null,
   ].filter((note) => note !== null)
-  return asSubtext(`${prefix}background shell finished${description ? `: _${inline(description)}_` : ''}${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`)
+  return asSubtext(`${prefix}background shell finished${name}${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`)
 }
 
 const SHELL_OUTPUT_LIMIT = 1_800

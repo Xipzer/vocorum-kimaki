@@ -63,6 +63,8 @@ export function authorOf(interaction: { user: { id: string; username: string } }
   return { id: interaction.user.id, username: interaction.user.username }
 }
 
+import { loadPeerBindings, missingSession } from './peer-bindings.ts'
+
 export async function resolveProjectTarget(bot: Bot, channelId: string | null): Promise<Error | Omit<InteractionTarget, 'directory'>> {
   if (!channelId) return new ConfigError({ reason: 'This command can only be used in a channel' })
   const channel = await bot.discord.channels
@@ -78,6 +80,12 @@ export async function resolveProjectTarget(bot: Bot, channelId: string | null): 
   // A coordinator channel is the conversation of its root session. With coordinator mode off its binding is ignored, like in ingress.
   const conversation = thread ?? (channel?.type === ChannelType.GuildText && isCoordinatorChannel(bot, channel.id) && bot.store.getState().roots[channel.id] ? channel : null)
   const sessionId = conversation ? (bot.store.getState().roots[conversation.id] ?? null) : null
+  if (thread && !sessionId && bot.hubGateway) {
+    loadPeerBindings(bot,thread.id)
+    const recovered = bot.store.getState().roots[thread.id]
+    if (!recovered) return new ConfigError({reason:missingSession})
+    return {channelId:projectChannelId,projectDirectory:row.directory,conversation,sessionId:recovered}
+  }
   return { channelId: projectChannelId, projectDirectory: row.directory, conversation, sessionId }
 }
 

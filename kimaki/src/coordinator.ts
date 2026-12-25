@@ -31,6 +31,7 @@ import { DiscordAPIError, Routes } from 'discord.js'
 import { isCoordinatorChannel, oc, projectOf, readMarker, type Bot } from './bot.ts'
 import { DiscordError } from './errors.ts'
 import type { RunEnded } from './event-loop.ts'
+import { lastRunMessages } from './last-run.ts'
 import { createLogger } from './logger.ts'
 import { IDLE_REPLY } from './plugin/coordinator.ts'
 import type { Sender } from './prompt.ts'
@@ -44,25 +45,6 @@ const logger = createLogger('COORDINATOR')
 // only say that they ended, so they stay small in its context.
 const WAKE_ANSWER_CHARS = 2_000
 const THREAD_PROMPT_CHARS = 1_000
-const RUN_PAGE_MESSAGES = 30
-// A run longer than this only loses uploads from its first steps.
-const MAX_RUN_PAGES = 10
-
-// The messages of the last run, oldest first: pages back until its user prompt.
-async function lastRunMessages(bot: Bot, sessionId: string) {
-  const messages: Message[] = []
-  let cursor: string | undefined
-  for (let page = 0; page < MAX_RUN_PAGES; page++) {
-    const result = await oc(bot, 'message.list', (client) =>
-      client.message.list({ sessionID: sessionId, limit: RUN_PAGE_MESSAGES, ...(cursor ? { cursor } : { order: 'desc' as const }) }),
-    )
-    if (result instanceof Error) return result
-    messages.push(...result.data)
-    cursor = result.cursor.next ?? undefined
-    if (!cursor || result.data.some((message) => message.type === 'user')) break
-  }
-  return messages.reverse()
-}
 
 // Who sent the run's prompt, from its metadata (prompt.ts): `kimaki send`, a
 // routine or a sleep wake. Null when a person typed it.

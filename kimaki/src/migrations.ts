@@ -184,6 +184,15 @@ async function prepareDbFile({ dataDir }: { dataDir: string }): Promise<DbError 
 // ALTER TABLE migrations here, before schema.sql when a new index needs them.
 async function migrateSchema({ client }: { client: Client }): Promise<void> {
   for (const statement of schemaStatements()) await client.execute(statement)
+  const columns = new Set((await client.execute('PRAGMA table_info(session_links)')).rows.map((row) => String(row['name'])))
+  for (const column of ['linked_thread_id', 'linked_machine', 'linked_title']) {
+    if (!columns.has(column)) await client.execute(`ALTER TABLE session_links ADD COLUMN ${column} text`)
+  }
+  const board = new Set((await client.execute('PRAGMA table_info(workspace_boards)')).rows.map((row) => String(row['name'])))
+  if (!board.has('with_changes')) await client.execute('ALTER TABLE workspace_boards ADD COLUMN with_changes integer DEFAULT false NOT NULL')
+  if (!board.has('changes')) await client.execute('ALTER TABLE workspace_boards ADD COLUMN changes text')
+  if (!board.has('with_tests')) await client.execute('ALTER TABLE workspace_boards ADD COLUMN with_tests integer DEFAULT false NOT NULL')
+  if (!board.has('tests')) await client.execute('ALTER TABLE workspace_boards ADD COLUMN tests text')
   await client.execute(`PRAGMA user_version = ${DB_VERSION}`)
 }
 
@@ -191,7 +200,11 @@ export async function migrateDb({ dataDir }: { dataDir: string }): Promise<DbErr
   const file = await prepareDbFile({ dataDir })
   if (file instanceof Error) return file
   const client = createClient({ url: `file:${file}` })
-  const migrated = await migrateSchema({ client }).catch((e) => new DbError({ operation: 'migrate schema', cause: e }))
+  const migrated = await (async () => {
+    await client.execute('PRAGMA busy_timeout = 15000')
+    await client.execute('PRAGMA journal_mode = WAL')
+    await migrateSchema({ client })
+  })().catch((e) => new DbError({ operation: 'migrate schema', cause: e }))
   client.close()
   if (migrated instanceof Error) return migrated
   return file

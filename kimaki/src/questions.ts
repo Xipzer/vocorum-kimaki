@@ -27,6 +27,7 @@ import {
 import type { FormInfo, JsonValue, V2Event } from '@opencode/client'
 
 import { oc, type Bot } from './bot.ts'
+import { pressedLate } from './late-press.ts'
 import { createLogger } from './logger.ts'
 import { castDraft, type Draft } from 'immer'
 
@@ -228,15 +229,12 @@ async function acknowledge({
 }
 
 async function expired(interaction: StringSelectMenuInteraction | ModalSubmitInteraction) {
-  await interaction.reply({ content: 'This question is no longer pending', flags: MessageFlags.Ephemeral })
+  await pressedLate(interaction, 'No longer pending')
 }
 
 // The dropdown and "Other" modal handlers of question forms. One per bot.
+import {action,saveAction} from './delivery-store.ts'
 export function createQuestionHandlers(): InteractionRoutes {
-  // formID -> answers so far, for forms with several fields.
-  const answers = new Map<string, { readonly [key: string]: FieldValue }>()
-  // "formID:key" -> options picked together with "Other", while the modal asks for the text.
-  const otherPicks = new Map<string, readonly string[]>()
 
   function pendingField(bot: Bot, { threadId, customId, prefix }: { threadId: string; customId: string; prefix: string }) {
     const parsed = parseCustomId(customId, prefix)
@@ -244,7 +242,6 @@ export function createQuestionHandlers(): InteractionRoutes {
     const form = bot.store.getState().threads[threadId]?.forms[parsed.formID]
     const field = form?.fields[parsed.index]
     if (!form || !field) {
-      answers.delete(parsed.formID)
       return null
     }
     return { formID: parsed.formID, form, field }
@@ -266,19 +263,19 @@ export function createQuestionHandlers(): InteractionRoutes {
       value: FieldValue
     },
   ) {
-    const answer = { ...answers.get(formID), [field.key]: value }
+    const key=`form:${interaction.channelId}:${formID}`
+    const answer = { ...action<Record<string,FieldValue>>(bot,key), [field.key]: value }
     const complete = form.fields.every((candidate) => answer[candidate.key] !== undefined)
-    if (complete) answers.delete(formID)
-    if (!complete) answers.set(formID, answer)
+    saveAction(bot,key,answer)
     const answered = answeredMessage({ field, label: form.label, answer: formatAnswer({ field, value }) })
     await acknowledge({ interaction, content: answered.content })
     if (!complete) return
     const result = await oc(bot, 'session.form.reply', (client) =>
       client.session.form.reply({ sessionID: form.sessionId, formID, answer }),
     )
-    if (!(result instanceof Error)) return
+    if (!(result instanceof Error)) {saveAction(bot,key);return}
     logger.warn(`answer ${formID} failed`, result)
-    await interaction.followUp({ content: 'This question is no longer pending', flags: MessageFlags.Ephemeral })
+    await interaction.followUp({ content: 'This answer did not reach the agent. Please write it in the chat.', flags: MessageFlags.Ephemeral })
   }
 
   async function select(bot: Bot, interaction: StringSelectMenuInteraction): Promise<void> {
@@ -290,7 +287,7 @@ export function createQuestionHandlers(): InteractionRoutes {
       return option ? [option.value] : []
     })
     if (interaction.values.includes(OTHER_VALUE)) {
-      otherPicks.set(`${formID}:${field.key}`, values)
+      saveAction(bot,`other:${interaction.channelId}:${formID}:${field.key}`,values)
       const input = new TextInputBuilder()
         .setCustomId('answer')
         .setLabel('Your answer')
@@ -312,10 +309,10 @@ export function createQuestionHandlers(): InteractionRoutes {
     const pending = pendingField(bot, { threadId: interaction.channelId ?? '', customId: interaction.customId, prefix: FORM_OTHER_PREFIX })
     if (!pending) return expired(interaction)
     const text = interaction.fields.getTextInputValue('answer').trim()
-    const key = `${pending.formID}:${pending.field.key}`
-    const picked = otherPicks.get(key) ?? []
-    otherPicks.delete(key)
+    const key = `other:${interaction.channelId}:${pending.formID}:${pending.field.key}`
+    const picked = action<string[]>(bot,key) ?? []
     await record(bot, { interaction, ...pending, value: pending.field.type === 'multiselect' ? [...picked, text] : text })
+    saveAction(bot,key)
   }
 
   return { selects: { [FORM_SELECT_PREFIX]: select }, modals: { [FORM_OTHER_PREFIX]: other } }

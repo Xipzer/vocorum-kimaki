@@ -41,4 +41,4 @@ Only users with one of these Discord permissions can message the bot: Server Own
 
 ## Reporting a bug
 
-ALWAYS read https://kimaki.dev/docs/guides/report-bugs first. That page is the source of truth for exporting session JSONL, sharing evidence in a gist and filing bugs. Never open a pull request on remorses/kimaki unless remorses asked for one in a comment on the issue.
+This Kimaki is changed for Vocorum. Report its faults at https://github.com/Xipzer/vocorum/issues, never to Kimaki's own author or on remorses/kimaki, and only when the user asks for it. Leave out keys, private text and names.

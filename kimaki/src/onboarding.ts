@@ -28,6 +28,7 @@ import { checkOpencode, findOpencodeBinary, installedOpencodeBinary, OPENCODE_IN
 import { isCoordinatorChannel, type Bot } from './bot.ts'
 import { startCoordinator, startSession } from './sessions.ts'
 import { addProjectChannel, defaultChannelName, defaultProjectDirectory } from './project.ts'
+import * as schema from './schema.ts'
 
 const logger = createLogger('ONBOARD')
 const execFileAsync = promisify(execFile)
@@ -175,6 +176,22 @@ async function createDefaultDirectory(directory: string): Promise<GitInitError |
 
 export type OnboardingResult = { guildId: string; channelId: string; threadId: string } | null
 
+async function mapDefaultChannel({ bot, guildId, channelId, directory }: { bot: Bot; guildId: string; channelId: string; directory: string }) {
+  const existing = await bot.db.query.channel_directories
+    .findFirst({ where: { directory, guild_id: guildId, channel_type: 'text' } })
+    .catch((e) => new DbError({ operation: 'read channel_directories', cause: e }))
+  if (existing instanceof Error) return existing
+  if (existing) return { channelId: existing.channel_id, name: '', directory, created: false }
+  const channel = await bot.discord.channels.fetch(channelId).catch(() => null)
+  if (channel?.type !== ChannelType.GuildText || channel.guildId !== guildId) return new ConfigError({ reason: `--default-channel ${channelId} is not a text channel of this server` })
+  const saved = await bot.db
+    .insert(schema.channel_directories)
+    .values({ channel_id: channelId, directory, channel_type: 'text', guild_id: guildId })
+    .catch((e) => new DbError({ operation: 'insert channel_directories', cause: e }))
+  if (saved instanceof Error) return saved
+  return { channelId, name: channel.name, directory, created: true }
+}
+
 export async function runOnboarding({
   bot,
   dataDir,
@@ -184,6 +201,7 @@ export async function runOnboarding({
   gateway,
   installerId,
   machine,
+  defaultChannel,
 }: {
   bot: Bot
   dataDir: string
@@ -195,6 +213,7 @@ export async function runOnboarding({
   machine: string
   // Gateway installs report who installed the bot; else the guild owner.
   installerId?: string | null
+  defaultChannel?: string
 }): Promise<
   Error | OnboardingResult
 > {
@@ -230,7 +249,7 @@ export async function runOnboarding({
   const directoryReady = await createDefaultDirectory(directory)
   if (directoryReady instanceof Error) return directoryReady
   const botName = bot.discord.user?.username ?? 'kimaki'
-  const channel = await addProjectChannel({
+  const channel = defaultChannel ? await mapDefaultChannel({ bot, guildId: selectedGuild.id, channelId: defaultChannel, directory }) : await addProjectChannel({
     api: new API(bot.discord.rest),
     db,
     guildId: selectedGuild.id,

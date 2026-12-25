@@ -13,12 +13,17 @@
 // message (≤ 2000 chars) so a burst of tool lines does not hit the 5 msg / 5s
 // channel limit.
 
+import { answerNonce } from './answer-nonce.ts'
+import type { MirroredPrompt } from './queue.ts'
 import { execFile } from 'node:child_process'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import {
+  DiscordAPIError,
   ComponentType,
   MessageFlags,
+  Routes,
   type APIMessageTopLevelComponent,
   type Client,
   type MessageCreateOptions,
@@ -26,8 +31,10 @@ import {
 } from 'discord.js'
 
 import { DISCORD_MEDIA_URL, embedFlags, formatFooter, SILENT_MESSAGE_FLAGS, type ModelRef, type UiMessage } from './format-parts.ts'
+import { createThinkingLines } from './thinking-status.ts'
 import { createLogger } from './logger.ts'
-import { echoPayloads } from './queue.ts'
+import { echoPayloads, formatEcho } from './queue.ts'
+import { QUEUE_KEY, noLongerQueued, type QueueLines } from './queue-lines.ts'
 import { markdownPayloads, segmentPayloads, type DiscordPayload } from './markdown/components.ts'
 import { DISCORD_TEXT_LIMIT, renderMarkdown } from './markdown/render-markdown.ts'
 import { DiscordError } from './errors.ts'
@@ -95,6 +102,7 @@ type PostOptions = Omit<MessageCreateOptions, 'flags'> & { flags?: MessageFlags.
 
 type ThreadWorker = {
   queue: Effect[]
+  drained: Promise<void>
   running: boolean
   typing: ReturnType<typeof setInterval> | null
   // Bumped by dispose(): effects taken before it are dropped.
@@ -104,8 +112,8 @@ type ThreadWorker = {
   prompts: Map<string, readonly string[]>
 }
 
-function markdownMessages({ text, blankLineBefore }: { text: string; blankLineBefore: boolean }): DiscordPayload[] {
-  const segments = renderMarkdown(text, { limit: DISCORD_TEXT_LIMIT - 1 })
+function markdownMessages({ text, blankLineBefore }: { text: string; blankLineBefore: boolean }, textLimit: number): DiscordPayload[] {
+  const segments = renderMarkdown(text, { limit: textLimit - 1 })
   const [first, ...rest] = segments
   if (!blankLineBefore || first?.kind !== 'text') return segmentPayloads(segments)
   return segmentPayloads([{ kind: 'text', markdown: `\n${first.markdown}` }, ...rest])
@@ -118,13 +126,15 @@ function markdownMessages({ text, blankLineBefore }: { text: string; blankLineBe
 const MAX_FILES_PER_MESSAGE = 10
 const MAX_UPLOAD_REQUEST_BYTES = 24 * 1024 * 1024
 
-function uploadBatches(files: readonly UploadFile[]): UploadFile[][] {
+export const HUB_UPLOAD_LIMITS = { files: Number.POSITIVE_INFINITY, bytes: 60 * 1024 * 1024 }
+
+export function uploadBatches(files: readonly UploadFile[], limits = { files: MAX_FILES_PER_MESSAGE, bytes: MAX_UPLOAD_REQUEST_BYTES }): UploadFile[][] {
   const batches: Array<{ files: UploadFile[]; bytes: number }> = []
   for (const file of files) {
     const last = batches.at(-1)
     // audio goes alone in a plain message, see isAudio
     const joinable = last && !isAudio(file.name) && !isAudio(last.files[0]!.name)
-    if (joinable && last.files.length < MAX_FILES_PER_MESSAGE && last.bytes + file.size <= MAX_UPLOAD_REQUEST_BYTES) {
+    if (joinable && last.files.length < limits.files && last.bytes + file.size <= limits.bytes) {
       last.files.push(file)
       last.bytes += file.size
     } else {
@@ -200,31 +210,77 @@ function drop(effects: readonly Effect[]) {
   }
 }
 
+const SEND_RETRY_WAITS_MS = [2_000, 5_000, 10_000]
+const EDIT_RETRY_WAITS_MS = [2_000, 10_000, 60_000, 300_000]
+const refused = (error: Error) => error instanceof DiscordAPIError && error.status < 500
+export function neverLeft(error: Error): boolean {
+  const code = (error as NodeJS.ErrnoException).code ?? ((error as { cause?: NodeJS.ErrnoException }).cause?.code ?? '')
+  return /^(UND_ERR_CONNECT_TIMEOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH)$/.test(code) || /Connect Timeout Error|getaddrinfo (ENOTFOUND|EAI_AGAIN)/.test(error.message)
+}
+
 export type MarkViewed = (input: { sessionId: string; idle: number }) => Promise<Error | void>
 // A posted message of a btw answer: a Discord reply to it continues that btw session.
 export type RecordBtwMessage = (input: { messageId: string; sessionId: string }) => Promise<Error | void>
 
-export function createEffectsRunner({
-  discord,
-  markViewed,
-  recordBtwMessage,
-  footerDefaults,
-  footerModelLimit,
-}: {
-  discord: Client
-  markViewed: MarkViewed
-  recordBtwMessage: RecordBtwMessage
-  footerDefaults: FooterDefaults
-  footerModelLimit: FooterModelLimit
-}) {
+export type MirrorPrompt = (threadId: string, prompt: MirroredPrompt) => Promise<boolean>
+
+export function createEffectsRunner({ discord, markViewed, recordBtwMessage, footerDefaults, footerModelLimit, mirrorPrompt, textLimit = DISCORD_TEXT_LIMIT, allowed = () => true, stopRun = async () => undefined, queueLines, sourceOf = () => null }: {
+  sourceOf?: (sessionId: string, threadId: string) => string | null
+  queueLines?: QueueLines
+  stopRun?: (sessionId: string) => Promise<Error | void>
+  allowed?: (threadId: string) => boolean
+ discord: Client; markViewed: MarkViewed; recordBtwMessage: RecordBtwMessage; footerDefaults: FooterDefaults; footerModelLimit: FooterModelLimit; mirrorPrompt?: MirrorPrompt; textLimit?: number }) {
   const workers = new Map<string, ThreadWorker>()
+  const silenced = new Set<string>()
+  const echoes = new Map<string, { threadId: string; ids: string[]; label: string }>()
   // After stop(): no more sends or typing, even from effects already queued.
   const lifecycle = { closed: false }
+
+  async function renameThread(threadId: string, title: string) {
+    const name = title.replace(/\s+/g, ' ').trim().slice(0, 100)
+    const channel = name ? await discord.channels.fetch(threadId).catch(() => null) : null
+    if (!channel?.isThread() || channel.name === name || lifecycle.closed) return
+    const renamed = await discord.rest.patch(Routes.channel(threadId), { body: { name }, signal: AbortSignal.timeout(20_000) }).catch((cause: Error) => cause)
+    if (renamed instanceof Error) logger.warn(`thread ${threadId} was not renamed to "${name}"`, renamed)
+    else logger.log(`thread ${threadId} renamed to "${name}" after its session`)
+  }
+
+  const thinking = new Map<string, ReturnType<typeof createThinkingLines>>()
+  function thinkingLines(threadId: string) {
+    const existing = thinking.get(threadId)
+    if (existing) return existing
+    const created = createThinkingLines({
+      queueTick: (key) => run(threadId, [{ type: 'thinking', key, phase: 'tick', headline: '' }]),
+      post: async (message) => {
+        const id = await post({ threadId, options: { content: message.content, components: [] }, notify: false })
+        await refreshTyping(threadId)
+        return id
+      },
+      edit: async (messageId, message) => {
+        const channel = await sendableChannel(threadId)
+        if (!channel || lifecycle.closed) return false
+        return channel.messages.edit(messageId, { content: message.content, flags: MessageFlags.SuppressEmbeds }).then(
+          () => true,
+          (e: Error) => {
+            logger.warn(`thinking line ${messageId} stopped: edit failed`, e)
+            return false
+          },
+        )
+      },
+      remove: async (messageId) => {
+        const channel = await sendableChannel(threadId)
+        if (!channel || lifecycle.closed) return
+        await channel.messages.delete(messageId).catch((e: Error) => logger.warn(`deleting thinking line ${messageId} failed`, e))
+      },
+    })
+    thinking.set(threadId, created)
+    return created
+  }
 
   function worker(threadId: string): ThreadWorker {
     const existing = workers.get(threadId)
     if (existing) return existing
-    const created: ThreadWorker = { queue: [], running: false, typing: null, generation: 0, prompts: new Map() }
+    const created: ThreadWorker = { queue: [], drained: Promise.resolve(), running: false, typing: null, generation: 0, prompts: new Map() }
     workers.set(threadId, created)
     return created
   }
@@ -252,25 +308,34 @@ export function createEffectsRunner({
     thread.typing = null
   }
 
-  // `mentions: false` for user text (prompt echoes): it must never ping.
-  async function post({ threadId, options, notify, mentions = true }: { threadId: string; options: PostOptions; notify: boolean; mentions?: boolean }) {
+  async function post({ threadId, options: given, notify, mentions = true, from }: { threadId: string; options: PostOptions; notify: boolean; mentions?: boolean; from?: string }) {
     if (lifecycle.closed) return null
+    const source = from ? sourceOf(from, threadId) : null
+    const options = source ? { ...given, content: `${given.content ?? ''}\n${source}` } : given
     const channel = await sendableChannel(threadId)
     if (!channel || lifecycle.closed) return null
     const flags = (options.flags ?? 0) | embedFlags(options.content) | (notify ? 0 : MessageFlags.SuppressNotifications)
     // Replies never ping their author: the footer is what notifies.
-    const sent = await channel.send({ ...options, flags, allowedMentions: { parse: mentions ? ['users'] : [], repliedUser: false } }).catch((e: Error) => e)
+    const send = () => channel.send({ ...options, flags, allowedMentions: { parse: mentions ? ['users'] : [], repliedUser: false } }).catch((e: Error) => e)
+    let sent = await send()
+    for (const wait of SEND_RETRY_WAITS_MS) {
+      if (!(sent instanceof Error) || !neverLeft(sent) || lifecycle.closed) break
+      logger.warn(`send in ${threadId} did not leave the machine, trying again in ${wait / 1000}s`, sent)
+      await sleep(wait, undefined, { ref: false })
+      sent = await send()
+    }
     if (!(sent instanceof Error)) return sent.id
     logger.error(`send failed in ${threadId}`, sent)
     return null
   }
 
   // Unlike post(), the error goes back to the agent that uploaded.
-  async function postFiles(threadId: string, files: readonly UploadFile[]): Promise<Error | string[]> {
+  async function postFiles(threadId: string, files: readonly UploadFile[], signal?: AbortSignal): Promise<Error | string[]> {
     let first = 1
     const urls: string[] = []
-    for (const batch of uploadBatches(files)) {
+    for (const batch of uploadBatches(files, textLimit > DISCORD_TEXT_LIMIT ? HUB_UPLOAD_LIMITS : undefined)) {
       if (lifecycle.closed) return new DiscordError({ operation: 'upload (bot stopped)' })
+      if (signal?.aborted) return new DiscordError({ operation: 'upload (stopped: the command that asked for it ended first)' })
       const channel = await sendableChannel(threadId)
       if (!channel) return new DiscordError({ operation: `upload to thread ${threadId}` })
       const audio = batch.length === 1 && isAudio(batch[0]!.name) ? batch[0]! : null
@@ -292,11 +357,25 @@ export function createEffectsRunner({
     return urls
   }
 
-  async function edit({ channel, messageId, message }: { channel: SendableChannels; messageId: string; message: UiMessage }) {
-    const edited = await channel.messages
-      .edit(messageId, { content: message.content, components: [...message.components], flags: DISCORD_MEDIA_URL.test(message.content) ? [] : MessageFlags.SuppressEmbeds })
-      .catch((e: Error) => e)
-    if (edited instanceof Error) logger.warn(`edit of ${messageId} failed`, edited)
+  async function edit(threadId: string, { messageId, message }: { messageId: string; message: UiMessage | null }): Promise<boolean> {
+    const channel = await sendableChannel(threadId)
+    if (!channel || lifecycle.closed) return false
+    const done = await (message
+      ? channel.messages.edit(messageId, { content: message.content, components: [...message.components], flags: DISCORD_MEDIA_URL.test(message.content) ? [] : MessageFlags.SuppressEmbeds })
+      : channel.messages.delete(messageId)
+    ).catch((e: Error) => e)
+    if (!(done instanceof Error)) return true
+    logger.warn(`${message ? 'edit' : 'delete'} of ${messageId} failed`, done)
+    return refused(done)
+  }
+
+  async function editAgain(threadId: string, change: { messageId: string; message: UiMessage | null }): Promise<boolean> {
+    for (const wait of EDIT_RETRY_WAITS_MS) {
+      await sleep(wait, undefined, { ref: false })
+      if (lifecycle.closed) return false
+      if (await edit(threadId, change)) return true
+    }
+    return false
   }
 
   // A bot message ends the typing indicator in the Discord UI.
@@ -304,11 +383,28 @@ export function createEffectsRunner({
     if (worker(threadId).typing) await pulseTyping(threadId)
   }
 
+  async function keepBtw(messageId: string | null, sessionId: string | undefined) {
+    const recorded = messageId && sessionId ? await recordBtwMessage({ messageId, sessionId }) : undefined
+    if (recorded instanceof Error) logger.warn(`btw message ${messageId} of ${sessionId} not recorded`, recorded)
+  }
+
   // Every effect but bot lines, which drain() merges and posts itself.
   async function runOne(threadId: string, effect: Exclude<Effect, { type: 'send' | 'footer' }>) {
     const thread = worker(threadId)
     if (effect.type === 'attachments') {
-      effect.settle(await postFiles(threadId, effect.files))
+      effect.settle(effect.signal?.aborted ? new DiscordError({ operation: 'upload (not posted: the command that asked for it ended first)' }) : await postFiles(threadId, effect.files, effect.signal))
+      return
+    }
+    if (effect.type === 'rename') {
+      void renameThread(threadId, effect.name)
+      return
+    }
+    if (effect.type === 'stop-run') {
+      if (Date.now() - effect.at > 120_000) return
+      void stopRun(effect.sessionId).then((error) => {
+        if (error) logger.warn(`stopping the waiting run of ${effect.sessionId} failed`, error)
+        else logger.log(`run of ${effect.sessionId} stopped: out of credit and the next try is far off`)
+      })
       return
     }
     if (effect.type === 'viewed') {
@@ -328,50 +424,92 @@ export function createEffectsRunner({
       await pulseTyping(threadId)
       return
     }
+    if (effect.type === 'thinking') {
+      await thinkingLines(threadId).apply(effect)
+      return
+    }
     if (effect.type === 'edit') {
-      const ids = thread.prompts.get(effect.key) ?? []
+      if (effect.once && !thread.prompts.get(effect.once)?.length) return
+      const line = effect.key.startsWith(QUEUE_KEY)
+      const ids = thread.prompts.get(effect.key) ?? (line ? queueLines?.of(threadId).get(effect.key) : undefined) ?? []
       thread.prompts.delete(effect.key)
-      const channel = ids.length > 0 ? await sendableChannel(threadId) : null
+      const fallback = (textLimit > DISCORD_TEXT_LIMIT && effect.hubFallback) || effect.fallback
+      if (ids.length === 0 && fallback) {
+        for (const payload of echoPayloads(fallback, textLimit)) await post({ threadId, options: payload, notify: false, mentions: false, from: effect.from })
+        await refreshTyping(threadId)
+        return
+      }
       if (lifecycle.closed) return
-      for (const [index, messageId] of ids.entries()) {
-        const message = effect.messages[index] ?? effect.messages[effect.messages.length - 1]
-        if (channel && message) await edit({ channel, messageId, message })
+      const late: Array<Promise<boolean>> = []
+      for (const [index, messageId] of [...ids.entries()].reverse()) {
+        if (!messageId) continue
+        const one = effect.messages[index] ?? effect.messages[effect.messages.length - 1]
+        const message = one && index === 0 && effect.hubContent && textLimit > DISCORD_TEXT_LIMIT ? { ...one, content: effect.hubContent } : one
+        const change = effect.remove ? { messageId, message: null } : message && { messageId, message }
+        if (change && !(await edit(threadId, change))) late.push(editAgain(threadId, change))
+      }
+      if (lifecycle.closed) return
+      if (line && ids.length > 0) {
+        if (late.length === 0) queueLines?.forget(threadId, effect.key)
+        else void Promise.all(late).then((done) => { if (done.every(Boolean)) queueLines?.forget(threadId, effect.key) })
       }
       if (effect.reply === undefined) return
       // A key from before a restart: the reply still marks the moment, without a reference.
-      const replyTo = effect.replyTo ?? ids[0]
+      const replyTo = effect.replyTo ?? ids.find(Boolean)
       await post({ threadId, options: { content: effect.reply, ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }) }, notify: false })
       await refreshTyping(threadId)
+      return
+    }
+    if (effect.type === 'queue-now') {
+      const left = [...(queueLines?.of(threadId) ?? [])].filter(([key]) => !effect.keys.includes(key) && !thread.prompts.has(key))
+      const channel = left.length > 0 ? await sendableChannel(threadId) : null
+      if (lifecycle.closed || !channel) return
+      for (const [key, ids] of left) {
+        let right = true
+        for (const id of ids) {
+          const message = await channel.messages.fetch(id).catch((e: Error) => e)
+          if (message instanceof Error) {
+            right = refused(message) && right
+            continue
+          }
+          const content = noLongerQueued(message.content)
+          if (content !== message.content) right = (await edit(threadId, { messageId: id, message: { content, components: [] } })) && right
+        }
+        if (right) queueLines?.forget(threadId, key)
+      }
       return
     }
     if (effect.type === 'show') {
       const ids: string[] = []
       for (const [index, message] of effect.messages.entries()) {
         const replyTo = index === 0 ? effect.replyTo : null
+        const last = index === effect.messages.length - 1
+        const content = last && effect.ifLost && ids.includes('') ? `${message.content}\n${effect.ifLost}` : message.content
         const id = await post({
           threadId,
           options: {
-            content: message.content,
+            content: index === 0 && effect.hubContent && textLimit > DISCORD_TEXT_LIMIT ? effect.hubContent : content,
             components: [...message.components],
             ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }),
           },
-          notify: effect.notify,
+          notify: effect.notify && (last || !effect.quiet),
           mentions: !effect.echo,
+          from: index === 0 ? effect.from : undefined,
         })
-        if (id) ids.push(id)
+        ids.push(id ?? '')
       }
+      if (!ids.some(Boolean)) ids.length = 0
       thread.prompts.set(effect.key, ids)
+      if (ids.length > 0 && effect.key.startsWith(QUEUE_KEY)) queueLines?.keep(threadId, effect.key, ids)
       await refreshTyping(threadId)
       return
     }
-    const btw = effect.btw
-    for (const [index, payload] of markdownMessages(effect).entries()) {
+    for (const [index, payload] of markdownMessages(effect, textLimit).entries()) {
       const replyTo = index === 0 ? effect.replyTo : null
       // A btw has no footer to notify: its answer does.
-      const id = await post({ threadId, options: { ...payload, ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }) }, notify: Boolean(btw) })
+      const id = await post({ threadId, options: { ...payload, ...(effect.answers && { nonce: answerNonce(effect.answers) }), ...(replyTo && { reply: { messageReference: replyTo, failIfNotExists: false } }) }, notify: Boolean(effect.btw) })
       // Awaited: a reply the user sends right after the answer must find the binding.
-      const recorded = id && btw ? await recordBtwMessage({ messageId: id, sessionId: btw }) : undefined
-      if (recorded instanceof Error) logger.warn(`btw message ${id} of ${btw} not recorded`, recorded)
+      await keepBtw(id, effect.btw)
     }
     await refreshTyping(threadId)
   }
@@ -402,23 +540,41 @@ export function createEffectsRunner({
         await runOne(threadId, effect)
         continue
       }
+      if (effect.type === 'send' && effect.mirror) {
+        await flush()
+        if (mirrorPrompt && (await mirrorPrompt(threadId, effect.mirror))) {
+          await keepBtw(effect.mirror.messageId, effect.btw)
+          continue
+        }
+        if (!effect.text) continue
+        const ids: string[] = []
+        for (const payload of echoPayloads(effect.text, textLimit)) {
+          const id = await post({ threadId, options: payload, notify: false, mentions: false, from: effect.from })
+          if (id) ids.push(id)
+          await keepBtw(id, effect.btw)
+        }
+        echoes.set(effect.mirror.messageId, { threadId, ids, label: effect.mirror.label })
+        if (echoes.size > 500) echoes.delete(echoes.keys().next().value!)
+        await refreshTyping(threadId)
+        continue
+      }
       const text = effect.type === 'send' ? effect.text : await footerText({ effect, footerDefaults, footerModelLimit })
       const notify = effect.notify === true
       const echo = effect.type === 'send' && effect.echo === true
       const mentions = !echo
-      // A line over the limit (a long prompt echo) is split like model markdown.
-      if (text.length > DISCORD_TEXT_LIMIT) {
+      const from = effect.type === 'send' && effect.from && sourceOf(effect.from, threadId) ? effect.from : undefined
+      if (from || text.length > textLimit) {
         await flush()
-        for (const payload of echo ? echoPayloads(text) : markdownPayloads(text)) {
+        for (const payload of echo ? echoPayloads(text, textLimit) : markdownPayloads(text, textLimit)) {
           if (!live()) return drop(batch.slice(index + 1))
-          await post({ threadId, options: payload, notify, mentions })
+          await post({ threadId, options: payload, notify, mentions, from })
         }
         await refreshTyping(threadId)
         continue
       }
       const media = DISCORD_MEDIA_URL.test(text)
       const joined: string | null = lines === null ? null : `${lines.text}\n${text}`
-      if (lines !== null && joined !== null && lines.mentions === mentions && lines.media === media && joined.length <= DISCORD_TEXT_LIMIT) {
+      if (lines !== null && joined !== null && lines.mentions === mentions && lines.media === media && joined.length <= textLimit) {
         lines = { text: joined, notify: lines.notify || notify, mentions, media }
         continue
       }
@@ -436,12 +592,39 @@ export function createEffectsRunner({
     thread.running = false
   }
 
+  function run(threadId: string, effects: Effect[]): void {
+    if (effects.length === 0) return
+    if (lifecycle.closed) return drop(effects)
+    if (!allowed(threadId)) {
+      if (!silenced.has(threadId)) logger.log(`thread ${threadId}: the Discord copy is off, nothing is posted there`)
+      silenced.add(threadId)
+      return drop(effects)
+    }
+    silenced.delete(threadId)
+    const thread = worker(threadId)
+    thread.queue.push(...effects)
+    if (!thread.running) thread.drained = drain(threadId)
+  }
+
   return {
-    run(threadId: string, effects: Effect[]): void {
-      if (effects.length === 0) return
-      if (lifecycle.closed) return drop(effects)
-      worker(threadId).queue.push(...effects)
-      void drain(threadId)
+    run,
+    posted: async (threadId: string): Promise<void> => workers.get(threadId)?.drained,
+    async editEcho(messageId: string, text: string | null): Promise<boolean> {
+      const echo = echoes.get(messageId)
+      if (!echo) return false
+      const channel = await sendableChannel(echo.threadId)
+      if (!channel || lifecycle.closed) return false
+      const [first, ...rest] = echo.ids
+      if (text === null || !first) {
+        for (const id of echo.ids) await channel.messages.delete(id).catch(() => undefined)
+        echoes.delete(messageId)
+        return true
+      }
+      const payload = echoPayloads(formatEcho({ username: echo.label, text }), textLimit)[0]
+      await channel.messages.edit(first, { content: payload && 'content' in payload ? payload.content : '' }).catch((e: Error) => logger.warn(`edit echo ${first}`, e))
+      for (const id of rest) await channel.messages.delete(id).catch(() => undefined)
+      echo.ids = [first]
+      return true
     },
     // The thread no longer shows a session: drop what is pending and stop typing.
     dispose(threadId: string): void {
@@ -449,7 +632,9 @@ export function createEffectsRunner({
       if (!thread) return
       drop(thread.queue.splice(0))
       thread.generation++
+      for (const key of queueLines?.of(threadId).keys() ?? []) queueLines?.forget(threadId, key)
       thread.prompts.clear()
+      thinking.get(threadId)?.clear()
       stopTyping(threadId)
     },
     stop(): void {
@@ -458,6 +643,7 @@ export function createEffectsRunner({
         drop(thread.queue.splice(0))
         stopTyping(threadId)
       }
+      for (const lines of thinking.values()) lines.clear()
     },
   }
 }

@@ -3,6 +3,7 @@
 //   ─▶ zod input schema ─▶ run(bot, input, signal) ─▶ JSON { data } or { error }
 // The CLI imports only types from here, so it never loads bot code for the table.
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import inspector from 'node:inspector/promises'
 import path from 'node:path'
@@ -14,20 +15,43 @@ import { Duration, Option, Schema } from 'effect'
 import { z } from 'zod'
 
 import { parseButton } from './agent-ui.ts'
-import { fetchConversation, isCoordinatorChannel, modelFlags, oc, projectOf, type Bot, type ModelChoice } from './bot.ts'
+import { claimHere } from './mirror-choice.ts'
+import { fetchConversation, isCoordinatorChannel, modelFlags, oc, parseModel, projectOf, type Bot, type ModelChoice } from './bot.ts'
 import { credential, loginCli } from './commands/login-commands.ts'
 import { threadReaders } from './coordinator.ts'
-import { setChannelAgent, setChannelModel, setGlobalModel, setVerbosity } from './commands/preference-commands.ts'
+import { sessionModel, setChannelAgent, setChannelModel, setGlobalModel, setVerbosity } from './commands/preference-commands.ts'
 import { channelWorktrees, manageWorktree, newWorktree, setAutoWorktrees } from './commands/worktree-commands.ts'
 import { ConfigError, DbError, DiscordError, FilesystemError, OpenCodeUnavailableError } from './errors.ts'
-import { RESTART_EXIT_CODE } from './lock-server.ts'
+import { firstTitles, putThreadMeta, sendFirstTitles } from './hub-threads.ts'
+import { hubRoles, listAgents, saveRole } from './agents-directory.ts'
+import { callBot, RESTART_EXIT_CODE } from './lock-server.ts'
 import { abort, cancelQueuedPrompt, clearQueue, interrupt, send, shell, upload } from './prompt.ts'
 import { createTask, deleteTask, editTask, runTaskNow } from './scheduler.ts'
 import * as schema from './schema.ts'
+import { hubTakesQuestions, mayWrite } from './thread-questions.ts'
+import { findThreads, pointedNote, readThread } from './thread-reading.ts'
+import { fanOutToPeers, followPeerPrompt, mirrorChannel, sendToPeers, tellPeers } from './mirror.ts'
+import { createLogger } from './logger.ts'
+import { mirrorDiscordMessage } from './discord-follow.ts'
+import { linkRemote, linkSessions, listLinks, resolveLinkTarget, unlinkSessions } from './session-links.ts'
 import { channelForDirectory, channelForSession, fork, resume, sessionCwd } from './sessions.ts'
 import { createSleep, sleepsWarm } from './sleeps.ts'
-import { conversationTyping, isBusy, turnTexted, workersTyping } from './thread-reducer.ts'
+import { btwOf, conversationTyping, isBusy, sameQuestion, turnTexted, workersTyping } from './thread-reducer.ts'
+import { whenIdle } from './when-idle.ts'
 import { worktreeName } from './worktrees.ts'
+import { boardInput, chooseInput } from './workspace-board.ts'
+import { claimPost, post, relayOn, setRelay } from './post-relay.ts'
+import { unansweredThreads } from './unanswered.ts'
+import { mirrorPresences } from './discord-presence.ts'
+import { askSecrets, showAsked } from './secret-asks.ts'
+import { HUB_SECRET_NAME } from './secret-name.ts'
+import { hubAsksForSecrets, secretAccess, SECRET_NAME, staleSecretNames, useSecrets } from './secrets.ts'
+import { applyCopySettings, knownCopies, parseCopySettings, readCopySettings, sendCopies } from './discord-copy.ts'
+import { apostrophes } from './apostrophes.ts'
+import { ASK_STATES, isPrivate } from './asks.ts'
+import { JOB_ID, type RunReply } from './jobs.ts'
+import { rememberSecret } from './secret-mask.ts'
+import { itemInput } from './workspace-items.ts'
 
 type LockRoute<S extends z.ZodType, R> = {
   input: S
@@ -60,6 +84,8 @@ const text = (key: string) => {
   return z.string({ error: message }).refine((value) => value.trim() !== '', { error: message })
 }
 
+const words = (key: string) => text(key).transform(apostrophes)
+
 // Typed as string for the CLI, which passes user text through; the bot checks the value.
 const oneOf = <const T extends readonly [string, ...string[]]>(values: T, error: string) =>
   z.string({ error }).pipe(z.enum(values, { error }))
@@ -91,8 +117,13 @@ const sendFields = {
   wait: z.number({ error: 'wait must be a number of seconds' }).positive({ error: 'wait must be a positive number of seconds' }).optional(),
   // OPENCODE_SESSION_ID of the shell that ran `kimaki send`: a coordinator wakes when the runs it prompted end.
   senderSessionId: text('senderSessionId').optional(),
+  interrupt: z.boolean({ error: 'interrupt must be boolean' }).optional(),
+  fyi: z.boolean({ error: 'fyi must be boolean' }).optional(),
+  sourceSessionId: text('sourceSessionId').optional(),
+  sourceThreadId: text('sourceThreadId').optional(),
+  sourceMachine: text('sourceMachine').optional(),
   permissions: z.array(z.string(), { error: 'Permission rules must be strings' }).optional(),
-  prompt: text('prompt'),
+  prompt: words('prompt'),
   files: z.array(z.object({ uri: z.string(), name: z.string() }), { error: 'files must contain uri and name strings' }).optional(),
 }
 
@@ -110,6 +141,8 @@ function checkSend(input: SendFields, ctx: z.RefinementCtx) {
   }
   if (input.baseBranch !== undefined && input.worktree === undefined) return fail('--base-branch requires --worktree')
   const targets = [input.channelId, input.threadId, input.sessionId, input.project].filter((value) => value !== undefined)
+  if (input.fyi && !input.threadId && !input.sessionId) return fail('--fyi goes to an existing thread: use --thread or --session')
+  if (input.fyi && input.wait !== undefined) return fail('--fyi starts no run, so there is nothing to --wait for')
   if (targets.length !== 1) return fail('Use exactly one of --channel, --thread, --session, --project')
 }
 
@@ -124,6 +157,7 @@ const sendRoute = z.object({
   allowConcurrency: z.boolean({ error: '--allow-concurrency must be boolean' }).optional(),
 }, { error: 'Expected a send object' }).superRefine((input, ctx) => {
   checkSend(input, ctx)
+  if (input.fyi && input.sendAt !== undefined) ctx.addIssue({ code: 'custom', message: '--fyi is news of now: it cannot be used with --send-at' })
   if (input.sendAt === undefined && (input.preRun !== undefined || input.allowConcurrency !== undefined)) {
     ctx.addIssue({ code: 'custom', message: '--pre-run and --allow-concurrency need --send-at' })
   }
@@ -214,6 +248,13 @@ function sendTo(bot: Bot, target: { threadId: string; btw: string | null }, prom
 
 const BTW_ROOT_ACTION = 'This acts on the main session of the thread, not on a btw session. Run it with the thread ID.'
 
+function fromBtw(bot: Bot, sessionId: string | undefined): ConfigError | null {
+  const { btws, sessionThreads, threads } = bot.store.getState()
+  const view = sessionId ? threads[sessionThreads[sessionId] ?? ''] : undefined
+  if (!sessionId || !(btws[sessionId] || (view && btwOf(view, sessionId)))) return null
+  return new ConfigError({ reason: 'A side question (`. btw`) cannot wait for something: it would come back to the main session of the thread. Answer with what you know, and say what the main session should do.' })
+}
+
 // A session ID as is (it can be a subagent), else the root session of the thread.
 function sessionOf(bot: Bot, input: { sessionId?: string; threadId?: string }) {
   if (input.sessionId) return input.sessionId
@@ -225,6 +266,8 @@ function sessionOf(bot: Bot, input: { sessionId?: string; threadId?: string }) {
 const sessionInput = <T extends z.ZodRawShape>(shape: T) => z.object({ ...sessionTarget, ...shape }, { error: 'Expected action arguments' })
 
 const sessionText = sessionInput({ text: text('text') })
+
+const UPLOAD_PATIENCE_MS = Number(process.env['KIMAKI_UPLOAD_PATIENCE_MS']) || 20_000
 
 const cliAuthor = (bot: Bot) => ({ id: bot.discord.user!.id, username: 'CLI' })
 
@@ -343,6 +386,13 @@ async function openCodeWarmingMs(bot: Bot, directory: string): Promise<number | 
 const loginField = z.string({ error: 'Login fields must be non-empty strings' }).min(1, { error: 'Login fields must be non-empty strings' }).optional()
 
 export const lockRoutes = {
+  panel: route({ input: boardInput, run: (bot, input) => bot.features.boards.change(bot, input) }),
+  workspace: route({ input: itemInput, run: (bot, input) => bot.features.items.change(bot, input) }),
+  'workspace.copy': route({ input: itemInput, run: (bot, input) => bot.features.items.copy(bot, input) }),
+  'workspace.list': route({ input: z.object({}).strict(), run: (bot) => bot.features.items.list(bot) }),
+  'panel.pull': route({ input: z.object({ sessionId: text('sessionId') }).strict(), run: (bot, { sessionId }) => bot.features.boards.pull(bot, sessionId) }),
+  'panel.choose': route({ input: chooseInput, run: (bot, input) => bot.features.boards.choose(bot, input) }),
+  'panel.copy': route({ input: z.object({ sessionId: text('sessionId') }).strict(), run: (bot, { sessionId }) => bot.features.boards.copy(bot, sessionId) }),
   send: route({
     input: sendRoute,
     run: async (bot, { sendAt, preRun, allowConcurrency, ...input }) => {
@@ -350,12 +400,52 @@ export const lockRoutes = {
       return createTask(bot, { send: input, options: { sendAt, preRun: preRun ?? null, allowConcurrency: allowConcurrency === true } })
     },
   }),
+  'send.reaches': route({
+    input: z.strictObject({ id: text('id') }),
+    run: async (bot, { id }) => {
+      const channel = bot.hubGateway ? await bot.discord.channels.fetch(id).catch(() => null) : null
+      return { reaches: channel?.isSendable() === true, writes: hubTakesQuestions(bot) }
+    },
+  }),
+  'send.may': route({
+    input: z.strictObject({ from: text('from'), to: text('to') }),
+    run: async (bot, input) => { const no = await mayWrite(bot, input); return { no: no?.message ?? null } },
+  }),
+  'thread.chat': route({
+    input: z.object({ id: text('id').regex(/^\d{17,20}$/, { error: 'id must be a thread ID' }), sessionId: text('sessionId').optional(), from: text('from').optional(), message: z.string().regex(/^\d{17,20}$/, { error: '--message takes the ID of a message' }).optional(), before: z.string().regex(/^\d{17,20}$/, { error: '--before takes the ID of a message' }).optional(), limit: z.number().int().min(0).max(100).optional(), forwarded: z.boolean().optional(), timeoutMs: z.number().optional() }),
+    run: (bot, input) => readThread(bot, input),
+  }),
+  'thread.find': route({
+    input: z.object({ words: text('words'), sessionId: text('sessionId').optional(), from: text('from').optional(), forwarded: z.boolean().optional() }),
+    run: (bot, input) => findThreads(bot, input),
+  }),
+  'thread.pointed': route({
+    input: z.object({ sessionId: text('sessionId'), text: z.string(), metadata: z.record(z.string(), z.unknown()) }),
+    run: async (bot, input) => ({ note: await pointedNote(bot, input) }),
+  }),
   upload: route({
     input: z.object({
       id: z.string({ error: 'Upload needs a session and files' }).min(1, { error: 'Upload needs a session and files' }),
       files: z.array(z.object({ path: z.string(), name: z.string() }, { error: 'Invalid upload file' }), { error: 'Upload needs a session and files' }),
+      mirrored: z.boolean().optional(),
     }, { error: 'Upload needs a session and files' }),
-    run: async (bot, input) => upload(bot, input),
+    run: async (bot, { mirrored, ...input }, signal) => {
+      const cancel = new AbortController()
+      const gone = () => cancel.abort()
+      if (!mirrored) signal.addEventListener('abort', gone, { once: true })
+      const sessionId = bot.store.getState().roots[bot.store.getState().sessionThreads[input.id] ?? input.id] ?? (input.id.startsWith('ses_') ? input.id : null)
+      const local = upload(bot, input, cancel.signal)
+      const other = !mirrored && sessionId && bot.peerDataDirs.length > 0 ? sendToPeers(bot, 'upload', { id: sessionId, files: input.files, mirrored: true }) : Promise.resolve(false)
+      const slow = Symbol('slow')
+      const result = await Promise.race([local, other.then((took) => (took ? sleep(UPLOAD_PATIENCE_MS, slow, { ref: false }) : new Promise<never>(() => undefined)))])
+      const elsewhere = (why: string) => ({ uploaded: input.files.map((file) => ({ name: file.name, url: null })), note: `The files are in the other chat of this session. ${why} Do not upload them again.` })
+      if (result === slow) {
+        signal.removeEventListener('abort', gone)
+        return elsewhere('This chat has not taken them yet (its service is slow or unreachable) and shows them when it answers.')
+      }
+      if (result instanceof DiscordError && (await other)) return elsewhere(`This chat did not take them: ${result.message}.`)
+      return result
+    },
   }),
   status: route({
     input: z.object({}),
@@ -423,14 +513,14 @@ export const lockRoutes = {
     run: async (bot, { threadId, ...input }) => {
       const sessionId = sessionOf(bot, { ...input, threadId })
       if (sessionId instanceof Error) return sessionId
-      return createSleep(bot, { ...input, sessionId })
+      return fromBtw(bot, sessionId) ?? createSleep(bot, { ...input, sessionId })
     },
   }),
   // Routines keep the `task.*` route names so older CLIs and bots still talk to each other.
   'task.edit': route({
     input: z.object({
       id: routineId,
-      prompt: z.string({ error: 'prompt must be a string' }).trim().optional(),
+      prompt: z.string({ error: 'prompt must be a string' }).trim().transform(apostrophes).optional(),
       sendAt: z.string({ error: 'sendAt must be a string' }).trim().optional(),
       agent: z.string({ error: 'agent must be a string' }).trim().optional(),
       model: z.string({ error: 'model must be a string' }).trim().optional(),
@@ -461,15 +551,290 @@ export const lockRoutes = {
       buttons: z.array(buttonSpec, { error: 'Use 1 to 3 --button flags' })
         .min(1, { error: 'Use 1 to 3 --button flags' })
         .max(3, { error: 'Use 1 to 3 --button flags' }),
+      mirrored: z.boolean().optional(),
+      id: z.string().regex(/^[0-9a-f]{16}$/, { error: 'id must be a prompt id' }).optional(),
     }, { error: 'Expected agent UI input' }),
-    run: async (bot, { buttons, threadId, ...input }, signal) => {
+    run: async (bot, { buttons, threadId, mirrored, id: given, ...input }, signal) => {
       const sessionId = sessionOf(bot, { ...input, threadId })
       if (sessionId instanceof Error) return sessionId
-      const shown = await bot.features.agentUi.request({ ...input, sessionId, content: { buttons }, signal })
+      const id = given ?? crypto.randomBytes(8).toString('hex')
+      const peers = mirrored ? Promise.resolve([]) : tellPeers(bot, 'buttons', { sessionId, id, buttons: buttons.map((b) => `${b.label}:${b.color}`), mirrored: true }, 15_000)
+      const thread = bot.store.getState().sessionThreads[sessionId]
+      const elsewhere = thread && !mirrored && bot.peerDataDirs.length > 0 ? bot.eventLoop.listenedView(thread) : undefined
+      if (elsewhere) {
+        const missed = await peers
+        if (missed.length > 0) return new ConfigError({ reason: `The thread was deleted in this chat, and the other chat did not take the buttons: ${missed.join('; ')}. Ask in your text instead.` })
+        return { texted: turnTexted(elsewhere), held: Boolean(elsewhere.turn) }
+      }
+      const open = Object.values(bot.store.getState().threads).flatMap((view) => view.agentUi)
+      const again = sameQuestion([...open, { id, sessionId, buttons }], id).length > 1
+      const shown = await bot.features.agentUi.request({ ...input, ...(mirrored && { fromShell: false }), sessionId, id, content: { buttons }, signal })
       if (shown instanceof Error) return shown
-      const state = bot.store.getState()
-      const thread = state.sessionThreads[sessionId]
-      return { texted: turnTexted(thread ? state.threads[thread] : undefined) }
+      const missed = await peers
+      const view = thread ? bot.store.getState().threads[thread] : undefined
+      return { texted: turnTexted(view), held: Boolean(view?.turn), ...(again && { again }), ...(missed.length > 0 && { mirror: missed.join('; ') }) }
+    },
+  }),
+  post: route({
+    input: z.object({
+      threadId: text('threadId'),
+      text: z.string({ error: 'text must be a string' }).default(''),
+      buttons: z.array(z.union([buttonSpec, z.object({ label: z.string().min(1).max(80), color: z.enum(['white', 'blue', 'green', 'red']) })]), { error: 'buttons must be a list' })
+        .max(5, { error: 'Use at most 5 --button flags' }).default([]),
+      files: z.array(z.object({ uri: z.string(), name: z.string() }), { error: 'files must contain uri and name strings' }).default([]),
+      originSessionId: text('originSessionId').optional(),
+      originThreadId: text('originThreadId').optional(),
+      mirrored: z.boolean().optional(),
+      postId: z.string().regex(/^[0-9a-f]{12}$/).optional(),
+      targetSessionId: text('targetSessionId').optional(),
+    }, { error: 'Expected a post object' }),
+    run: async (bot, input) => post(bot, input),
+  }),
+  'secret.use': route({
+    input: z.object({
+      names: z.array(z.string().regex(SECRET_NAME, { error: 'Secret names are letters, digits and _' })).min(1, { error: 'Name at least one secret' }).max(20),
+      threadId: text('threadId').optional(),
+      sessionId: text('sessionId').optional(),
+      forwarded: z.boolean().optional(),
+    }),
+    run: async (bot, { names, threadId, sessionId, forwarded }) => {
+      const thread = threadId ?? (sessionId ? bot.store.getState().sessionThreads[sessionId] : undefined)
+      if (!thread) return new ConfigError({ reason: 'Run it from an agent shell (its thread decides which secrets it may use)' })
+      return useSecrets(bot, { names, threadId: thread, forwarded, sessionId })
+    },
+  }),
+  'secret.names': route({
+    input: z.object({ threadId: text('threadId').optional(), sessionId: text('sessionId').optional(), forwarded: z.boolean().optional() }),
+    run: async (bot, { threadId, sessionId, forwarded }) => {
+      const thread = threadId ?? (sessionId ? bot.store.getState().sessionThreads[sessionId] : undefined)
+      if (!thread) return new ConfigError({ reason: 'Run it from an agent shell (its thread decides which secrets it may use)' })
+      const { names, ask } = await secretAccess(bot, thread, { forwarded, sessionId })
+      return { names, ...((!bot.hubGateway || hubAsksForSecrets(bot) !== undefined) && { ask }) }
+    },
+  }),
+  'secret.ask': route({
+    input: z.object({
+      names: z.array(z.string().regex(HUB_SECRET_NAME, { error: 'Secret names are capital letters, digits and _, starting with a letter (like GITHUB_TOKEN)' })).min(1, { error: 'Name at least one key' }).max(12, { error: 'Ask for at most 12 keys at a time' }),
+      why: z.string().trim().max(500).optional(),
+      renew: z.boolean().optional(),
+      threadId: text('threadId').optional(),
+      sessionId: text('sessionId').optional(),
+      forwarded: z.boolean().optional(),
+    }),
+    run: async (bot, { threadId, ...input }) => {
+      const thread = threadId ?? (input.sessionId ? bot.store.getState().sessionThreads[input.sessionId] : undefined)
+      if (!thread) return new ConfigError({ reason: 'Run it from an agent shell (the card opens in its thread)' })
+      return fromBtw(bot, input.sessionId) ?? askSecrets(bot, { ...input, threadId: thread })
+    },
+  }),
+  'secret.asked': route({
+    input: z.object({ sessionId: text('sessionId'), names: z.array(z.string().regex(HUB_SECRET_NAME)).min(1).max(12), why: z.string().optional(), url: z.string().optional() }),
+    run: async (bot, input) => showAsked(bot, input),
+  }),
+  'sleep.changed': route({
+    input: z.object({}),
+    run: async (bot) => {
+      bot.features.queues.sleepChanged({ mirrored: true })
+      return { read: true }
+    },
+  }),
+  'secret.stale': route({
+    input: z.object({ sessionId: text('sessionId') }),
+    run: async (bot, { sessionId }) => {
+      const thread = bot.store.getState().sessionThreads[sessionId]
+      if (thread) staleSecretNames(thread)
+      return { stale: thread !== undefined }
+    },
+  }),
+  'secret.remember': route({
+    input: z.object({ values: z.record(z.string(), z.string()) }),
+    run: async (_bot, { values }) => {
+      for (const [name, value] of Object.entries(values)) rememberSecret(name, value)
+      return { remembered: Object.keys(values).length }
+    },
+  }),
+  'copy.settings': route({
+    input: z.object({ settings: z.unknown() }),
+    run: async (bot, { settings }) => {
+      const parsed = parseCopySettings(settings)
+      return parsed ? applyCopySettings(bot, parsed) : new ConfigError({ reason: 'Expected { hub, channels }' })
+    },
+  }),
+  'copy.pairs': route({
+    input: z.object({ copies: z.array(z.object({ copy: z.string().regex(/^\d{1,20}$/), thread: z.string().regex(/^\d{1,20}$/), server: z.string().regex(/^\d{1,20}$/).optional() })).max(5000) }),
+    run: async (bot, { copies }) => ({ added: await sendCopies(bot, copies) }),
+  }),
+  'copy.pairs.read': route({
+    input: z.object({}).passthrough(),
+    run: async (bot) => knownCopies(bot),
+  }),
+  'copy.read': route({
+    input: z.object({}).passthrough(),
+    run: async (bot) => readCopySettings(bot),
+  }),
+  'job.run': route({
+    input: z.strictObject({
+      sessionId: text('sessionId'), id: z.string().regex(JOB_ID), runId: z.uuid(), forwarded: z.boolean().optional(),
+      action: z.discriminatedUnion('op', [
+        z.strictObject({ op: z.literal('start'), label: z.string().trim().min(1).max(80), value: z.number().optional(), max: z.number().positive().optional(), unit: z.string().max(12).optional() }),
+        z.strictObject({ op: z.literal('pulse'), value: z.number().optional(), max: z.number().positive().optional(), unit: z.string().max(12).optional(), detail: z.string().max(120).optional() }),
+        z.strictObject({ op: z.literal('watch') }),
+        z.strictObject({ op: z.literal('refuse'), cancelId: z.uuid(), error: z.string().trim().min(1).max(200) }),
+        z.strictObject({ op: z.literal('close'), cancelId: z.uuid().optional(), failed: z.string().max(200).optional(), wake: z.boolean().optional() }),
+      ]),
+    }),
+    run: async (bot, { action, forwarded, ...identity }, signal): Promise<RunReply | Error> => {
+      if (bot.hubGateway) return bot.features.jobs.run(bot, identity, action, signal)
+      if (forwarded || bot.peerDataDirs.length !== 1) return new ConfigError({ reason: 'Choose the data directory of the hub bot' })
+      const answer = await callBot({ dataDir: bot.peerDataDirs[0]!, route: 'job.run', input: { ...identity, action, forwarded: true }, signal: action.op === 'watch' ? signal : AbortSignal.any([signal, AbortSignal.timeout(22_000)]) })
+      return answer instanceof Error ? answer : answer.data
+    },
+  }),
+  'job.set': route({
+    input: z.object({
+      id: z.string().regex(JOB_ID, { error: 'A job id is 1 to 32 of a-z, 0-9 and -' }),
+      ...sessionTarget,
+      label: z.string().max(200).optional(),
+      value: z.number({ error: '--value must be a number' }).finite().optional(),
+      max: z.number({ error: '--max must be a number' }).finite().optional(),
+      unit: z.string().max(40).optional(),
+      detail: z.string().max(500).optional(),
+      staleAfterS: z.number().finite().optional(),
+      waiting: z.boolean().optional(),
+      runId: z.uuid().optional(),
+      mirrored: z.boolean().optional(),
+    }, { error: 'Expected a job object' }),
+    run: async (bot, { threadId, sessionId: given, ...input }) => {
+      const sessionId = sessionOf(bot, { sessionId: given, threadId })
+      if (sessionId instanceof Error) return input.mirrored ? { id: input.id, state: 'running' as const, threadId: '' } : sessionId
+      if (input.runId && (!input.mirrored || bot.hubGateway)) return new ConfigError({ reason: 'Use the job runner' })
+      const result = bot.features.jobs.set(bot, { ...input, sessionId })
+      return result instanceof Error && input.mirrored ? { id: input.id, state: 'running' as const, threadId: '' } : result
+    },
+  }),
+  'job.done': route({
+    input: z.object({
+      id: z.string().regex(JOB_ID, { error: 'A job id is 1 to 32 of a-z, 0-9 and -' }),
+      ...sessionTarget,
+      failed: z.string().max(500).optional(),
+      wake: z.boolean().optional(),
+      runId: z.uuid().optional(),
+      cancelId: z.uuid().optional(),
+      mirrored: z.boolean().optional(),
+    }, { error: 'Expected a job object' }),
+    run: async (bot, { threadId, sessionId: given, ...input }) => {
+      const sessionId = sessionOf(bot, { sessionId: given, threadId })
+      if (sessionId instanceof Error) return input.mirrored ? { id: input.id, state: 'done' as const } : sessionId
+      if ((input.runId || input.cancelId) && (!input.mirrored || bot.hubGateway || !input.runId)) return new ConfigError({ reason: 'Use the job runner' })
+      return bot.features.jobs.done(bot, { ...input, sessionId })
+    },
+  }),
+  'job.remove': route({
+    input: z.object({ id: z.string().regex(JOB_ID, { error: 'A job id is 1 to 32 of a-z, 0-9 and -' }), ...sessionTarget, mirrored: z.boolean().optional() }, { error: 'Expected a job object' }),
+    run: async (bot, { threadId, sessionId: given, ...input }) => {
+      const sessionId = sessionOf(bot, { sessionId: given, threadId })
+      if (sessionId instanceof Error) return input.mirrored ? { id: input.id, removed: false } : sessionId
+      return bot.features.jobs.remove(bot, { ...input, sessionId })
+    },
+  }),
+  'job.list': route({
+    input: z.object({ ...sessionTarget }),
+    run: async (bot, { threadId, sessionId: given }) => {
+      const sessionId = given || threadId ? sessionOf(bot, { sessionId: given, threadId }) : undefined
+      if (sessionId instanceof Error) return sessionId
+      return { jobs: bot.features.jobs.list(sessionId).map(({ id, label, value, max, unit, detail, state, updatedAt, threadId: thread }) => ({ id, label, value, max, unit, detail, state, updatedAt, threadId: thread })) }
+    },
+  }),
+  'ask.arrive': route({
+    input: z.object({ sessionId: text('sessionId'), text: z.string(), metadata: z.record(z.string(), z.unknown()) }),
+    run: async (bot, { sessionId, text: said, metadata }) => {
+      const threadId = bot.store.getState().sessionThreads[sessionId]
+      const { roots, btws, threads } = bot.store.getState()
+      if (!threadId || (roots[threadId] !== sessionId && btws[sessionId] !== threadId)) return { note: null }
+      return bot.features.asks.arrive({ sessionId, text: said, metadata, view: threads[threadId], private: isPrivate(bot, threadId) })
+    },
+  }),
+  'ask.list': route({
+    input: sessionInput({ everySession: z.boolean().optional(), closed: z.boolean().optional() }),
+    run: async (bot, { everySession, closed, ...target }) => {
+      const sessionId = everySession ? undefined : sessionOf(bot, target)
+      if (sessionId instanceof Error) return sessionId
+      return bot.features.asks.list({ sessionId, all: closed === true })
+    },
+  }),
+  'ask.split': route({
+    input: sessionInput({ n: z.number().int(), asks: z.array(words('ask')).min(1, { error: 'Pass each ask as its own text' }).max(12, { error: 'At most 12 asks' }) }),
+    run: async (bot, { n, asks, ...target }) => {
+      const sessionId = sessionOf(bot, target)
+      return sessionId instanceof Error ? sessionId : bot.features.asks.split({ sessionId, n, texts: asks })
+    },
+  }),
+  'ask.set': route({
+    input: sessionInput({ n: z.number().int(), state: oneOf(ASK_STATES, `The state is one of: ${ASK_STATES.join(', ')}`), note: z.string().trim().max(500).transform(apostrophes).optional() }),
+    run: async (bot, { n, state, note, ...target }) => {
+      const sessionId = sessionOf(bot, target)
+      return sessionId instanceof Error ? sessionId : bot.features.asks.set({ sessionId, n, state, note })
+    },
+  }),
+  'briefing.answers': route({
+    input: z.object({
+      sessionId: text('sessionId'),
+      item: z.string().regex(/^[a-z0-9-]{1,32}$/),
+      at: z.number(),
+      body: z.object({ v: z.number().int().positive(), briefing: text('briefing'), picks: z.record(z.string(), z.unknown()), answers: z.array(z.unknown()), text: text('text'), user_id: z.string().regex(/^\d{1,20}$/) }),
+    }),
+    run: async (bot, { sessionId, item, at, body }) => {
+      const thread = bot.store.getState().sessionThreads[sessionId]
+      if (!bot.hubGateway || !thread || bot.store.getState().roots[thread] !== sessionId) return { status: 404 }
+      const published = bot.features.items.publishedAt(bot, `${thread}/${item}`)
+      if (published === 'now') return { status: 425 }
+      if (published !== null && published > at) return { status: 409 }
+      const { hubJson } = await import('./hub-sender.ts')
+      const response = await hubJson(bot.token, `${bot.hubGateway}/hub/workspace/${thread}/items/${item}/answers`, { ...body, user_id: bot.mentions?.forHub(body.user_id) ?? body.user_id })
+      return { status: response.status }
+    },
+  }),
+  'choice.claim': route({
+    input: z.object({ kind: text('kind'), id: text('id'), label: text('label'), sessionId: z.string().optional(), user: z.string().optional(), paths: z.array(z.string()).min(1).max(10).optional() }),
+    run: async (bot, input) => claimHere(bot, input),
+  }),
+  'post.claim': route({
+    input: z.object({ postId: text('postId'), label: text('label'), user: text('user') }),
+    run: async (bot, input) => claimPost(bot, input),
+  }),
+  unanswered: route({
+    input: z.object({ hours: z.number().positive().max(24 * 30).optional() }, { error: 'Expected { hours }' }),
+    run: async (bot, { hours = 24 }) => ({ threads: await unansweredThreads(bot, { since: Date.now() - hours * 3_600_000 }) }),
+  }),
+  'post.relay': route({
+    input: z.object({ on: z.boolean().optional() }, { error: 'Expected { on }' }),
+    run: async (bot, { on }) => (on === undefined ? { on: relayOn(bot.dataDir) } : setRelay(bot.dataDir, on)),
+  }),
+  'mirror.presences': route({
+    input: z.object({
+      guild_id: z.string().regex(/^\d{1,20}$/),
+      presences: z.array(z.object({ user_id: z.string().regex(/^\d{1,20}$/), status: z.enum(['online', 'idle', 'dnd', 'offline']) })).max(25_000),
+      whole: z.boolean(),
+    }),
+    run: async (bot, input) => mirrorPresences(bot, input),
+  }),
+  'mirror.channel': route({
+    input: z.object({ channel: z.record(z.string(), z.unknown()) }),
+    run: async (bot, input) => mirrorChannel(bot, input.channel),
+  }),
+  'mirror.message': route({
+    input: z.object({
+      message: z.record(z.string(), z.unknown()).optional(),
+      edited: z.record(z.string(), z.unknown()).optional(),
+      deleted: z.object({ id: text('id'), channel_id: text('channel_id') }).optional(),
+    }).refine((input) => [input.message, input.edited, input.deleted].filter(Boolean).length === 1, { error: 'Pass one of message, edited and deleted' }),
+    run: async (bot, input) => mirrorDiscordMessage(bot, input),
+  }),
+  'mirror.echo': route({
+    input: z.object({ messageId: text('messageId'), text: z.string().nullable() }),
+    run: async (bot, input) => {
+      bot.features.asks.changed(input.messageId, input.text)
+      return followPeerPrompt(bot, input)
     },
   }),
   // Labels of buttons each session showed and the user did not click yet (`kimaki session wait`).
@@ -489,11 +854,22 @@ export const lockRoutes = {
       prompt: z.string({ error: 'Use --prompt and --max-files 1 to 10' }).min(1, { error: 'Use --prompt and --max-files 1 to 10' }).max(2000, { error: 'Use --prompt and --max-files 1 to 10' }),
       maxFiles: z.number({ error: 'Use --prompt and --max-files 1 to 10' }).int({ error: 'Use --prompt and --max-files 1 to 10' })
         .min(1, { error: 'Use --prompt and --max-files 1 to 10' }).max(10, { error: 'Use --prompt and --max-files 1 to 10' }).default(5),
+      mirrored: z.boolean().optional(),
+      id: z.string().regex(/^[0-9a-f]{16}$/, { error: 'id must be a prompt id' }).optional(),
     }, { error: 'Expected agent UI input' }),
-    run: async (bot, { prompt, maxFiles, threadId, ...input }, signal) => {
+    run: async (bot, { prompt, maxFiles, threadId, mirrored, id: given, ...input }, signal) => {
       const sessionId = sessionOf(bot, { ...input, threadId })
       if (sessionId instanceof Error) return sessionId
-      return bot.features.agentUi.request({ ...input, sessionId, content: { prompt, maxFiles }, signal })
+      const id = given ?? crypto.randomBytes(8).toString('hex')
+      const content = { prompt, maxFiles }
+      if (mirrored) {
+        void bot.features.agentUi.request({ sessionId, id, mirrored, content, signal: new AbortController().signal })
+        return { shown: true as const }
+      }
+      const told = tellPeers(bot, 'upload-request', { sessionId, id, prompt, maxFiles, mirrored: true }, 15_000)
+      const result = await bot.features.agentUi.request({ ...input, sessionId, id, content, signal })
+      void told.then(() => fanOutToPeers(bot, 'choice.claim', { kind: 'upload', id, sessionId, label: 'Closed' }))
+      return result
     },
   }),
   login: route({
@@ -611,6 +987,44 @@ export const lockRoutes = {
       return sessionCwd(bot, { conversation: thread, directory: input.directory })
     },
   }),
+  'session.links': route({
+    input: sessionInput({
+      add: text('add').optional(),
+      remove: text('remove').optional(),
+      remoteThreadId: text('remoteThreadId').optional(),
+      remoteMachine: text('remoteMachine').optional(),
+      remoteTitle: text('remoteTitle').optional(),
+    }),
+    run: async (bot, input) => {
+      const target = localSession(bot, input)
+      if (target instanceof Error) return target
+      if (input.add && (input.remoteThreadId || input.remoteMachine)) {
+        const add = input.add.startsWith('ses_') ? input.add : null
+        await linkRemote(bot, { sessionId: target.sessionId, remote: { sessionId: add, threadId: input.remoteThreadId ?? null, machine: input.remoteMachine ?? null, title: input.remoteTitle ?? null } })
+        input = { ...input, add: undefined }
+      }
+      for (const [id, op] of [[input.add, 'add'], [input.remove, 'remove']] as const) {
+        if (!id) continue
+        const other = id.startsWith('thread:') ? id : await resolveLinkTarget(bot, id)
+        if (!other) return new ConfigError({ reason: `Not a session ID or known Kimaki thread: ${id}` })
+        const changed = op === 'add'
+          ? await linkSessions(bot, { a: target.sessionId, b: other, source: 'manual' })
+          : await unlinkSessions(bot, { a: target.sessionId, b: other })
+        if (changed instanceof Error) return changed
+      }
+      const links = await listLinks(bot, target.sessionId)
+      if (links instanceof Error) return links
+      return { sessionId: target.sessionId, links: links.map((link) => ({ ...link, lastContactAt: link.lastContactAt.toISOString() })) }
+    },
+  }),
+  'session.model': route({
+    input: sessionInput({ model: text('model').optional(), variant: text('variant').optional() }),
+    run: async (bot, input) => {
+      const sessionId = sessionOf(bot, input)
+      if (sessionId instanceof Error) return sessionId
+      return sessionModel(bot, sessionId, input.model, input.variant)
+    },
+  }),
   'session.title': route({
     input: sessionText,
     run: async (bot, input) => {
@@ -630,6 +1044,38 @@ export const lockRoutes = {
       return { title }
     },
   }),
+  'session.role': route({
+    input: sessionInput({ text: text('text').optional(), clear: z.boolean().optional() }),
+    run: async (bot, input) => {
+      const target = localSession(bot, input)
+      if (target instanceof Error) return target
+      if (!input.clear && !input.text?.trim()) return new ConfigError({ reason: 'Give a role line, or --clear' })
+      const role = input.clear ? null : input.text!.replace(/\s+/g, ' ').trim()
+      saveRole(bot.dataDir, target.sessionId, role)
+      if (!bot.hubGateway) return { threadId: target.threadId, roleLine: role }
+      const result = await putThreadMeta(bot, target.threadId, { role_line: role })
+      if (result instanceof Error) return result
+      return { threadId: target.threadId, roleLine: (result as { role_line?: string | null } | null)?.role_line ?? null }
+    },
+  }),
+  'agents.roles': route({ input: z.object({}).strict(), run: async (bot) => ({ roles: await hubRoles(bot) }) }),
+  'agents.list': route({
+    input: z.object({ all: z.boolean().optional() }).strict(),
+    run: async (bot, input) => {
+      const agents = await listAgents(bot, { all: input.all === true })
+      return agents instanceof Error ? agents : { agents }
+    },
+  }),
+  'hub.titles': route({
+    input: z.object({ send: z.boolean().optional() }).strict(),
+    run: async (bot, input) => {
+      const found = await firstTitles(bot)
+      if (found instanceof Error) return found
+      const sent = input.send ? await sendFirstTitles(bot, found.titles) : null
+      if (sent instanceof Error) return sent
+      return { threads: found.titles.length, skipped: found.skipped, ...(sent ? { added: sent.added } : { dryRun: true, sample: found.titles.slice(0, 10) }) }
+    },
+  }),
   'session.archive': route({
     input: sessionInput({}),
     run: async (bot, input) => {
@@ -638,7 +1084,17 @@ export const lockRoutes = {
       const thread = await fetchConversation(bot, target.threadId)
       if (thread instanceof Error) return thread
       if (!thread.isThread()) return new ConfigError({ reason: 'A coordinator channel cannot be archived' })
-      const archived = await thread.setArchived(true).catch((cause) => new DiscordError({ operation: 'archive thread', cause }))
+      const archive = () => thread.setArchived(true).catch((cause) => new DiscordError({ operation: 'archive thread', cause }))
+      if (conversationTyping({ threads: bot.store.getState().threads, threadId: target.threadId })) {
+        void whenIdle(bot, target.threadId, async () => {
+          await sleep(0)
+          await bot.effects.posted(target.threadId)
+          const archived = await archive()
+          if (archived instanceof Error) createLogger('CLI').warn(`archive ${target.threadId} after its run`, archived)
+        })
+        return { archived: 'when its run ends' }
+      }
+      const archived = await archive()
       if (archived instanceof Error) return archived
       return { archived: true }
     },
@@ -752,6 +1208,18 @@ export const lockRoutes = {
       const removed = await cancelQueuedPrompt(bot, { threadId: target.threadId, inboxID: input.inboxId })
       if (removed instanceof Error) return removed
       return { removed: true }
+    },
+  }),
+  'queue.merge': route({
+    input: sessionInput({ auto: z.boolean().optional() }),
+    run: async (bot, input) => {
+      const target = localSession(bot, input)
+      if (target instanceof Error) return target
+      if (input.auto !== undefined) bot.features.queueMerge.setAuto(bot, target.threadId, input.auto)
+      if (input.auto === false) return { merged: 0, auto: false }
+      const result = await bot.features.queueMerge.merge(bot, target.threadId)
+      if (result instanceof Error) return result
+      return { merged: result.merged, auto: bot.features.queueMerge.isAuto(bot, target.threadId) }
     },
   }),
   'queue.clear': route({

@@ -10,12 +10,14 @@ import path from 'node:path'
 import type { OpenCodeClient, SessionMetadata } from '@opencode/client'
 import { ChannelType } from 'discord-api-types/v10'
 
-import { BotNotRunningError, DbError } from '../errors.ts'
+import { BotNotRunningError, ConfigError, DbError } from '../errors.ts'
 import { canonicalPath } from '../file-edit-log.ts'
 import type { LockRouteInput, LockRouteName } from '../lock-routes.ts'
 import { callBot } from '../lock-server.ts'
 import { resolveOpencode } from '../opencode-server.ts'
-import { followedThread, readersNotice, readSessionMarkdown, resolveSession, waitForSessions, type WaitStatus } from '../session-events.ts'
+import { readSessionBrief } from '../session-brief.ts'
+import { followedThread, readersNotice, resolveSession, waitForSessions, type WaitStatus } from '../session-events.ts'
+import { threadRef } from '../thread-refs.ts'
 
 export const DATA_DIR_HELP = 'Data directory (default: ~/.kimaki)'
 export const SESSION_HELP = 'Session ID, Discord thread ID or thread URL (default: OPENCODE_SESSION_ID)'
@@ -34,13 +36,10 @@ export function dataDirOrDefault(dataDir: string | undefined): string {
 
 export type SessionTarget = { sessionId: string; threadId?: undefined } | { threadId: string; sessionId?: undefined }
 
-// One argument for every session command: `ses_…`, a thread snowflake, or a
-// Discord thread URL (https://discord.com/channels/<guild>/<thread>).
 export function parseTarget(value: string): SessionTarget | Error {
   const trimmed = value.trim()
-  const url = trimmed.match(/^https?:\/\/(?:\w+\.)?discord(?:app)?\.com\/channels\/\d+\/(\d+)(?:\/\d+)?\/?$/)
-  if (url) return { threadId: url[1]! }
-  if (/^\d{17,20}$/.test(trimmed)) return { threadId: trimmed }
+  const threadId = threadRef(trimmed)
+  if (threadId) return { threadId }
   if (trimmed.startsWith('ses_')) return { sessionId: trimmed }
   return new Error(`Not a session ID, Discord thread ID or thread URL: ${value}`)
 }
@@ -80,6 +79,12 @@ export async function readClient(errorCode = 1): Promise<OpenCodeClient> {
 
 // Thread and session of any target. Subagent sessions have no row: they keep threadId null.
 export async function resolveTarget(value: string, dataDir: string | undefined): Promise<{ sessionId: string; threadId: string | null }> {
+  const found = await findTarget(value, dataDir)
+  if (found.sessionId === null) fail(found.missing)
+  return found
+}
+
+export async function findTarget(value: string, dataDir: string | undefined): Promise<{ sessionId: string; threadId: string | null } | { sessionId: null; threadId: string; missing: Error }> {
   const target = parseTarget(value)
   if (target instanceof Error) fail(target)
   const opened = await openCliDb(dataDir)
@@ -87,7 +92,8 @@ export async function resolveTarget(value: string, dataDir: string | undefined):
   opened.close()
   if (!(result instanceof Error)) return result
   if (target.sessionId) return { sessionId: target.sessionId, threadId: null }
-  fail(result)
+  if (!target.threadId || !(result instanceof ConfigError)) fail(result)
+  return { sessionId: null, threadId: target.threadId, missing: result }
 }
 
 function statusText({ sessionId, status, buttons, timeout }: { sessionId: string; status: WaitStatus; buttons: string[]; timeout: string }): string {
@@ -126,7 +132,7 @@ export async function waitAndPrintSessions({ client, sessionIds, dataDir, signal
       process.stdout.write(`${header}\n\n`)
       continue
     }
-    const markdown = await readSessionMarkdown({ client, sessionId })
+    const markdown = await readSessionBrief({ client, sessionId, dataDir: dataDirOrDefault(dataDir), answerChars: 12_000 })
     if (markdown instanceof Error) fail(markdown)
     // A failed lookup only loses the notice, not the answer.
     const info = await client.session.get({ sessionID: sessionId }).catch(() => null)
@@ -151,7 +157,7 @@ async function readersNoticeOf({ dataDir, metadata }: { dataDir: string | undefi
 
 // Discord REST with the bot token: KIMAKI_BOT_TOKEN (no kimaki.db needed, e.g. CI), else saved credentials.
 export async function discordApi(dataDir: string | undefined) {
-  const [{ envCredentials, gatewayUrlsFromEnv, readSavedCredentials, restApiUrl }, { createApi }] = await Promise.all([import('../credentials.ts'), import('../project.ts')])
+  const [{ envCredentials, gatewayUrlsFromEnv, readSavedCredentials, restApiUrl }, { createApi }, { hubBaseUrl }] = await Promise.all([import('../credentials.ts'), import('../project.ts'), import('../hub-icons.ts')])
   const credentials = await (async () => {
     const fromEnv = envCredentials({ urls: gatewayUrlsFromEnv() })
     if (fromEnv) return fromEnv
@@ -162,7 +168,9 @@ export async function discordApi(dataDir: string | undefined) {
   })()
   if (credentials instanceof Error) fail(credentials)
   if (!credentials) fail(new Error('No saved bot credentials. Start Kimaki first, or set KIMAKI_BOT_TOKEN.'))
-  return { credentials, api: createApi({ token: credentials.token, restUrl: process.env['KIMAKI_DISCORD_REST_URL'] ?? restApiUrl(credentials) }) }
+  const restUrl = process.env['KIMAKI_DISCORD_REST_URL'] ?? restApiUrl(credentials)
+  const hub = hubBaseUrl({ restUrl, token: credentials.token })
+  return { credentials, api: createApi({ token: credentials.token, restUrl }), hub: hub ? { hub, token: credentials.token } : null }
 }
 
 type ThreadType = ChannelType.PublicThread | ChannelType.PrivateThread | ChannelType.AnnouncementThread

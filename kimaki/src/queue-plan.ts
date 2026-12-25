@@ -1,0 +1,118 @@
+import type { OpenCodeClient } from './opencode-server.ts'
+import { oc, type Bot } from './bot.ts'
+import { journal } from './delivery-store.ts'
+import { OpenCodeError } from './errors.ts'
+import { allMessages } from './session-events.ts'
+import { hubSender } from './hub-sender.ts'
+import { handedOver, mergedPrompt, withoutAgents } from './merged-prompt.ts'
+
+export type Submission = Parameters<OpenCodeClient['session']['prompt']>[0] & { id: string }
+export type Source = Extract<Awaited<ReturnType<OpenCodeClient['session']['inbox']['list']>>[number], { type: 'user' }>
+type Merge = { id?: string; sources: Source[]; only?: 'agents' | 'others' }
+type Changes = { replacements: { old: string; next?: Submission; late?: Submission }[]; merge?: Merge[] }
+type Plan = Changes & { sessionID: string; posting?: Submission[] }
+
+export function resubmission(item: Source): Submission {
+  const { text, files = [], skills = [], metadata } = item.payload
+  return {
+    sessionID: item.sessionID, id: `${item.id.replace(/_f\d+$/, '')}_f${Date.now()}`, text, delivery: item.delivery,
+    files: files.map((f) => ({ uri: f.source.type === 'uri' ? f.source.uri : `data:${f.mime};base64,${f.data}`, ...(f.name && { name: f.name }) })),
+    ...(skills.length > 0 && { skills: skills.map((skill) => ({ id: skill.id })) }), ...(metadata && { metadata }),
+  } as Submission
+}
+
+const turns = new Map<string, Promise<void>>()
+export function queueTurn<T>(bot: Bot, sessionID: string, task: () => Promise<T>): Promise<T> {
+  const key = `${bot.dataDir}\0${sessionID}`
+  const turn = (turns.get(key) ?? Promise.resolve()).then(task)
+  const settled = turn.then(() => undefined, () => undefined)
+  turns.set(key, settled)
+  void settled.then(() => { if (turns.get(key) === settled) turns.delete(key) })
+  return turn
+}
+
+async function present(bot: Bot, sessionID: string, ids: string[]) {
+  const inbox = await oc(bot, 'session.inbox.list', c => c.session.inbox.list({sessionID}))
+  if (inbox instanceof Error) return inbox
+  const seen = new Set(inbox.map(i => i.id))
+  if (ids.some(id => !seen.has(id))) {
+    const history = await oc(bot, 'message.list', client => allMessages({client, sessionId:sessionID, type:'user'}))
+    if (history instanceof Error) return history
+    for (const message of history) seen.add(message.id)
+  }
+  return seen
+}
+
+async function apply(bot: Bot, plan: Plan, recovering: boolean) {
+  const {sessionID, replacements, merge} = plan
+  const db = journal(bot)
+  const taken: string[] = []
+  if (!plan.posting) {
+    for (const {old} of replacements) {
+      const result = await oc(bot, 'session.inbox.cancel', c => c.session.inbox.cancel({sessionID, inboxID: old}))
+      if (result instanceof Error || recovering) {
+        const inbox = await oc(bot, 'session.inbox.list', c => c.session.inbox.list({sessionID}))
+        if (inbox instanceof Error) return inbox
+        if (inbox.some(i => i.id === old)) return result ?? new OpenCodeError({operation:'cancel still pending'})
+        const seen = await present(bot, sessionID, [old])
+        if (seen instanceof Error) return seen
+        if (seen.has(old)) continue
+      } else if (!(await oc(bot, 'session.message.get', c => c.session.message.get({sessionID, messageID: old})) instanceof Error)) {
+        continue
+      }
+      taken.push(old)
+    }
+    plan.posting = merge
+      ? [merge].flat().flatMap(({ id, sources, only }) => {
+        const left = sources.filter(i => taken.includes(i.id))
+        return !left.length ? [] : only === 'agents' ? [handedOver(sessionID, id, left)] : id && only ? [withoutAgents(sessionID, id, left)] : id ? [mergedPrompt(sessionID, id, left)] : left.map(resubmission)
+      })
+      : replacements.flatMap(r => (taken.includes(r.old) ? r.next : r.late) ?? [])
+    db.prepare('UPDATE plans SET plan=? WHERE session=?').run(JSON.stringify(plan), sessionID)
+  }
+  const existing = recovering ? await present(bot, sessionID, plan.posting.map(i => i.id)) : new Set<string>()
+  if (existing instanceof Error) return existing
+  for (const input of plan.posting) {
+    if (existing.has(input.id)) continue
+    const item = await oc(bot, 'session.prompt', c => c.session.prompt(input))
+    if (item instanceof Error) return item
+    if (item.id !== input.id) return new OpenCodeError({operation:'unexpected replacement id'})
+  }
+  db.prepare('DELETE FROM plans WHERE session=?').run(sessionID)
+  return taken
+}
+
+async function settle(bot: Bot, sessionID: string, plan?: Plan) {
+  try {
+    const db = journal(bot)
+    if (plan) db.prepare('INSERT INTO plans VALUES(?,?)').run(sessionID, JSON.stringify(plan))
+    const row = db.prepare('SELECT plan FROM plans WHERE session=?').get(sessionID)
+    return row ? await apply(bot, plan ?? JSON.parse(String(row.plan)), !plan) : []
+  } catch (cause) { return new OpenCodeError({operation:'recover queue replacement', cause}) }
+}
+
+export function resumePlan(bot: Bot, sessionID: string) {
+  return queueTurn(bot, sessionID, () => settle(bot, sessionID))
+}
+
+function retry(bot: Bot, sessionID: string) {
+  hubSender(bot).submit(`replace:${sessionID}`, {latest:true, delay:1000, send: async () => !((await resumePlan(bot, sessionID)) instanceof Error)})
+}
+
+export async function changeQueue<E extends Error = never>(bot: Bot, sessionID: string, changes: (waiting: Source[]) => Changes | null | Promise<Changes | null | E>) {
+  const result = await queueTurn(bot, sessionID, async () => {
+    const settled = await settle(bot, sessionID)
+    if (settled instanceof Error) return settled
+    const inbox = await oc(bot, 'session.inbox.list', c => c.session.inbox.list({sessionID}))
+    if (inbox instanceof Error) return inbox
+    const change = await changes(inbox.flatMap(item => item.type === 'user' ? [item] : []))
+    if (change instanceof Error) return change
+    return change ? settle(bot, sessionID, {sessionID, ...change}) : []
+  })
+  if (result instanceof Error) retry(bot, sessionID)
+  return result
+}
+
+export function recoverQueue(bot: Bot) {
+  for (const row of journal(bot).prepare('SELECT session FROM plans').all()) retry(bot, String(row.session))
+}

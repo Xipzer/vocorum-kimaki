@@ -8,8 +8,14 @@ import path from 'node:path'
 import { autostartBot } from '../autostart.ts'
 import { readBuiltinSkills } from '../builtin-skills.ts'
 import { fileEditTool, recordToolEdits } from '../file-edit-log.ts'
-import { registerReminders, registerWarmup } from './coordinator.ts'
-import { localTimestamp, turnContext } from '../system-prompt.ts'
+import { askNotes } from './asks.ts'
+import { createReminders, registerWarmup } from './coordinator.ts'
+import { createStoredMetadata } from './message-metadata.ts'
+import { pointedNotes } from './pointed.ts'
+import { NOTES_KEY, readNotes, untoldNotes } from './prompt-notes.ts'
+import { prefixCommand } from './shell-prefix.ts'
+import { registerWorkspace } from './workspace.ts'
+import { turnContext, localTimestamp } from '../system-prompt.ts'
 
 const exec = promisify(execFile)
 
@@ -23,6 +29,7 @@ export default Plugin.define({
   id: 'kimaki',
   async setup(ctx) {
     autostartBot()
+    await registerWorkspace(ctx)
     // Skills are per location, not per session, so OpenCode lists them in every
     // session, TUI included. Descriptions say they are for Kimaki sessions only;
     // the bot denies disabled ones per session (--disable-skills). A failed read
@@ -46,6 +53,7 @@ export default Plugin.define({
       if (parentMarker && typeof parentMarker === 'object' && !Array.isArray(parentMarker) && parentMarker['threadId'] === current.get('threadId')) return marker(session.parentID)
       return current
     }
+    const reminders = createReminders(ctx)
     // Root sessions keep the user's question permission. Subagents also inherit the root's
     // session rules, but nobody answers them in Discord: they get no question tool.
     async function isKimakiSubagent(sessionID: string) {
@@ -59,30 +67,26 @@ export default Plugin.define({
       event.effect = 'deny'
       event.message = 'Subagents cannot ask the user. Report the open question to the session that started you.'
     })
-    // The prompt hook runs before OpenCode admits the prompt, so changes to its
-    // metadata are stored with it and a synthetic message saved here comes first.
     await ctx.session.hook('prompt', async (event) => {
-      if (!(await marker(event.sessionID))) return
-      const [history, branch] = await Promise.all([
-        ctx.session.context({ sessionID: event.sessionID }).catch(() => null),
+      const info = await marker(event.sessionID)
+      if (!info) return
+      const [due, asks, pointed, branch] = await Promise.all([
+        reminders.due(event.sessionID),
+        askNotes({ sessionId: event.sessionID, dataDir: info.get('dataDir'), lockPort: info.get('lockPort'), text: event.prompt.text, metadata: event.metadata }),
+        pointedNotes({ sessionId: event.sessionID, dataDir: info.get('dataDir'), lockPort: info.get('lockPort'), text: event.prompt.text, metadata: event.metadata }),
         exec('git', ['branch', '--show-current'], { cwd: ctx.location.directory, timeout: 5000 }).catch(() => null),
       ])
-      // The prompt time is stored on the prompt and rendered by shapeRequest: a value
-      // computed per request would change the cached prefix.
-      event.metadata = { ...event.metadata, [SENT_KEY]: Date.now() }
-      if (!history) return
-      // The git branch is a synthetic message, only when it changed. Text in
-      // event.system would change the cached prompt prefix on every branch switch.
       const name = branch?.stdout.trim()
-      if (!name) return
-      const text = `${BRANCH_PREFIX}${name}]`
-      const last = history.findLast((message) => message.type === 'synthetic' && message.text.startsWith(BRANCH_PREFIX))
-      if (last?.type === 'synthetic' && last.text === text) return
-      await ctx.session.synthetic({ sessionID: event.sessionID, text, delivery: event.delivery, resume: false }).catch(() => undefined)
+      event.metadata = {
+        ...event.metadata,
+        [SENT_KEY]: Date.now(),
+        [NOTES_KEY]: [...(name ? [{ head: BRANCH_PREFIX, text: `${BRANCH_PREFIX}${name}]` }] : []), ...due, ...asks, ...pointed],
+      }
     })
     // Runs for every request kind: turns (context), compaction and generate (OpenCode
     // `warming` keep-alive requests). All kinds must get the same system text, tools
     // and messages, or the provider prompt cache misses.
+    const storedMetadata = createStoredMetadata((sessionID) => ctx.session.context({ sessionID }))
     const shapeRequest = async (event: SessionContext) => {
       // The only prompt change for every session, TUI included. The ID never
       // changes in a session, so the cached prompt prefix stays stable.
@@ -90,18 +94,25 @@ export default Plugin.define({
       if (!(await marker(event.sessionID))) return
       // Same tools on every request of a session, so the cached prompt prefix stays stable.
       if (event.tools['question'] && (await isKimakiSubagent(event.sessionID))) delete event.tools['question']
-      // The time and the <discord-user> context of each prompt, built from its metadata, so the stored text stays clean for the TUI
-      // and other clients. Same metadata, same text on every request: the cached
-      // prompt prefix stays stable.
+      const prompts: Array<{ message: SessionContext['messages'][number]; metadata: Readonly<Record<string, unknown>> | undefined }> = []
       for (const message of event.messages) {
         if (message.role !== 'user') continue
-        const sentAt = message.metadata?.[SENT_KEY]
-        for (const text of [typeof sentAt === 'number' ? `[sent at ${localTimestamp(sentAt)}]` : null, turnContext(message.metadata)]) {
-          // TODO: build a new Message once plugins can import OpenCode's Message class;
-          // a copy from another module instance may fail its instanceof checks.
+        prompts.push({ message, metadata: message.metadata ?? (message.id ? await storedMetadata(event.sessionID, message.id) : undefined) })
+      }
+      const notes = untoldNotes(prompts.map(({ message, metadata }) => ({
+        texts: message.content.flatMap((part) => (part.type === 'text' ? [part.text] : [])),
+        notes: readNotes(metadata),
+      })))
+      for (const [index, { message, metadata }] of prompts.entries()) {
+        // TODO: build a new Message once plugins can import OpenCode's Message class;
+        // a copy from another module instance may fail its instanceof checks.
+        Array.prototype.unshift.call(message.content, ...(notes[index] ?? []).map((text) => ({ type: 'text', text })))
+        const sentAt = metadata?.[SENT_KEY]
+        for (const text of [typeof sentAt === 'number' ? `[sent at ${localTimestamp(sentAt)}]` : null, turnContext(metadata)]) {
           if (text) Array.prototype.push.call(message.content, { type: 'text', text })
         }
       }
+      await reminders.fill(event)
       // Extra inputs only for the Discord tool line. OpenCode decodes the real
       // inputs with Schema.Struct, which ignores unknown keys.
       const extras = {
@@ -138,11 +149,10 @@ export default Plugin.define({
       const lockPort = info?.get('lockPort')
       if (typeof dataDir !== 'string' || typeof lockPort !== 'number') return
       if (!('command' in event.input) || typeof event.input.command !== 'string') return
-      const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
       const bin = path.join(dataDir, 'bin')
       const env = { KIMAKI_DATA_DIR: dataDir, KIMAKI_LOCK_PORT: String(lockPort), KIMAKI_TOOL_CALL: `${event.messageID}:${event.id}` }
       const command = event.input.command
-      const prefixed = `export PATH=${quote(bin)}:"$PATH" ${Object.entries(env).map(([key, value]) => `${key}=${quote(value)}`).join(' ')}; ${command}`
+      const prefixed = prefixCommand(command, { bin, env })
       event.input.command = prefixed
       if (process.platform === 'win32') windowsShells.set(prefixed, { command, bin, env })
     })
@@ -160,7 +170,6 @@ export default Plugin.define({
         Object.assign(event.env, pending.env)
       })
     }
-    await registerReminders(ctx)
     const stopWarmup = await registerWarmup(ctx)
     // File edits feed `kimaki session editors` (v1-compatible JSONL index).
     await ctx.tool.hook('execute.after', async (event) => {

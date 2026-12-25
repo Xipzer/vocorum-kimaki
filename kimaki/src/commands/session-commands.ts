@@ -1,13 +1,3 @@
-// Commands that start a session in a new thread: /new-session, /resume,
-// /fork, /fork-subagent. Selects carry only the source session ID; the
-// source thread comes from the interaction channel.
-//
-//   /new-session prompt? files? agent? ─▶ startSession (new thread, no start message;
-//                                         no prompt: run: false, the first thread message runs it)
-//   /resume session (autocomplete)     ─▶ resume (binding moves to the new thread)
-//   /fork ─▶ select one of the 25 newest user messages ─▶ fork({ before })
-//   /fork-subagent ─▶ select a child    ─▶ fork(child)
-
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -24,6 +14,7 @@ import { ConfigError, DiscordError } from '../errors.ts'
 import { asSubtext, selectRow, truncate } from '../format-parts.ts'
 import { authorOf, replyError, resolveProjectTarget, resolveTarget, respondChoices, type InteractionRoutes } from '../interaction-context.ts'
 import { fork, resume, startSession } from '../sessions.ts'
+import { modelChoices, pickedModel } from './preference-commands.ts'
 import { stripTurnContext } from '../system-prompt.ts'
 import { resolveWorkingDirectory } from '../worktrees.ts'
 
@@ -65,10 +56,21 @@ async function newSession(bot: Bot, interaction: ChatInputCommandInteraction) {
   const fileList = interaction.options.getString('files') ?? ''
   if (!text && fileList.split(',').some((name) => name.trim())) return replyError(interaction, new ConfigError({ reason: 'Write a prompt to attach files' }))
   const agent = interaction.options.getString('agent')?.trim()
+  const given = { model: interaction.options.getString('model')?.trim() || null, variant: interaction.options.getString('variant')?.trim() || null }
   // Discord can create the thread while the interaction acknowledgment is in flight.
   let reply = interaction.deferReply()
     .then(() => undefined)
     .catch((cause) => new DiscordError({ operation: 'defer /new-session reply', cause }))
+  let model
+  if (given.model || given.variant) {
+    const location = await resolveTarget(bot, interaction.channelId)
+    const picked = location instanceof Error ? location : await pickedModel(bot, { target: location, given })
+    if (picked instanceof Error) {
+      await reply
+      return replyError(interaction, picked)
+    }
+    model = picked.model
+  }
   // No prompt: the session waits in the thread for its first message.
   const started = await startSession(bot, {
     channelId: target.channelId,
@@ -78,6 +80,7 @@ async function newSession(bot: Bot, interaction: ChatInputCommandInteraction) {
     messageId: interaction.id,
     startMessageId: null,
     run: Boolean(text),
+    ...(model && { model }),
     onThreadCreated: (threadId) => {
       reply = reply.then(async (deferred) => {
         if (deferred instanceof Error) return deferred
@@ -220,6 +223,7 @@ async function forkSelected(bot: Bot, { interaction, subagents }: { interaction:
 
 async function sessionAutocomplete(bot: Bot, interaction: AutocompleteInteraction) {
   const focused = interaction.options.getFocused(true)
+  if (focused.name === 'model' || focused.name === 'variant') return modelChoices(bot, interaction)
   const query = focused.value.trim()
   const target = await resolveTarget(bot, interaction.channelId)
   if (target instanceof Error) return respondChoices(interaction, target)
@@ -285,7 +289,9 @@ export const sessionRoutes: InteractionRoutes = {
         .addStringOption((option) =>
           option.setName('files').setDescription('Files to attach (comma separated; autocomplete)').setAutocomplete(true).setMaxLength(6000),
         )
-        .addStringOption((option) => option.setName('agent').setDescription('Agent to use for this session').setAutocomplete(true)),
+        .addStringOption((option) => option.setName('agent').setDescription('Agent to use for this session').setAutocomplete(true))
+        .addStringOption((option) => option.setName('model').setDescription('Model for this session only (provider/model)').setAutocomplete(true))
+        .addStringOption((option) => option.setName('variant').setDescription('Thinking level of that model (none: its default)').setAutocomplete(true)),
       run: newSession,
       autocomplete: sessionAutocomplete,
     },

@@ -30,6 +30,8 @@ import type { Plugin } from '@opencode/plugin'
 import type { SessionContext } from '@opencode/plugin/promise/session'
 import dedent from 'string-dedent'
 
+import { readNotes, type Note } from './prompt-notes.ts'
+
 // The whole answer of a coordinator turn with nothing for the user. The reducer drops it.
 export const IDLE_REPLY = 'IDLE'
 
@@ -258,27 +260,6 @@ export async function registerWarmup(ctx: Plugin.Context): Promise<() => void> {
   }
 }
 
-// Reminders of root Kimaki sessions: role instructions derived from markers, and
-// the user's own instruction files in the Kimaki data dir:
-//
-//   root Kimaki session ─▶ marker threadId === channelId?                 ─▶ coordinator
-//                      └─▶ parent chain (marker parentSessionId, fork
-//                          source) reaches a coordinator?                  ─▶ worker
-//   <dataDir>/KIMAKI.md             ─▶ every root Kimaki session
-//   <dataDir>/KIMAKI_COORDINATOR.md ─▶ coordinators only
-//
-// Here, not in the instructions entry the bot writes at session.create: that
-// entry is frozen, while OpenCode reloads this plugin when its code changes and
-// the user edits the files at any time. OpenCode has no instruction source for
-// plugins, so each reminder is a synthetic message, reconciled like its plan
-// plugin (core/src/plugin/plan.ts):
-//
-//   user prompt ─▶ latest reminder of a kind in the history missing (new session,
-//                  compaction) or stale (new plugin code, edited file)? ─▶ append it before the prompt
-//
-// It lands at the tail: the cached prompt prefix stays warm. A turn with no user
-// prompt (a <session-finished> wake) or with a queued one gets the text on its last
-// user message for each request of that turn only, until the next steered prompt stores it.
 
 const ROLE_HEAD = '<system-reminder>\n<kimaki-coordinator>'
 const USER_HEAD = '<system-reminder>\n<kimaki-user-instructions>'
@@ -288,7 +269,7 @@ const COORDINATOR_FILE = 'KIMAKI_COORDINATOR.md'
 const MAX_PARENT_DEPTH = 10
 
 // optional: only stored to replace an earlier reminder of the same head (a deleted file).
-type Reminder = { head: string; text: string; optional: boolean }
+type Reminder = Note & { optional: boolean }
 
 function roleText(body: string): string {
   return [ROLE_HEAD, 'These instructions replace any earlier Kimaki role instructions.', '', body, '</kimaki-coordinator>', '</system-reminder>'].join('\n')
@@ -343,7 +324,7 @@ function parentOf(session: RoleSession): string | undefined {
   return markerString(session, 'parentSessionId') ?? session.fork?.sessionID
 }
 
-export async function registerReminders(ctx: Plugin.Context): Promise<void> {
+export function createReminders(ctx: Plugin.Context) {
   // The worker role of a thread whose parent chain reaches a coordinator.
   async function workerRole(session: RoleSession): Promise<string | null> {
     let parent = parentOf(session)
@@ -374,37 +355,30 @@ export async function registerReminders(ctx: Plugin.Context): Promise<void> {
     ]
   }
 
-  await ctx.session.hook('prompt', async (event) => {
-    // OpenCode promotes one queued input per turn, and pending steers before it: a reminder stored
-    // next to a queued prompt would get a model turn of its own. shapeRequest adds it to the prompt's turn.
-    if (event.delivery === 'queue') return
-    const reminders = await expected(event.sessionID)
-    if (reminders.length === 0) return
-    const history = await ctx.session.context({ sessionID: event.sessionID }).catch(() => null)
-    if (!history) return
-    const texts = history.flatMap((message) => (message.type === 'synthetic' ? [message.text] : []))
-    for (const reminder of reminders) {
-      if (!needed(reminder, texts)) continue
-      // Plugins stay silent: a failed append is retried at the next prompt.
-      await ctx.session.synthetic({ sessionID: event.sessionID, text: reminder.text, delivery: event.delivery, resume: false }).catch(() => undefined)
-    }
-  })
-
-  // Every request kind gets the same messages, or the prompt cache misses (plugin/index.ts).
-  const shapeRequest = async (event: SessionContext) => {
-    const reminders = await expected(event.sessionID)
-    const last = event.messages.findLast((message) => message.role === 'user')
-    if (reminders.length === 0 || !last) return
-    const texts = event.messages.flatMap((message) => (message.role === 'user' ? message.content : []))
-      .flatMap((part) => (part.type === 'text' ? [part.text] : []))
-    for (const reminder of reminders) {
-      // TODO: insert a new Message like core/src/plugin/plan.ts once plugins can import OpenCode's Message class.
-      if (needed(reminder, texts)) Array.prototype.push.call(last.content, { type: 'text', text: reminder.text })
-    }
+  return {
+    async due(sessionID: string): Promise<Note[]> {
+      const reminders = await expected(sessionID)
+      if (reminders.length === 0) return []
+      const history = await ctx.session.context({ sessionID }).catch(() => null)
+      if (!history) return []
+      const texts = history.flatMap((message) => {
+        if (message.type === 'synthetic') return [message.text]
+        return message.type === 'user' ? readNotes(message.metadata).map((note) => note.text) : []
+      })
+      return reminders.filter((reminder) => needed(reminder, texts)).map(({ head, text }) => ({ head, text }))
+    },
+    async fill(event: SessionContext): Promise<void> {
+      const reminders = await expected(event.sessionID)
+      const last = event.messages.findLast((message) => message.role === 'user')
+      if (reminders.length === 0 || !last) return
+      const texts = event.messages.flatMap((message) => (message.role === 'user' ? message.content : []))
+        .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+      for (const reminder of reminders) {
+        // TODO: insert a new Message like core/src/plugin/plan.ts once plugins can import OpenCode's Message class.
+        if (needed(reminder, texts)) Array.prototype.push.call(last.content, { type: 'text', text: reminder.text })
+      }
+    },
   }
-  await ctx.session.hook('context', shapeRequest)
-  await ctx.session.hook('compaction', shapeRequest)
-  await ctx.session.hook('generate', shapeRequest)
 }
 
 // The coordinator of a coordinator channel.
@@ -506,7 +480,7 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
     - **cold and long**: over 400k tokens of context and its last run ended more than 10 minutes ago. Compare the \`ended\` time of its \`<session-finished>\` note (or the header of \`kimaki session read <id>\`) with the \`[sent at ...]\` time of the latest user message. Its prompt cache has expired, so a follow-up would write the whole context again.
     - **almost full**: its \`context\` is close to its limit (for example \`850k / 1M tokens\`). It would compact soon and lose details.
 
-    Put the old thread's Discord URL in the new prompt, so it reads that session with \`kimaki session read <url> --full\`.
+    Put the old thread's Discord URL in the new prompt, so it reads that session with \`kimaki session read <url>\`.
 
     ### 6. notes and wakes
 
@@ -542,7 +516,7 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
     ### 7. checking on workers
 
     - Never say a worker is still working without checking: \`kimaki session list --active\` or \`kimaki session read <id>\`.
-    - \`kimaki session read <id>\` prints the prompts and final answers of a session, with its context size and last activity in the header. \`--full\` adds every tool call.
+    - \`kimaki session read <id>\` prints how a session stands, its last request and last answer. \`--find 'words'\` finds a place in it, \`--thinking\` adds every tool call and the reasoning.
     - Search older work of this and other projects in \`${dataDir}/transcripts\` (see "reading other sessions"), for example to learn what a session did or to debug it.
     ### 8. examples
 
@@ -663,7 +637,7 @@ function workerSection(channelId: string): string {
     ## worker of a coordinator
 
     This channel has a coordinator session. You are a worker, not the coordinator, even if your history shows its context: do only your own task.
-    For high level project context (goals, decisions, what other threads did), read it: \`kimaki session read ${channelId}\`. Project memory: \`rg -n '^#+ ' MEMORY.md\`, then read only the sections you need.
+    For high level project context (goals, decisions, what other threads did), read it: \`kimaki session read ${channelId} --all\`. Project memory: \`rg -n '^#+ ' MEMORY.md\`, then read only the sections you need.
     In your final message, list your critique diff URLs. When you commit, give one critique URL per commit (\`bunx critique --commit <hash> --web 'title'\`), not only the hashes.
   `
 }

@@ -10,6 +10,7 @@
 // (sendWithoutBot). Light imports only: the CLI loads this file.
 
 import crypto from 'node:crypto'
+import { reservedBoardFile } from './board-document.ts'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -19,34 +20,34 @@ import * as errore from 'errore'
 
 import { ConfigError, DiscordError } from './errors.ts'
 import type { SendInput } from './lock-routes.ts'
+import { REMOTE_RESULT_PREFIX, REMOTE_SEND_PREFIX } from './remote-send-marks.ts'
 
-export const REMOTE_SEND_PREFIX = 'kimaki-send-v2:'
+export { REMOTE_RESULT_PREFIX, REMOTE_SEND_PREFIX }
 export const REMOTE_PROMPT_FILE = 'kimaki-prompt.md'
-export const REMOTE_RESULT_PREFIX = 'kimaki-result-v2:'
 export const REMOTE_TIMEOUT_MS = 20_000
 
-export type RemoteResult = { threadId: string; sessionId: string | null }
+export type RemoteResult = { threadId: string; sessionId: string | null; waiting?: { machine: string; messageId: string; note: string } }
 
 // A PromptFile URI as a local path.
 export function promptFilePath(file: { uri: string }): string {
   return file.uri.startsWith('file:') ? fileURLToPath(file.uri) : file.uri
 }
 
-// The envelope message of one remote send. An attachment is a Buffer or a local
-// file path; the prompt file goes first, because the receiver reads the first attachment.
-export function remoteEnvelope(input: SendInput) {
+export function remoteEnvelope(input: SendInput, limit = 2000) {
+  const reserved = reservedBoardFile(input.files)
+  if (reserved) return reserved
   const requestId = crypto.randomBytes(8).toString('hex')
   // A session of this machine means nothing to the receiving bot.
   const { files, prompt, senderSessionId: _sender, ...options } = input
   // A prompt over the message limit travels as an attachment; the content keeps a preview.
-  const long = prompt.length > 2000
+  const long = prompt.length > limit
   const footer = `${REMOTE_SEND_PREFIX}${JSON.stringify({ requestId, options, ...(long && { promptFile: REMOTE_PROMPT_FILE }) })}`
   if (footer.length > 2048) return new ConfigError({ reason: 'Remote send options exceed the Discord embed limit. Send fewer options.' })
   const attachments: Array<{ name: string; attachment: Buffer | string }> = [
     ...(long ? [{ name: REMOTE_PROMPT_FILE, attachment: Buffer.from(prompt) }] : []),
     ...(files ?? []).map((file) => ({ name: file.name, attachment: promptFilePath(file) })),
   ]
-  return { requestId, content: long ? `${prompt.slice(0, 1990)}…` : prompt, footer, attachments }
+  return { requestId, content: long ? `${prompt.slice(0, limit - 10)}…` : prompt, footer, attachments }
 }
 
 // null: not the answer to this request. Error: the owning bot reported a failure.
@@ -70,9 +71,7 @@ export function noAnswerError(): ConfigError {
   return new ConfigError({ reason: 'No Kimaki bot answered this send. Start Kimaki on the machine that owns this channel.' })
 }
 
-// `kimaki send` without a local bot: post the envelope over Discord REST with the
-// bot token and poll the channel for the owning bot's reply.
-export async function sendWithoutBot({ api, input }: { api: API; input: SendInput }): Promise<ConfigError | DiscordError | RemoteResult> {
+export async function sendWithoutBot({ api, input, takeBack, timeoutMs = REMOTE_TIMEOUT_MS }: { api: API; input: SendInput; takeBack?: (messageId: string) => Promise<boolean>; timeoutMs?: number }): Promise<ConfigError | DiscordError | RemoteResult> {
   const channelId = input.threadId ?? input.channelId
   if (!channelId || input.sessionId || input.project) {
     return new ConfigError({ reason: 'Kimaki bot is not running here. Without a local bot, send needs --channel or --thread (a Discord ID), not --session or --project.' })
@@ -94,7 +93,7 @@ export async function sendWithoutBot({ api, input }: { api: API; input: SendInpu
     })
     .catch((cause) => new DiscordError({ operation: 'send remote envelope', cause }))
   if (posted instanceof Error) return posted
-  const deadline = Date.now() + REMOTE_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     await sleep(1_000)
     const replies = await api.channels
@@ -107,5 +106,6 @@ export async function sendWithoutBot({ api, input }: { api: API; input: SendInpu
       if (result) return result
     }
   }
+  if (takeBack && !(await takeBack(posted.id))) return new ConfigError({ reason: 'No answer in time, and it may have started there. Look there before you send it again.' })
   return noAnswerError()
 }

@@ -10,22 +10,22 @@ import { wrapJsonSchema, type Goke } from 'goke'
 import dedent from 'string-dedent'
 
 import { callBot } from '../lock-server.ts'
-import { action, DATA_DIR_HELP, dataDirOrDefault, discordApi, fail, isThread, parseTarget, printRows, SESSION_HELP, targetOrEnv } from './shared.ts'
+import { foundText } from '../thread-chat.ts'
+import { action, DATA_DIR_HELP, dataDirOrDefault, discordApi, fail, isThread, parseTarget, printJson, printRows, SESSION_HELP, targetOrEnv } from './shared.ts'
+import { pathToFileURL } from 'node:url'
 
 // From an agent shell the bot waits for this shell's tool line, so the UI posts after it.
 function agentShell() {
   return { fromShell: Boolean(process.env['OPENCODE_SESSION_ID']), toolCall: process.env['KIMAKI_TOOL_CALL'] }
 }
 
-// The model reads this after `kimaki buttons`. Text it believes it wrote before a
-// tool call is sometimes only reasoning (#256), so the bot says if any text was posted.
-function buttonsShown({ texted }: { texted: boolean }) {
+function buttonsShown({ texted, held, again, mirror }: { texted: boolean; held?: boolean; again?: boolean; mirror?: string }) {
   const status = texted
-    ? 'Your text from this turn is shown in Discord above the buttons. If it does not answer the user and explain the buttons yet, write only what is missing now:'
+    ? 'Your text from this turn is shown in Discord. If it does not answer the user and explain the buttons yet, write only what is missing now:'
     : 'This turn has shown NO text in Discord yet: anything you wrote or planned before this command stayed in your reasoning and the user never saw it. Write your full answer now:'
   return dedent`
 
-    Buttons shown in Discord.
+    ${held ? 'Buttons registered. Discord shows them below your text: right after your next text, or when this turn ends.' : 'Buttons shown in Discord.'}${again ? '\n\n    Buttons with the same labels were open already in this thread: these take their place, and one press answers. If this is a different question, run the command again with labels that name it.' : ''}${mirror ? `\n\n    The other chat of this thread (Discord or Vocorum) did not show them: ${mirror}. Say so in your text, so the person knows where to click.` : ''}
 
     The user cannot see tool calls, command outputs, your reasoning, or subagent and task results. They only see your text.
     ${status}
@@ -46,7 +46,39 @@ export function registerAgentUiCommands(cli: Goke) {
       const input = { ...targetOrEnv(options.session), buttons: options.button ?? [], ...agentShell() }
       const result = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'buttons', input })
       if (result instanceof Error) fail(result)
-      process.stdout.write(`${buttonsShown({ texted: result.data.texted })}\n`)
+      process.stdout.write(`${buttonsShown({ texted: result.data.texted, held: result.data.held, ...(result.data.again && { again: true }), ...(result.data.mirror && { mirror: result.data.mirror }) })}\n`)
+    })
+
+  cli.command('post', 'Post in another thread without starting a run there; clicks and replies come back to your thread')
+    .option('--data-dir <path>', DATA_DIR_HELP)
+    .option('--thread <id>', 'Thread to post in (ID or URL)')
+    .option('-t, --text <text>', 'Message text')
+    .option('-b, --button <spec>', wrapJsonSchema<string[]>({ type: 'array', items: { type: 'string' }, description: 'Repeatable, up to 5: Label[:white|blue|green|red]' }))
+    .option('-f, --file <path>', wrapJsonSchema<string[]>({ type: 'array', items: { type: 'string' }, description: 'Attach a local file (repeatable)' }))
+    .option('--from-session <id>', 'Origin session or thread (default: this agent shell\'s session)')
+    .action(async (options) => {
+      const target = parseTarget(String(options.thread ?? ''))
+      const threadId = target instanceof Error ? undefined : target.threadId
+      if (!threadId) fail(new Error('Pass --thread <thread ID or URL>'))
+      const from = options.fromSession ? parseTarget(String(options.fromSession)) : null
+      if (from instanceof Error) fail(from)
+      const origin = from ? (from.threadId ? { originThreadId: from.threadId } : { originSessionId: from.sessionId! }) : process.env['OPENCODE_SESSION_ID'] ? { originSessionId: process.env['OPENCODE_SESSION_ID'] } : {}
+      const files = (options.file ?? []).map((file) => ({ uri: pathToFileURL(path.resolve(file)).href, name: path.basename(file) }))
+      await action({ route: 'post', dataDir: options.dataDir, input: { threadId, text: options.text ?? '', buttons: options.button ?? [], files, ...origin } })
+    })
+
+  cli.command('unanswered', 'Threads whose last message got no answer, or whose run failed (default: the last 24 hours)')
+    .option('--data-dir <path>', DATA_DIR_HELP)
+    .option('--hours <n>', 'How far back (default: 24)')
+    .action(async (options) => {
+      await action({ route: 'unanswered', dataDir: options.dataDir, input: options.hours ? { hours: Number(options.hours) } : {} })
+    })
+
+  cli.command('post-relay [state]', 'Show or set the post relay of this bot: on lets agents post without a run (kimaki post, send --fyi)')
+    .option('--data-dir <path>', DATA_DIR_HELP)
+    .action(async (state, options) => {
+      if (state !== undefined && state !== 'on' && state !== 'off') fail(new Error('Use on or off'))
+      await action({ route: 'post.relay', dataDir: options.dataDir, input: state === undefined ? {} : { on: state === 'on' } })
     })
 
   cli.command('upload-request', 'Ask for file uploads; waits up to 6 minutes. Shell timeout must be 10 minutes')
@@ -62,6 +94,16 @@ export function registerAgentUiCommands(cli: Goke) {
 
 // thread list, thread remove-user, user list, upload-to-discord
 export function registerDiscordCommands(cli: Goke) {
+  cli.command('thread find <words>', 'Find a thread by its name as the user says it, on all of the user\'s computers')
+    .option('--data-dir <path>', DATA_DIR_HELP)
+    .option('--json', 'Output as JSON')
+    .action(async (words, options) => {
+      const found = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'thread.find', input: { words, sessionId: process.env['OPENCODE_SESSION_ID'] || undefined } })
+      if (found instanceof Error) fail(found)
+      if (options.json) return printJson(found.data.threads)
+      process.stdout.write(`${foundText(found.data.threads)}\n`)
+    })
+
   cli.command('thread list', 'List active and optionally archived threads in a channel')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('-c, --channel <id>', 'Channel to list')

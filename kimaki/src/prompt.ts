@@ -12,13 +12,17 @@
 // execution with "input" scope, which runs queued items after it. The other
 // order (prompt, then interrupt with resume) parks queued items for good.
 
+import { setTimeout as sleep } from 'node:timers/promises'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { reservedBoardFile } from './board-document.ts'
 import crypto from 'node:crypto'
 import { Events, MessageFlags, type Message } from 'discord.js'
 import * as errore from 'errore'
+import { isMessageNotFoundError } from '@opencode/client'
 
-import {
+import { HUB_TEXT_LIMIT,
   fetchConversation,
   modelFlags,
   oc,
@@ -34,15 +38,26 @@ import {
   type ModelChoice,
   type PromptFile,
 } from './bot.ts'
+import { isPrivate } from './asks.ts'
 import { noteThreadPrompt } from './coordinator.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import { formatError, NOTIFY_MESSAGE_FLAGS } from './format-parts.ts'
 import { createLogger } from './logger.ts'
+import { NO_CAPTION, OPENCODE_MAX_PROMPT_BYTES, mergeGroups, promptParts } from './merged-prompt.ts'
 import type { SendInput } from './lock-routes.ts'
-import { discordMessageId, formatEcho, queuedItems } from './queue.ts'
+import { discordMessageId, formatEcho, FYI, waitingItems, wasAdded } from './queue.ts'
+import { MERGED, NEWS } from './queue-lines.ts'
 import { noAnswerError, parseRemoteResult, remoteEnvelope, promptFilePath, REMOTE_TIMEOUT_MS, type RemoteResult } from './remote-send.ts'
-import { parseTextMessage, type Route } from './routes.ts'
+import { sendOverHub, standingOf } from './remote-wait.ts'
+import { parseTextMessage, stripQueueSuffix, type Route } from './routes.ts'
+import { syncPostInstructions } from './post-relay.ts'
+import { syncSecretInstructions } from './secrets.ts'
+import { syncJobInstructions } from './jobs.ts'
+import { whenIdle } from './when-idle.ts'
 import { allMessages } from './session-events.ts'
+import { linkRemote, linkSessions, recordPromptLinks, sourceLine } from './session-links.ts'
+import { attribute, harmless } from './thread-chat.ts'
+import { mayWrite, sendByHub } from './thread-questions.ts'
 import {
   addFollowers,
   agentSelection,
@@ -52,6 +67,7 @@ import {
   forkWithPrompt,
   isSessionGone,
   liveProject,
+  projectAt,
   recordBtwMessage,
   replaceGoneSession,
   startSession,
@@ -62,8 +78,9 @@ import {
 import { cancelSleep } from './sleeps.ts'
 import type { ScheduledRun } from './system-prompt.ts'
 import { attachmentsBlock, stripTurnContext, type PromptAttachment, type TurnContext } from './system-prompt.ts'
-import { isBusy, sessionTree, type UploadFile } from './thread-reducer.ts'
+import { isBusy, runningWork, sessionTree, type UploadFile } from './thread-reducer.ts'
 import { resolveWorkingDirectory } from './worktrees.ts'
+import type { VoiceNote } from './voice-note.ts'
 
 const logger = createLogger('PROMPT')
 
@@ -76,6 +93,13 @@ export type Sender = {
   sessionId?: string
   // `kimaki send --wait`: until this time (epoch ms) the sender waits for the result itself, so a run that ends before it sends no note.
   waitUntil?: number
+  clicked?: true
+  buttons?: string
+  kind?: 'agent' | 'routine' | 'terminal' | 'wake' | 'click'
+  fromThread?: string
+  fromThreadId?: string
+  question?: string
+  source?: { thread: string; machine?: string }
 }
 
 // Long enough for almost every prompt, short enough that a pasted log stays readable.
@@ -95,6 +119,8 @@ export function promptIdForMessage(messageId: string): string {
   return `msg_discord_${messageId}`
 }
 
+import { changeQueue, queueTurn, resubmission, type Submission } from './queue-plan.ts'
+import { forgetUnsettled, once } from './delivery-store.ts'
 export async function prompt(
   bot: Bot,
   {
@@ -106,10 +132,14 @@ export async function prompt(
     messageId,
     delivery,
     files = [],
+    voiceNote,
     skills = [],
     id = promptIdForMessage(messageId),
     echo,
     sender,
+    interrupted,
+    added,
+    said,
   }: {
     sessionId: string
     threadId: string
@@ -120,6 +150,7 @@ export async function prompt(
     messageId: string
     delivery: 'steer' | 'queue'
     files?: readonly PromptFile[]
+    voiceNote?: VoiceNote
     // Skill IDs attached to the prompt (`/<skill>-skill`).
     skills?: readonly string[]
     id?: string
@@ -128,23 +159,30 @@ export async function prompt(
     echo?: string
     // Unset: a person typed it in Discord.
     sender?: Sender
+    interrupted?: string | null
+    added?: boolean
+    said?: string
   },
 ): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
-  const { attached, attachments } = await splitPromptFiles(files)
-  // The text stays as the user wrote it. The plugin renders the <discord-user>
-  // context from this metadata into the model request only (turnContext()).
-  const discord: TurnContext = { userId: author.id, username: author.username, messageId, threadId, threadName, attachments }
-  const result = await oc(bot, 'session.prompt', (client) =>
-    client.session.prompt({
+  const { attached, attachments } = await splitPromptFiles(files, bot.peerDataDirs.length > 0)
+  const dismissedButtons = sender ? [] : [...new Set((bot.store.getState().threads[threadId]?.agentUi ?? [])
+    .filter((pending) => pending.sessionId === sessionId && !/^User clicked: /.test(text))
+    .flatMap((pending) => pending.buttons ? pending.buttons.map((item) => `button "${item.label}"`.slice(0, 80)) : ['file upload request']))]
+    .slice(0, 10)
+  const talk = sender ? undefined : bot.features.ingress.spoken(messageId)
+  const replied = bot.features.ingress.replied(messageId)
+  const discord: TurnContext & { home?: string; private?: true; said?: string } = { userId: author.id, username: author.username, messageId, threadId, threadName, attachments, ...(interrupted && { interrupted }), ...(added && { added }), ...(talk && { talk }), ...(replied && { replied }), ...(dismissedButtons.length > 0 && { dismissedButtons }), ...(bot.home && { home: bot.home }), ...(isPrivate(bot, threadId) && { private: true }), ...(said && { said }) }
+  const captionless = !text.trim() && attachments.length > 0 && attached.length === 0
+  const next: Submission = {
       sessionID: sessionId,
       id,
-      text,
+      text: captionless ? NO_CAPTION : text,
       files: attached,
       ...(skills.length > 0 && { skills: skills.map((skill) => ({ id: skill })) }),
       delivery,
-      metadata: { discord: { ...discord, ...(echo && { echo }) }, ...(sender && { sender }) },
-    }),
-  )
+      metadata: { discord: { ...discord, ...(captionless && {captionless:true}), ...(bot.mentions && {mentionId:bot.mentions.forAgent(author.id)}), ...(voiceNote && { voiceNote }), ...(echo && { echo }) }, ...(sender && { sender }) },
+  }
+  const result = await oc(bot, 'session.prompt', client => client.session.prompt(next))
   if (result instanceof Error) return result
 }
 
@@ -154,20 +192,35 @@ export async function prompt(
 // Those go to the model as local paths instead.
 const OPENCODE_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 const INLINE_MEDIA_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf'])
+const PATH_ONLY_EXTENSIONS = new Set([
+  '.mp4', '.mov', '.m4v', '.webm', '.mkv', '.avi', '.mp3', '.m4a', '.wav', '.ogg', '.oga', '.opus', '.flac', '.aac', '.caf',
+  '.zip', '.gz', '.tgz', '.xz', '.bz2', '.7z', '.rar', '.tar', '.dmg', '.iso', '.exe', '.bin', '.heic', '.heif', '.psd', '.sqlite', '.db',
+])
 
 // `attachments` keeps every file in the user's order, so "the second image" resolves.
-async function splitPromptFiles(files: readonly PromptFile[]) {
+export async function splitPromptFiles(files: readonly PromptFile[], keepSource = false) {
   const attached: Array<{ uri: string; name: string }> = []
   const attachments: PromptAttachment[] = []
+  const sizes: number[] = []
+  let carried = 0
   for (const file of files) {
+    if (file.missing) {
+      attachments.push({ name: file.name, path: '', inline: false, missing: true })
+      continue
+    }
     const local = promptFilePath(file)
     const stat = await fs.promises.stat(local).catch(() => null)
-    const tooBig = stat !== null && stat.size > OPENCODE_MAX_ATTACHMENT_BYTES
-    if (!tooBig) attached.push({ uri: file.uri, name: file.name })
+    const size = stat?.size ?? 0
+    const tooBig = size > OPENCODE_MAX_ATTACHMENT_BYTES || PATH_ONLY_EXTENSIONS.has(path.extname(file.name).toLowerCase()) || carried + size > OPENCODE_MAX_PROMPT_BYTES
+    if (!tooBig) {
+      attached.push({ uri: file.uri, name: file.name })
+      sizes.push(size)
+      carried += size
+    }
     // Text files count as not inline: the extension cannot tell text from binary.
-    attachments.push({ name: file.name, path: local, inline: !tooBig && INLINE_MEDIA_EXTENSIONS.has(path.extname(file.name).toLowerCase()) })
+    attachments.push({ name: file.name, path: local, inline: !tooBig && INLINE_MEDIA_EXTENSIONS.has(path.extname(file.name).toLowerCase()), ...(keepSource && file.source) })
   }
-  return { attached, attachments }
+  return { attached, attachments, sizes }
 }
 
 // Questions and permissions of the thread that wait for the user. `sessionId`: only those of
@@ -195,6 +248,33 @@ export async function interrupt(bot: Bot, sessionId: string): Promise<OpenCodeUn
   if (result instanceof Error) return result
 }
 
+export async function stopRun(bot: Bot, { sessionId, threadId }: { sessionId: string; threadId: string }): Promise<Error | void> {
+  const interrupted = await interrupt(bot, sessionId)
+  if (interrupted instanceof Error) return interrupted
+  const waited = await oc(bot, 'session.wait', (client) => client.session.wait({ sessionID: sessionId }))
+  if (waited instanceof Error) return waited
+  const again = await bot.features.queues.whileMoving(threadId, () => changeQueue(bot, sessionId, (waiting) => {
+    const queued = waiting.filter((item) => item.delivery === 'queue')
+    return queued.length > 0 ? { replacements: queued.map((item) => ({ old: item.id, next: resubmission(item) })) } : null
+  }))
+  if (again instanceof Error) return again
+}
+
+const interruptKey = (sessionId: string, messageId: string) => `interrupt:${sessionId}:${messageId}`
+
+export async function arrived(bot: Bot, { sessionId, messageId }: { sessionId: string; messageId: string }): Promise<string | null | Error> {
+  const messageID = promptIdForMessage(messageId)
+  const inbox = await oc(bot, 'session.inbox.list', (client) => client.session.inbox.list({ sessionID: sessionId }))
+  if (inbox instanceof Error) return inbox
+  const waiting = inbox.find((item) => item.id === messageID)
+  if (waiting) return waiting.type === 'user' ? waiting.payload.text : ''
+  const message = await oc(bot, 'session.message.get', (client) => client.session.message.get({ sessionID: sessionId, messageID }))
+  if (!(message instanceof Error)) return message.type === 'user' ? message.text : ''
+  if (!(message instanceof OpenCodeError && isMessageNotFoundError(message.cause))) return message
+  forgetUnsettled(bot, interruptKey(sessionId, messageId))
+  return null
+}
+
 // A plain message: it replaces whatever the session is doing.
 export async function steer(
   bot: Bot,
@@ -206,45 +286,113 @@ export async function steer(
     author: Author
     messageId: string
     files?: readonly PromptFile[]
+    voiceNote?: VoiceNote
     skills?: readonly string[]
     echo?: string
     sender?: Sender
   },
 ): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
-  const cancelled = await cancelPendingUi(bot, { threadId: input.threadId, sessionId: input.sessionId })
-  if (cancelled instanceof Error) return cancelled
-  const interrupted = await interrupt(bot, input.sessionId)
-  if (interrupted instanceof Error) return interrupted
-  return prompt(bot, { ...input, delivery: 'steer' })
+  const work = await once(bot, interruptKey(input.sessionId, input.messageId), async () => {
+    const work = runningWork(bot.store.getState().threads[input.threadId])
+    const cancelled = await cancelPendingUi(bot, { threadId: input.threadId, sessionId: input.sessionId })
+    if (cancelled instanceof Error) return cancelled
+    const interrupted = await interrupt(bot, input.sessionId)
+    if (interrupted instanceof Error) return interrupted
+    return work
+  })
+  if (work instanceof Error) return work
+  return prompt(bot, { ...input, delivery: 'steer', interrupted: work })
+}
+
+function add(bot: Bot, input: Parameters<typeof steer>[1]) {
+  if (retrying(bot, input.threadId)) return steer(bot, input)
+  return prompt(bot, { ...input, delivery: 'steer', added: working(bot, input.threadId) })
+}
+function retrying(bot: Bot, threadId: string): boolean {
+  return Boolean(bot.store.getState().threads[threadId]?.waiting)
+}
+function working(bot: Bot, threadId: string): boolean {
+  const view = bot.store.getState().threads[threadId]
+  return view !== undefined && isBusy(view)
+}
+
+export async function mergeQueue(bot: Bot, { threadId }: { threadId: string }): Promise<OpenCodeUnavailableError | OpenCodeError | { merged: number; ids: string[] }> {
+  const sessionId = rootSession(bot, threadId)
+  if (sessionId instanceof Error) return sessionId
+  let merging = new Set<string>()
+  const ids = await bot.features.queues.whileMoving(threadId, () => changeQueue(bot, sessionId, (waiting) => {
+    const groups = mergeGroups(waiting.filter((item) => item.delivery === 'queue' && !item.payload.skills?.length))
+    const first = groups.findIndex((group) => group.length > 1)
+    if (first < 0) return null
+    const merge = groups.slice(first).map((sources, index) => ({ sources, ...(sources.length > 1 && { id: `msg_merged_${Date.now()}${index || ''}` }) }))
+    for (const { id: into, sources } of merge) {
+      const inboxIDs = sources.map((item) => item.id)
+      bot.eventLoop.dispatch(threadId, { type: 'kimaki.queue.replacing', inboxIDs, status: into ? MERGED : 'Still queued, see below' })
+      if (!into) continue
+      merging = new Set([...merging, ...inboxIDs])
+      bot.features.queues.merging(inboxIDs, { threadId, into })
+    }
+    return { replacements: merge.flatMap(({ sources }) => sources.map((item) => ({ old: item.id }))), merge }
+  }))
+  if (ids instanceof Error) return ids
+  const merged = ids.filter((id) => merging.has(id))
+  return { merged: merged.length, ids: merged }
+}
+
+export async function handOver(bot: Bot, { threadId, after }: { threadId: string; after: number }): Promise<OpenCodeUnavailableError | OpenCodeError | { handed: number }> {
+  const view = bot.store.getState().threads[threadId], sessionId = view && rootSession(bot, threadId)
+  if (!view || !isBusy(view) || view.waiting || !sessionId || bot.features.threadQuestions.answering(threadId)) return { handed: 0 }
+  if (sessionId instanceof Error) return sessionId
+  let handed = 0
+  const done = await bot.features.queues.whileMoving(threadId, () => changeQueue(bot, sessionId, (waiting) => {
+    const queued = waiting.filter((item) => item.delivery === 'queue')
+    const parts = new Map(queued.map((item) => [item, item.payload.skills?.length ? [] : promptParts(item)]))
+    const agents = queued.filter((item) => parts.get(item)!.some((part) => part.agent))
+    const mixed = agents.filter((item) => parts.get(item)!.some((part) => !part.agent))
+    const sent = agents.flatMap((item) => parts.get(item)!.filter((part) => part.agent))
+    if (!sent.some((part) => Date.now() - part.at >= after)) return null
+    handed = sent.length
+    const now = Date.now(), into = agents.length === 1 && !agents[0]!.payload.metadata?.['merged'] ? undefined : `msg_merged_${now}`
+    const again = mixed.length ? queued.slice(queued.indexOf(mixed[0]!)).filter((item) => !agents.includes(item) || mixed.includes(item)) : []
+    const gone = queued.filter((item) => agents.includes(item) || again.includes(item)).map((item) => item.id)
+    bot.eventLoop.dispatch(threadId, { type: 'kimaki.queue.replacing', inboxIDs: agents.map((item) => item.id), status: into ? MERGED : '' })
+    if (into) bot.features.queues.merging(agents.filter((item) => !mixed.includes(item)).map((item) => item.id), { threadId, into })
+    return { replacements: gone.map((old) => ({ old })), merge: [
+      { ...(into && { id: into }), sources: agents, only: 'agents' as const },
+      ...again.map((item, index) => (mixed.includes(item) ? { id: `msg_merged_${now}${index + 1}`, sources: [item], only: 'others' as const } : { sources: [item] })),
+    ] }
+  }))
+  if (done instanceof Error) return done
+  return { handed: done.length > 0 ? handed : 0 }
 }
 
 export async function cancelQueuedPrompt(bot: Bot, { threadId, inboxID }: { threadId: string; inboxID: string }) {
   const sessionId = rootSession(bot, threadId)
   if (sessionId instanceof Error) return sessionId
-  const result = await oc(bot, 'session.inbox.cancel', (client) => client.session.inbox.cancel({ sessionID: sessionId, inboxID }))
+  const result = await queueTurn(bot, sessionId, () => oc(bot, 'session.inbox.cancel', (client) => client.session.inbox.cancel({ sessionID: sessionId, inboxID })))
   if (result instanceof Error) return result
 }
 
-// Cancels queued items: one by 1-based position, or all of them. Returns the text of each
-// removed prompt, so the caller can show what is gone.
 export async function clearQueue(
   bot: Bot,
   { threadId, position }: { threadId: string; position?: number | null },
 ): Promise<OpenCodeUnavailableError | OpenCodeError | { cleared: string[] }> {
   const sessionId = rootSession(bot, threadId)
   if (sessionId instanceof Error) return sessionId
-  const inbox = await oc(bot, 'session.inbox.list', (client) => client.session.inbox.list({ sessionID: sessionId }))
-  if (inbox instanceof Error) return inbox
-  const queued = inbox.flatMap((item) => (item.type === 'user' && item.delivery === 'queue' ? [item] : []))
-  const targets = position ? queued.slice(position - 1, position) : queued
-  // Read before cancelling: the view has the text as the thread showed it (a queued command by its typed name).
-  const view = bot.store.getState().threads[threadId]
-  const shown = new Map(view ? queuedItems(view).map((item) => [item.inboxID, item.text]) : [])
-  for (const item of targets) {
-    const result = await cancelQueuedPrompt(bot, { threadId, inboxID: item.id })
-    if (result instanceof Error) return result
-  }
-  return { cleared: targets.map((item) => shown.get(item.id) ?? stripTurnContext(item.payload.text)) }
+  return queueTurn(bot, sessionId, async () => {
+    const inbox = await oc(bot, 'session.inbox.list', (client) => client.session.inbox.list({ sessionID: sessionId }))
+    if (inbox instanceof Error) return inbox
+    // Read before cancelling: the view has the text as the thread showed it (a queued command by its typed name).
+    const view = bot.store.getState().threads[threadId]
+    const shown = new Map(view ? waitingItems(view).map((item) => [item.inboxID, item.text]) : [])
+    const items = inbox.flatMap((item) => (item.type === 'user' ? [item] : []))
+    const targets = position ? items.filter((item) => item.delivery === 'queue').slice(position - 1, position) : items.filter((item) => item.delivery === 'queue' || shown.has(item.id) || wasAdded(item.payload.metadata))
+    for (const item of targets) {
+      const result = await oc(bot, 'session.inbox.cancel', (client) => client.session.inbox.cancel({ sessionID: sessionId, inboxID: item.id }))
+      if (result instanceof Error) return result
+    }
+    return { cleared: targets.map((item) => shown.get(item.id) ?? stripTurnContext(item.payload.text)) }
+  })
 }
 
 // /abort: stop the run and the running btws, drop the queue, cancel pending questions and permissions.
@@ -265,35 +413,6 @@ export async function abort(bot: Bot, { threadId }: { threadId: string }) {
   const killed = await killShells(bot, { sessionId })
   if (killed instanceof Error) return killed
   return cleared
-}
-
-// An edited queued message: cancel the old item, queue the new text at the end.
-export async function requeueEdited(
-  bot: Bot,
-  { message, inboxID, files }: { message: Message; inboxID: string; files: readonly PromptFile[] },
-) {
-  const route = parseTextMessage({ content: message.content })
-  const sessionId = rootSession(bot, message.channelId)
-  if (sessionId instanceof Error) return sessionId
-  const cancelled = await cancelQueuedPrompt(bot, { threadId: message.channelId, inboxID })
-  if (cancelled instanceof Error) return cancelled
-  const text = route?.kind === 'queue' || route?.kind === 'steer' ? route.text : files.length > 0 ? '' : null
-  if (text === null) return
-  const author = { id: message.author.id, username: message.author.username }
-  logPrompt({ route: { kind: 'queue', text }, author, target: `edited message in ${message.channelId}`, files })
-  const thread = message.channel.isThread() ? message.channel : null
-  return prompt(bot, {
-    sessionId,
-    threadId: message.channelId,
-    threadName: thread?.name ?? '',
-    text,
-    author,
-    messageId: message.id,
-    delivery: 'queue',
-    files,
-    // IDs are unique per item: every edit gets its own.
-    id: `${promptIdForMessage(message.id)}_e${message.editedTimestamp ?? Date.now()}`,
-  })
 }
 
 // `!cmd` (spec 9.2.1): native session.shell, not interrupting and not
@@ -347,17 +466,20 @@ async function command(
   const typed = `/${route.name}${route.arguments ? ` ${route.arguments}` : ''}`
   if (!commands.data.some((candidate) => candidate.name === route.name)) {
     if (route.queue) return prompt(bot, { ...input, text: typed, delivery: 'queue' })
+    if (route.add) return add(bot, { ...input, text: typed })
     return steer(bot, { ...input, text: typed })
   }
-  if (!route.queue) {
+  const adding = route.add && !retrying(bot, input.threadId)
+  if (!route.queue && !adding) {
     const cancelled = await cancelPendingUi(bot, { threadId: input.threadId, sessionId: input.sessionId })
     if (cancelled instanceof Error) return cancelled
     const interrupted = await interrupt(bot, input.sessionId)
     if (interrupted instanceof Error) return interrupted
   }
+  const added = adding && working(bot, input.threadId)
   const { attached, attachments } = await splitPromptFiles(input.files)
   const block = attachmentsBlock(attachments)
-  bot.eventLoop.dispatch(input.threadId, { type: 'kimaki.command', text: typed, username: input.author.username, messageId: discordMessageId(input.messageId), echo: input.echo ?? null })
+  bot.eventLoop.dispatch(input.threadId, { type: 'kimaki.command', text: typed, username: input.author.username, messageId: discordMessageId(input.messageId), echo: input.echo ?? null, ...(added && { added }) })
   const result = await oc(bot, 'session.command', (client) =>
     client.session.command({
       sessionID: input.sessionId,
@@ -385,6 +507,7 @@ export async function runInSession(
     author,
     messageId,
     files,
+    voiceNote,
     echo,
     sender,
     model,
@@ -397,12 +520,13 @@ export async function runInSession(
     author: Author
     messageId: string
     files: readonly PromptFile[]
+    voiceNote?: VoiceNote
     echo?: string
     sender?: Sender
     model?: ModelChoice | null
   },
 ) {
-  const base = { sessionId, threadId, threadName, author, messageId, files, echo, sender }
+  const base = { sessionId, threadId, threadName, author, messageId, files, voiceNote, echo, sender }
   switch (route.kind) {
     case 'shell':
       return shell(bot, { threadId, sessionId, command: route.command })
@@ -414,6 +538,9 @@ export async function runInSession(
       // A queued voice message does not switch the agent: that would change the running turn.
       if (route.agent) logger.log(`ignoring agent ${route.agent} of a queued message`)
       return prompt(bot, { ...base, text: route.text, delivery: 'queue' })
+    case 'add':
+      if (route.agent) logger.log(`ignoring agent ${route.agent} of an added message`)
+      return add(bot, { ...base, text: route.text })
     case 'steer': {
       const agent = route.agent
       if (agent) {
@@ -434,6 +561,7 @@ export async function dispatch(
     author,
     messageId,
     files = [],
+    voiceNote,
     echo,
     sender,
     model,
@@ -445,6 +573,7 @@ export async function dispatch(
     author: Author
     messageId: string
     files?: readonly PromptFile[]
+    voiceNote?: VoiceNote
     echo?: string
     sender?: Sender
     model?: ModelChoice | null
@@ -463,6 +592,7 @@ export async function dispatch(
   }
   const bound = rootSession(bot, conversation.id)
   if (bound instanceof Error) return bound
+  await recordPromptLinks(bot, { sessionId: bound, text: routeText(route), senderSessionId: sender?.sessionId })
   // New input for the root supersedes its pending `kimaki sleep`. A btw or a fork runs beside it.
   if (!btw && route.kind !== 'btw' && route.kind !== 'fork') await cancelSleep(bot, bound)
   const found = await conversationProject(bot, conversation)
@@ -487,15 +617,20 @@ export async function dispatch(
     userId: author.id,
   })
   if (marked instanceof Error) return marked
+  await whenIdle(bot, conversation.id, async () => {
+    await syncPostInstructions(bot, sessionId)
+    await Promise.race([syncSecretInstructions(bot, { sessionId, threadId: conversation.id }), sleep(2_000)])
+    await syncJobInstructions(bot, sessionId)
+  })
   // A person wrote in a worker thread: its coordinator learns about it now, without waking (the run's end wakes it).
   if (!sender && !btw && conversation.isThread() && route.kind !== 'new-session') {
     void noteThreadPrompt(bot, { sessionId, threadId: conversation.id, threadName: conversation.name, text: routeText(route), username: author.username, kind: route.kind })
   }
   switch (route.kind) {
     case 'btw':
-      return askBtw(bot, { source: conversation, sessionId, text: route.text, author, messageId, files, agent: route.agent, model, parentSessionId, sender, echo })
+      return once(bot, `btw:${conversation.id}:${messageId}`, () => askBtw(bot, { source: conversation, sessionId, text: route.text, author, messageId, files, voiceNote, agent: route.agent, model, parentSessionId, sender, echo }))
     case 'fork':
-      return forkWithPrompt(bot, { source: conversation, sessionId, text: route.text, author, messageId, files, agent: route.agent, model, parentSessionId, sender })
+      return once(bot, `fork:${conversation.id}:${messageId}`, () => forkWithPrompt(bot, { source: conversation, sessionId, text: route.text, author, messageId, files, voiceNote, agent: route.agent, model, parentSessionId, sender }))
     case 'new-session':
       // A fresh conversation in the same channel, with no history.
       return startSession(bot, {
@@ -506,6 +641,7 @@ export async function dispatch(
         messageId,
         startMessageId: null,
         files,
+        voiceNote,
         sender,
       })
     default: {
@@ -521,6 +657,7 @@ export async function dispatch(
         author,
         messageId,
         files,
+        voiceNote,
         echo,
         sender,
         model: coordinator ? null : model,
@@ -601,11 +738,24 @@ async function remoteSend(bot: Bot, input: SendInput) {
     .catch((cause) => new DiscordError({ operation: 'fetch remote target', cause }))
   if (target instanceof Error) return target
   if (!target?.isSendable()) return new ConfigError({ reason: 'Remote target is not sendable' })
-  const envelope = remoteEnvelope(input)
+  const senderThread = input.senderSessionId ? bot.store.getState().sessionThreads[input.senderSessionId] : undefined
+  const named = input.senderSessionId && !input.sourceSessionId
+    ? { ...input, sourceSessionId: input.senderSessionId, ...(senderThread && { sourceThreadId: senderThread }), sourceMachine: os.hostname() }
+    : input
+  const envelope = remoteEnvelope(named, bot.hubGateway ? HUB_TEXT_LIMIT : undefined)
   if (envelope instanceof Error) return envelope
   type Result = Error | RemoteResult
+  let posted: string | undefined
+  let done = false
+  const waits = async (messageId: string, onlyIfOff: boolean): Promise<Result | null> => {
+    const standing = await standingOf(bot, messageId)
+    if (done || standing === null || (onlyIfOff && (standing?.state !== 'committed' || standing.online))) return null
+    if (standing?.state === 'failed') return new ConfigError({ reason: `${standing.machine} did not take this message: ${standing.reason ?? 'no reason given'}` })
+    return bot.features.remoteWaits.keep(bot, messageId, { channelId: targetId, requestId: envelope.requestId, machine: standing?.machine ?? null, taken: standing?.state === 'accepted', sessionId: input.senderSessionId ?? null, words: input.prompt })
+  }
   return new Promise<Result>((resolve) => {
     const finish = (result: Result) => {
+      done = true
       clearTimeout(timer)
       bot.discord.off(Events.MessageCreate, receive)
       resolve(result)
@@ -613,12 +763,20 @@ async function remoteSend(bot: Bot, input: SendInput) {
     const receive = (message: Message) => {
       if (message.author.id !== bot.discord.user?.id || message.channelId !== targetId) return
       const result = parseRemoteResult({ footer: message.embeds[0]?.footer?.text, requestId: envelope.requestId })
+      if (result && !(result instanceof Error) && input.senderSessionId) {
+        void linkRemote(bot, { sessionId: input.senderSessionId, remote: { sessionId: result.sessionId, threadId: result.threadId } })
+      }
       if (result) finish(result)
     }
-    const timer = setTimeout(() => finish(noAnswerError()), REMOTE_TIMEOUT_MS)
+    const timer = setTimeout(() => void (async () => finish((posted && (await waits(posted, false))) || noAnswerError()))(), REMOTE_TIMEOUT_MS)
     bot.discord.on(Events.MessageCreate, receive)
     void target
       .send({ content: envelope.content, embeds: [{ footer: { text: envelope.footer } }], files: envelope.attachments, allowedMentions: { parse: [] }, flags: MessageFlags.SuppressNotifications })
+      .then(async (message) => {
+        posted = message.id
+        const off = await waits(message.id, true)
+        if (off) finish(off)
+      })
       .catch((cause) => finish(new DiscordError({ operation: 'send remote envelope', cause })))
   })
 }
@@ -640,15 +798,20 @@ async function followUpModel(
   return withVariant(bot, { directory, model: model ?? agentModel ?? info.model ?? null, agent: selected?.agent ?? info.agent ?? null, variant })
 }
 
-// `localOnly`: never forward to another machine (remote envelopes, scheduled runs).
-// `task`: a scheduled run; its input shows as "» routine #N: prompt".
-// `shownIn`: a Discord message that already shows the prompt (remote envelope, clicked buttons).
-// Without it the thread shows the prompt as an echo.
+export function layDown(bot: Bot, { sessionId, text, from, sender, echo }: { sessionId: string; text: string; from?: string; sender?: string; echo?: string }) {
+  return oc(bot, 'session.synthetic', (client) => client.session.synthetic({
+    sessionID: sessionId, text: `<relay>News${from ? ` from the agent of thread "${attribute(from)}"` : ''}, no answer needed:\n\n${harmless(text)}</relay>`,
+    description: 'News of another agent', metadata: { source: FYI, ...(echo && { echo }), ...(sender && { from: sender }) }, resume: false,
+  }))
+}
+
 export async function send(
   bot: Bot,
   input: SendInput,
-  { localOnly = false, task, shownIn }: { localOnly?: boolean; task?: ScheduledRun; shownIn?: string } = {},
+  { localOnly = false, task, shownIn, messageId: given, clicked, buttons, username, person = false }: { localOnly?: boolean; task?: ScheduledRun; shownIn?: string; messageId?: string; clicked?: boolean; buttons?: string; username?: string; person?: boolean } = {},
 ) {
+  const reserved = reservedBoardFile(input.files)
+  if (reserved) return reserved
   if (input.worktree !== undefined && (input.cwd || input.threadId || input.sessionId || input.notifyOnly)) {
     return new ConfigError({ reason: '--worktree requires a new session without --cwd or --notify-only.' })
   }
@@ -657,7 +820,7 @@ export async function send(
     return new ConfigError({ reason: '--permission applies only to new sessions. Start a new session without --thread, --session, or --notify-only' })
   }
   const userIds = (input.user ?? []).map((user) => user.replace(/[<@!>]/g, ''))
-  const author = { id: userIds[0] ?? bot.discord.user!.id, username: task ? `routine #${task.id}` : 'CLI' }
+  const author = { id: userIds[0] ?? bot.discord.user!.id, username: task ? `routine #${task.id}` : (username ?? 'CLI') }
   // Every --user joins the thread; startSession adds them to a new session itself.
   // Not awaited: the prompt does not wait for Discord round trips.
   const addMembers = (thread: Conversation, ids: readonly string[]) => {
@@ -665,12 +828,34 @@ export async function send(
     if (!thread.isThread()) return
     for (const id of ids) void thread.members.add(id).catch((error: Error) => logger.warn(`add thread member ${id}`, error))
   }
-  const messageId = shownIn ?? crypto.randomUUID()
+  const messageId = shownIn ?? given ?? crypto.randomUUID()
+  if ((clicked || person) && userIds[0]) bot.features.askers.heard(messageId, userIds[0])
   // Also set without a session (routines, a terminal): it marks the prompt as not typed by a person.
-  const sender: Sender = { ...(input.senderSessionId && { sessionId: input.senderSessionId }), ...(input.wait !== undefined && { waitUntil: Date.now() + input.wait * 1000 }) }
-  const route = parseTextMessage({ content: input.prompt })
-  if (!route) return new ConfigError({ reason: 'Prompt is empty' })
+  const kind: Sender['kind'] = clicked ? 'click' : task ? 'routine' : input.senderSessionId || input.sourceSessionId ? 'agent' : 'terminal'
+  const fromThreadId = input.senderSessionId ? bot.store.getState().sessionThreads[input.senderSessionId] : input.sourceThreadId
+  const fromChannel = fromThreadId ? bot.discord.channels.cache.get(fromThreadId) : undefined
+  const fromThread = fromChannel && 'name' in fromChannel && typeof fromChannel.name === 'string' ? fromChannel.name : undefined
+  const sender: Sender | undefined = person ? undefined : {
+    ...(input.senderSessionId && { sessionId: input.senderSessionId }), ...(input.wait !== undefined && { waitUntil: Date.now() + input.wait * 1000 }), ...(clicked && { clicked: true as const }), ...(buttons && { buttons }),
+    kind, ...(kind === 'agent' && fromThread && { fromThread }), ...(kind === 'agent' && input.senderSessionId && fromThreadId && { fromThreadId }),
+    ...(kind === 'agent' && !input.senderSessionId && input.sourceThreadId && { source: { thread: input.sourceThreadId, ...(input.sourceMachine && { machine: input.sourceMachine }) } }),
+  }
+  const route: Route | null = input.fyi ? { kind: 'steer', text: stripQueueSuffix(input.prompt.trim()).text } : parseTextMessage({ content: input.prompt })
+  if (!route || (input.fyi && 'text' in route && !route.text)) return new ConfigError({ reason: 'Prompt is empty' })
   if (input.agent && (route.kind === 'steer' || route.kind === 'btw' || route.kind === 'fork')) route.agent = input.agent
+  const source = input.sourceSessionId || input.sourceThreadId
+    ? { sessionId: input.sourceSessionId ?? null, threadId: input.sourceThreadId ?? null, machine: input.sourceMachine ?? null }
+    : null
+  if (source && 'text' in route) route.text = `${route.text}\n\n${sourceLine(source)}`
+
+  const flags = modelFlags(input)
+  if (flags instanceof Error) return flags
+  const levelled = async <T>(choose: (variant: string | null) => Promise<T | Error>) => {
+    const chosen = await choose(flags.variant)
+    if (!(chosen instanceof ConfigError) || !task || !flags.variant) return chosen
+    logger.warn(`routine ${task.id}`, chosen)
+    return choose(null)
+  }
 
   if (input.sessionId || input.threadId) {
     // `--session <btw session>` continues that btw, like a Discord reply to its answer.
@@ -678,47 +863,64 @@ export async function send(
     const threadId = input.threadId ?? (btw ? bot.store.getState().btws[btw] : threadOfSession(bot, input.sessionId!))
     if (!threadId) return new ConfigError({ reason: 'No local thread for this session. Use --thread on its owning machine.' })
     const thread = await fetchConversation(bot, threadId)
-    if (thread instanceof Error) return thread
+    if (thread instanceof Error) return (!localOnly && ((await sendByHub(bot, input)) ?? (await sendOverHub(bot, input, { anywhere: true })))) || thread
+    const no = input.senderSessionId ? await mayWrite(bot, { sessionId: input.senderSessionId, to: thread.id }) : null
+    if (no) return no
     const sessionId = bot.store.getState().roots[thread.id]
     if (!sessionId) {
       const channelId = projectChannelOf(thread)
       const project = channelId ? await projectOf(bot, channelId) : null
       if (project instanceof Error) return project
-      return !project && !localOnly ? remoteSend(bot, input) : new ConfigError({ reason: 'No local session for this thread' })
+      return !project && !localOnly ? (await sendOverHub(bot, input)) ?? remoteSend(bot, input) : new ConfigError({ reason: 'No local session for this thread' })
     }
     addMembers(thread, userIds)
     if (thread.isThread() && userIds.length > 0) {
       const followed = await addFollowers(bot, { sessionId, userIds })
       if (followed instanceof Error) logger.warn(`followers of ${sessionId}`, followed)
     }
-    const flags = modelFlags(input)
-    if (flags instanceof Error) return flags
+    if (input.fyi && 'text' in route) {
+      if (input.files?.length) return new ConfigError({ reason: '--fyi takes words only. Say in the text where the files are' })
+      const target = btw ?? sessionId
+      if (source) await linkRemote(bot, { sessionId: target, remote: source })
+      else if (input.senderSessionId) await linkSessions(bot, { a: target, b: input.senderSessionId, source: 'send' })
+      const echo = shownIn ? undefined : `${formatEcho({ username: author.username, text: route.text })}\n-# ${NEWS}`
+      const laid = await layDown(bot, { sessionId: target, text: route.text, from: fromThread, sender: input.senderSessionId, echo })
+      return laid instanceof Error ? laid : { threadId, sessionId: target }
+    }
     // The coordinator keeps its model; /model in its channel changes it. A fork or btw of it is not the coordinator.
     const fork = route.kind === 'btw' || route.kind === 'fork'
     const applies = thread.isThread() || fork || Boolean(btw)
     if ((flags.model || flags.variant) && !applies) logger.log(`ignoring --model/--variant of a prompt to coordinator ${thread.id}`)
     const agent = route.kind === 'steer' || route.kind === 'btw' || route.kind === 'fork' ? route.agent : undefined
     const target = btw ?? sessionId
-    const model = applies ? await followUpModel(bot, { sessionId: target, ...flags, agent }) : null
+    const model = applies ? await levelled((variant) => followUpModel(bot, { sessionId: target, model: flags.model, variant, agent })) : null
     if (model instanceof Error) return model
     // A fork or btw switches itself (sessions.ts): the source keeps its model.
     if (model && !fork) {
       const switched = await switchModel(bot, { sessionId: target, model })
       if (switched instanceof Error) return switched
     }
+    const view = bot.store.getState().threads[thread.id]
+    if (kind === 'agent' && !input.interrupt && route.kind === 'steer' && view && isBusy(view)) {
+      logger.log(`relay to busy thread ${thread.id} queued instead of interrupting`)
+      route.kind = 'queue'
+    }
     const echo = shownIn ? undefined : formatEcho({ username: author.username, text: routeText(route) })
+    if (source) await linkRemote(bot, { sessionId: target, remote: source })
     // --model reaches the agent switch too, so an agent with its own model cannot replace it.
     const result = await dispatch(bot, { conversation: thread, route, author, messageId, files: input.files, echo, sender, parentSessionId: input.parentSessionId, model, btw })
     if (result instanceof Error) return result
     return result ?? { threadId, sessionId: target }
   }
 
-  const row = await bot.db.query.channel_directories
-    .findFirst({ where: input.channelId ? { channel_id: input.channelId } : { directory: path.resolve(input.project!) } })
-    .catch((cause) => new DbError({ operation: 'resolve send project', cause }))
+  const row = !input.channelId
+    ? await projectAt(bot, input.project!)
+    : await bot.db.query.channel_directories
+        .findFirst({ where: { channel_id: input.channelId } })
+        .catch((cause) => new DbError({ operation: 'resolve send project', cause }))
   if (row instanceof Error) return row
-  if (!row) return input.channelId && !localOnly ? remoteSend(bot, input) : new ConfigError({ reason: 'No local project channel for this target' })
-  const project = await liveProject(bot, row)
+  if (!row) return input.channelId && !localOnly ? (await sendOverHub(bot, input)) ?? remoteSend(bot, input) : new ConfigError({ reason: 'No local project channel for this target' })
+  const project = input.channelId ? await liveProject(bot, row) : row
   if (project instanceof Error) return project
 
   if (input.notifyOnly) {
@@ -751,8 +953,6 @@ export async function send(
     if (!action || (effect !== 'allow' && effect !== 'deny' && effect !== 'ask')) return new ConfigError({ reason: 'Use --permission tool[:pattern]:allow|deny|ask' })
     permissions.push({ action, resource: parts.join(':') || '*', effect })
   }
-  const flags = modelFlags(input)
-  if (flags instanceof Error) return flags
   const first = route.kind === 'shell' || route.kind === 'command' || route.kind === 'skill'
     ? route
     : { kind: 'steer' as const, text: route.text, agent: input.agent }
@@ -762,7 +962,10 @@ export async function send(
     : task && input.worktree
       ? `${input.worktree.slice(0, 40)}-${crypto.randomBytes(4).toString('hex')}`
       : input.worktree
-  return startSession(bot, {
+  const level = flags.model && flags.variant ? await levelled(async (variant) => variant && flags.model ? withVariant(bot, { directory, model: flags.model, agent: null, variant }) : null) : undefined
+  if (level instanceof Error) return level
+  const checked = level === undefined ? flags.variant : level?.variant ?? null
+  const started = await startSession(bot, {
     channelId: project.channel_id,
     directory,
     route: first,
@@ -779,13 +982,17 @@ export async function send(
     worktree,
     baseBranch: input.baseBranch,
     ...(flags.model && { model: { ...flags.model, variant: null } }),
-    ...(flags.variant && { variant: flags.variant }),
+    ...(checked && { variant: checked }),
   })
+  if (source && !(started instanceof Error) && started.sessionId) await linkRemote(bot, { sessionId: started.sessionId, remote: source })
+  return started
 }
 
 // `kimaki upload-to-discord`: posts local files into the session's thread (or the voice channel chat),
 // after the output already queued there. Answers once Discord has them.
-export async function upload(bot: Bot, { id, files }: { id: string; files: Array<{ path: string; name: string }> }) {
+export async function upload(bot: Bot, { id, files }: { id: string; files: Array<{ path: string; name: string }> }, signal?: AbortSignal) {
+  const reserved = reservedBoardFile(files)
+  if (reserved) return reserved
   const { sessionThreads, roots } = bot.store.getState()
   const sessionThread = sessionThreads[id] ?? (roots[id] ? id : undefined)
   // Voice calls have no session: they upload into the text chat of the voice channel.
@@ -800,7 +1007,7 @@ export async function upload(bot: Bot, { id, files }: { id: string; files: Array
     if (!stat?.isFile()) return new ConfigError({ reason: `File not found: ${file.path}` })
     sized.push({ ...file, size: stat.size })
   }
-  const urls = await new Promise<Error | string[]>((settle) => bot.effects.run(threadId, [{ type: 'attachments', files: sized, settle }]))
+  const urls = await new Promise<Error | string[]>((settle) => bot.effects.run(threadId, [{ type: 'attachments', files: sized, settle, ...(signal && { signal }) }]))
   if (urls instanceof Error) return urls
   // Discord keeps attachments in upload order. The URLs let a coordinator repost the files.
   return { uploaded: files.map((file, index) => ({ name: file.name, url: urls[index] ?? null })) }

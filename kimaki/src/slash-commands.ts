@@ -34,6 +34,7 @@
 // Discord allows 100 commands per guild; skills are cut first.
 
 import { isBuiltinSkill } from './builtin-skills.ts'
+import { keepForeignCommands, preservePatterns } from './foreign-commands.ts'
 import {
   ApplicationCommand,
   ApplicationCommandType,
@@ -53,6 +54,8 @@ import {
 } from 'discord.js'
 
 import { agentUiRoutes } from './agent-ui.ts'
+import { postRoutes } from './post-relay.ts'
+import { boardActionRoutes } from './workspace-board.ts'
 import { oc, projectOf, type Bot, type ModelChoice } from './bot.ts'
 import { createLoginRoutes } from './commands/login-commands.ts'
 import { mcpRoutes } from './commands/mcp-commands.ts'
@@ -62,7 +65,11 @@ import { SKIPPED_COMMANDS, threadRoutes } from './commands/thread-commands.ts'
 import { worktreeRoutes } from './commands/worktree-commands.ts'
 import { ConfigError, DiscordError, OpenCodeError } from './errors.ts'
 import { asSubtext } from './format-parts.ts'
-import { canUseKimaki, voiceRetryRoutes } from './ingress.ts'
+import { interactionCanUseKimaki, voiceRetryRoutes } from './ingress.ts'
+import { queueActionRoutes } from './hub-queues.ts'
+import { runResumeRoutes } from './run-resume-press.ts'
+import { itemActionRoutes } from './workspace-items.ts'
+import { briefingRoutes } from './workspace-briefing.ts'
 import {
   authorOf,
   replyError,
@@ -154,9 +161,15 @@ export function createInteractionRegistry(): InteractionRegistry {
     mcpRoutes,
     taskRoutes,
     agentUiRoutes,
+    postRoutes,
+    boardActionRoutes,
     permissionRoutes,
     createQuestionHandlers(),
     voiceRetryRoutes,
+    queueActionRoutes,
+    runResumeRoutes,
+    itemActionRoutes,
+    briefingRoutes,
     catalogRoutes(),
   ])
 }
@@ -378,6 +391,7 @@ async function sendInput(
   if (target.conversation && target.sessionId && !newThread) {
     const reply = await replyWithEcho(interaction, { author, text: echo })
     if (reply instanceof Error) return replyError(interaction, reply)
+    bot.features.askers.heard(reply.id, interaction.user.id)
     if (model && !(route.kind === 'steer' && route.agent)) {
       const switched = await switchModel(bot, { sessionId: target.sessionId, model })
       if (switched instanceof Error) return replyError(interaction, switched)
@@ -430,6 +444,16 @@ async function handleDynamic(bot: Bot, { interaction, target }: { interaction: C
 
 // --- Listener and registration
 
+const GONE_FOR_MS = 5 * 60_000
+
+export function removeWhatStaysGone<T extends { name: string }>({ remove, since, now, room, goneForMs }: { remove: readonly T[]; since: Map<string, number>; now: number; room: number; goneForMs: number }): { remove: T[]; kept: T[] } {
+  const missing = new Set(remove.map((command) => command.name))
+  for (const name of since.keys()) if (!missing.has(name)) since.delete(name)
+  for (const name of missing) if (!since.has(name)) since.set(name, now)
+  const kept = remove.filter((command) => now - since.get(command.name)! < goneForMs).slice(0, Math.max(0, room))
+  return { remove: remove.filter((command) => !kept.includes(command)), kept }
+}
+
 // Registers the interaction listener and keeps every guild's commands in line
 // with the OpenCode catalog. Returns registerAll and stop.
 export function registerSlashCommands(
@@ -437,16 +461,19 @@ export function registerSlashCommands(
   registry: InteractionRegistry,
   {
     globalDirectory,
+    goneForMs = GONE_FOR_MS,
   }: {
     // OpenCode's global config dir. As a location, OpenCode skips the project
     // config walk for it (core/src/config/discovery.ts), so its catalog is the
     // global one. Any other directory also loads the config of its ancestors.
     globalDirectory: string
+    goneForMs?: number
   },
 ) {
   const { discord } = bot
   // Guild -> Discord name -> OpenCode agent, command or skill, from the last registration.
   const dynamic = new Map<string, ReadonlyMap<string, DynamicCommand>>()
+  const missingSince = new Map<string, Map<string, number>>()
 
   // Compares with the live guild commands and writes only the differences.
   async function registerGuild(guild: Guild, built: ReturnType<typeof buildCommands>): Promise<void> {
@@ -459,8 +486,23 @@ export function registerSlashCommands(
       logger.warn(live)
       return
     }
-    const plan = diffCommands({ live: [...live.values()], wanted: built.commands })
-    dynamic.set(guild.id, built.dynamic)
+    const liveCommands = [...live.values()]
+    const foreign = keepForeignCommands({
+      built: built.commands,
+      fixedCount: registry.definitions.length,
+      live: liveCommands,
+      preserve: preservePatterns(process.env['KIMAKI_PRESERVE_COMMANDS']),
+    })
+    const wanted = diffCommands({ live: liveCommands.filter((command) => !foreign.kept.includes(command.name)), wanted: foreign.wanted })
+    const since = missingSince.get(guild.id) ?? new Map<string, number>()
+    missingSince.set(guild.id, since)
+    const { remove, kept } = removeWhatStaysGone({ remove: wanted.remove, since, now: Date.now(), room: MAX_COMMANDS - foreign.kept.length - foreign.wanted.length, goneForMs })
+    const plan = { ...wanted, remove }
+    if (kept.length > 0) retryLater(goneForMs)
+    const before = dynamic.get(guild.id)
+    dynamic.set(guild.id, new Map([...kept.flatMap(({ name }) => { const target = before?.get(name); return target ? [[name, target] as const] : [] }), ...[...built.dynamic].filter(([name]) => !foreign.skipped.includes(name))]))
+    if (foreign.skipped.length > 0) logger.log(`${foreign.skipped.length} shortcuts left out to make room for other apps' commands in guild ${guild.id}: ${foreign.skipped.join(', ')}`)
+    if (foreign.droppedForeign.length > 0) logger.warn(`no room for other apps' commands in guild ${guild.id}: ${foreign.droppedForeign.join(', ')}`)
     if (plan.remove.length + plan.edit.length + plan.create.length === 0) return
     let created = 0
     const result = await (async () => {
@@ -497,7 +539,7 @@ export function registerSlashCommands(
       logger.warn(result)
       return
     }
-    logger.info(`commands in guild ${guild.id}: ${plan.create.length} created, ${plan.edit.length} edited, ${plan.remove.length} deleted`)
+    logger.info(`commands in guild ${guild.id}: ${plan.create.length} created, ${plan.edit.length} edited, ${plan.remove.length} deleted${plan.remove.length > 0 ? ` (${plan.remove.map((command) => command.name).join(', ')})` : ''}`)
   }
 
   function dynamicCommand(interaction: { guildId: string | null; commandName: string }) {
@@ -540,7 +582,7 @@ export function registerSlashCommands(
     if (project instanceof Error) return logger.warn(project)
     if (!project) return
     const guild = interaction.guild ?? (await discord.guilds.fetch(interaction.guildId).catch(() => null))
-    if (!guild || !(await canUseKimaki(bot, { guild, userId: interaction.user.id }))) {
+    if (!guild || !(await interactionCanUseKimaki(bot, { guild, member: interaction.member, userId: interaction.user.id }))) {
       if (interaction.isAutocomplete()) return respondChoices(interaction, [])
       if (interaction.isRepliable()) {
         await interaction.reply({ content: 'You do not have permission to use Kimaki', flags: MessageFlags.Ephemeral })
@@ -562,15 +604,17 @@ export function registerSlashCommands(
   }
 
   discord.on(Events.InteractionCreate, (interaction) => {
+    bot.features.askers.heard(interaction.id, interaction.user.id)
     handle(interaction).catch((error: Error) => logger.error(`interaction failed`, error))
   })
   // One registration pass at a time; a request made during a pass runs one more
   // pass, so an older catalog read never overwrites a newer one.
   const passes: { active: Promise<void> | null; dirty: boolean; closed: boolean } = { active: null, dirty: false, closed: false }
-  // One pending retry after a rate limited registration.
-  const retry: { timer: ReturnType<typeof setTimeout> | null } = { timer: null }
+  const retry: { timer: ReturnType<typeof setTimeout> | null; at: number } = { timer: null, at: 0 }
   function retryLater(delay: number) {
-    if (retry.timer || passes.closed) return
+    if (passes.closed || (retry.timer && retry.at <= Date.now() + delay)) return
+    if (retry.timer) clearTimeout(retry.timer)
+    retry.at = Date.now() + delay
     retry.timer = setTimeout(() => {
       retry.timer = null
       void registerAll()

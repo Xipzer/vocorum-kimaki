@@ -267,6 +267,18 @@ export type OpencodeEndpoint = {
   version: string
 }
 
+export async function serviceCommand({ binary, serviceFile }: { binary: string; serviceFile?: string }): Promise<[string, ...string[]]> {
+  const command: [string, ...string[]] = [binary, 'serve', '--service', '--hostname', '127.0.0.1']
+  if (serviceFile || process.platform !== 'linux' || !process.env['INVOCATION_ID']) return command
+  const scope = ['--user', '--scope', '--collect', '--quiet']
+  const works = await execFileAsync('systemd-run', [...scope, '--', 'true'], { timeout: 5_000 }).catch((e) => new OpenCodeUnavailableError({ reason: 'systemd-run --user --scope failed', cause: e }))
+  if (works instanceof Error) {
+    logger.warn(`OpenCode starts inside this bot's service and stops with it`, works)
+    return command
+  }
+  return ['systemd-run', ...scope, `--unit=kimaki-opencode-${crypto.randomUUID().slice(0, 8)}`, '--', ...command]
+}
+
 export async function resolveOpencode({
   serviceFile,
   ensure,
@@ -284,7 +296,7 @@ export async function resolveOpencode({
     const binary = await resolveOpencodeBinary()
     if (binary instanceof Error) return binary
     logger.log(`no OpenCode service found, starting \`${binary} serve --service --hostname 127.0.0.1\``)
-    return Service.ensure({ file: serviceFile, command: [binary, 'serve', '--service', '--hostname', '127.0.0.1'] }).catch(
+    return Service.ensure({ file: serviceFile, command: await serviceCommand({ binary, serviceFile }) }).catch(
       (e) => new OpenCodeUnavailableError({ reason: `${binary} serve --service failed: ${errorText(e)}`, cause: e }),
     )
   })()

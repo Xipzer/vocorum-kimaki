@@ -1,17 +1,3 @@
-// Voice messages (spec 9.4, 16): transcription with a forced tool call that
-// also returns the route, so a voice message becomes the same Route as text.
-//
-//   audio ─▶ OpenAI gpt-audio (OGG/M4A converted to WAV) or Gemini (raw audio)
-//        ─▶ tool call { transcription, route, agent? } ─▶ parseVoiceMessage ─▶ Route
-//
-// Order: OpenAI (bot_api_keys, then OPENAI_API_KEY), the ChatGPT subscription credential
-// stored by OpenCode (billed to the plan), Gemini (bot_api_keys, then GEMINI_API_KEY), then the
-// free kimaki.dev Whisper endpoint on gateway installs. A failing provider falls through to the
-// next one. KIMAKI_WHISPER_URL replaces the whole list with a local Whisper server, so audio
-// never reaches a cloud provider. ChatGPT and Whisper have no tool call: the route is always steer.
-// Plain fetch, no AI SDK: we parse provider bodies ourselves so transient
-// bad responses keep their details and can be retried.
-
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -87,6 +73,40 @@ export class NoTranscriptionKeyError extends errore.createTaggedError({
   message: 'Voice transcription needs ChatGPT signed in to OpenCode, or an OpenAI or Gemini API key. Run /transcription-key, or kimaki bot keys set --openai <key>',
 }) {}
 
+export class NoAudioError extends errore.createTaggedError({
+  name: 'NoAudioError',
+  message: 'The voice message has no sound in it ($bytes bytes). Check the microphone and record it again.',
+}) {}
+
+export class VoiceNoteIncompleteError extends errore.createTaggedError({
+  name: 'VoiceNoteIncompleteError',
+  message: 'The voice note arrived $state; please send it again',
+}) {}
+
+const WEBM_MAGIC = Buffer.from('1a45dfa3', 'hex')
+
+export function voiceFailureText(error: Error): string {
+  if (error instanceof TranscriptionApiError) {
+    const status = Number(error.status)
+    if (status === 401 || status === 403) return `The transcription service refused the sign-in (HTTP ${status}). Check the key with /transcription-key.`
+    if (status === 413) return 'The voice note is too large for the transcription service. Send a shorter one.'
+    if (status === 429) return 'The transcription service is busy (rate limit). Try again in a minute.'
+    if (status >= 500) return `The transcription service is not working right now (HTTP ${status}). Try again shortly.`
+    if (status === 422 && /^[A-Z][^{<\n]{9,299}$/.test(String(error.body).trim())) return error.message
+    if (status >= 400) return `The transcription service could not read this voice note (HTTP ${status}). Please record it again.`
+    return 'The transcription service failed. Try again.'
+  }
+  if (error instanceof TranscriptionError) {
+    const reason = String(error.reason)
+    const late = reason.match(/no answer within [\d.]+ minutes/)?.[0]
+    if (late) return `Transcription was stopped: ${late}. Try again.`
+    if (/not reachable|request to .* failed|reading the response failed/.test(reason)) return 'The transcription service could not be reached. Try again shortly.'
+    if (/decoder|produced no audio|unsupported audio type/.test(reason)) return 'The voice note could not be decoded. Please record it again.'
+    return 'The voice note could not be transcribed. Try again.'
+  }
+  return error.message
+}
+
 type TranscriptionFailure = TranscriptionError | TranscriptionApiError | TranscriptionBlockedError | EmptyTranscriptionError
 
 export type VoiceRoute = 'steer' | 'queue' | 'btw' | 'fork' | 'new-session'
@@ -152,9 +172,9 @@ export function isVoiceAttachment(attachment: AttachmentLike): boolean {
   const extension = path.extname(attachment.name).toLowerCase()
   if ((attachment.width ?? 0) > 0 && (attachment.height ?? 0) > 0) return false
   if (VOICE_EXTENSIONS.has(extension)) return true
+  if (attachment.waveform?.trim() || contentType.startsWith('audio/')) return true
   if (contentType.startsWith('video/') || VIDEO_EXTENSIONS.has(extension)) return false
-  if (contentType.startsWith('audio/')) return true
-  return (attachment.duration ?? 0) > 0 || Boolean(attachment.waveform?.trim())
+  return (attachment.duration ?? 0) > 0
 }
 
 // One canonical media type per container, so every provider path matches it.
@@ -509,7 +529,7 @@ async function transcribeViaGateway({ audio, mediaType, clientId, clientSecret, 
 
 type ChatGPTCredential = { accessToken: string; accountId: string | null }
 
-const AUDIO_EXTENSIONS: Record<string, string> = { 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav' }
+const AUDIO_EXTENSIONS: Record<string, string> = { 'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/webm': 'webm' }
 
 // Same claim the Codex CLI sends as chatgpt-account-id.
 function chatGPTAccountId(accessToken: string): string | null {
@@ -602,14 +622,24 @@ function transcribeViaChatGPT({ credential, baseUrl, audio, mediaType, signal }:
 
 type LocalWhisper = { url: string; model: string; apiKey: string | null }
 
-function localWhisperFromEnv(): LocalWhisper | null {
-  const url = process.env['KIMAKI_WHISPER_URL']?.trim().replace(/\/+$/, '')
-  if (!url) return null
-  return {
-    url,
-    model: process.env['KIMAKI_WHISPER_MODEL']?.trim() || 'whisper-1',
-    apiKey: process.env['KIMAKI_WHISPER_API_KEY']?.trim() || null,
-  }
+function localWhispersFromEnv(): LocalWhisper[] {
+  const urls = (process.env['KIMAKI_WHISPER_URL'] ?? '').split(/[\s,]+/).map((url) => url.replace(/\/+$/, '')).filter(Boolean)
+  const model = process.env['KIMAKI_WHISPER_MODEL']?.trim() || 'whisper-1'
+  const apiKey = process.env['KIMAKI_WHISPER_API_KEY']?.trim() || null
+  return urls.map((url) => ({ url, model, apiKey }))
+}
+
+const WHISPER_REACH_MS = 2_500
+const UNREACHABLE_ROUNDS = 2
+class WhisperUnreachableError extends TranscriptionError {}
+async function unreachable(whisper: LocalWhisper, signal: AbortSignal): Promise<TranscriptionError | null> {
+  const response = await fetch(`${whisper.url}/models`, {
+    headers: whisper.apiKey ? { authorization: `Bearer ${whisper.apiKey}` } : {},
+    signal: AbortSignal.any([signal, AbortSignal.timeout(WHISPER_REACH_MS)]),
+  }).catch((cause: Error) => cause)
+  if (response instanceof Error) return new WhisperUnreachableError({ reason: `Whisper server at ${whisper.url} not reachable`, cause: response })
+  await response.body?.cancel().catch(() => {})
+  return null
 }
 
 function transcribeViaLocalWhisper({ whisper, audio, mediaType, signal }: { whisper: LocalWhisper; audio: Buffer; mediaType: string; signal: AbortSignal }) {
@@ -662,8 +692,8 @@ type Transcriber =
 // ChatGPT and Whisper only transcribe, so the route is always steer.
 // A local Whisper server is the only one: its failure must not send the audio to the cloud.
 async function transcribers({ db, token, opencodeDbFile }: { db: KimakiDb; token: string; opencodeDbFile: string }): Promise<DbError | Transcriber[]> {
-  const whisper = localWhisperFromEnv()
-  if (whisper) return [{ kind: 'local-whisper', whisper }]
+  const whispers = localWhispersFromEnv()
+  if (whispers.length) return whispers.map((whisper) => ({ kind: 'local-whisper' as const, whisper }))
   const [row, credential] = await Promise.all([
     db.query.bot_tokens
       .findFirst({ where: { token }, with: { api_keys: true } })
@@ -713,7 +743,8 @@ export async function transcribe({
   inSession: boolean
   // Before each wait between rounds; `attempt` is the number of the coming round.
   onRetry?: (retry: { delayMs: number; attempt: number }) => void
-}): Promise<DbError | NoTranscriptionKeyError | TranscriptionFailure | TranscriptionResult> {
+}): Promise<DbError | NoTranscriptionKeyError | NoAudioError | TranscriptionFailure | TranscriptionResult> {
+  if (mediaType === 'audio/webm' && !audio.subarray(0, 4).equals(WEBM_MAGIC)) return new NoAudioError({ bytes: String(audio.length) })
   const list = await transcribers({ db, token, opencodeDbFile })
   if (list instanceof Error) return list
   const tool = buildTranscriptionTool({ agentNames: agents.map((agent) => agent.name), inSession })
@@ -724,7 +755,9 @@ export async function transcribe({
   const signal = AbortSignal.timeout(timeoutMs)
   const run = (entry: Transcriber) => {
     if (entry.kind === 'gateway') return withRetries({ signal, attempt: () => transcribeViaGateway({ audio, mediaType, ...entry, signal }) })
-    if (entry.kind === 'local-whisper') return withRetries({ signal, attempt: () => transcribeViaLocalWhisper({ whisper: entry.whisper, audio, mediaType, signal }) })
+    if (entry.kind === 'local-whisper') {
+      return unreachable(entry.whisper, signal).then((down) => down ?? withRetries({ signal, attempt: () => transcribeViaLocalWhisper({ whisper: entry.whisper, audio, mediaType, signal }) }))
+    }
     if (entry.kind === 'chatgpt') {
       return withRetries({ signal, attempt: () => transcribeViaChatGPT({ credential: entry.credential, baseUrl: baseUrls.chatgpt ?? CHATGPT_BASE_URL, audio, mediaType, signal }) })
     }
@@ -734,17 +767,21 @@ export async function transcribe({
   }
   let last: TranscriptionFailure | NoTranscriptionKeyError = new NoTranscriptionKeyError()
   // Rounds: an outage or network drop longer than the quick retries is retried until the timeout.
+  let down = 0
   for (let round = 0; ; round++) {
     let transient = false
+    let reached = false
     for (const entry of list) {
       if (signal.aborted) return new TranscriptionError({ reason: `no answer within ${timeoutMs / 60_000} minutes (${last.message})` })
       const result = await run(entry)
       if (!(result instanceof Error) || result instanceof EmptyTranscriptionError) return result
       logger.warn(`${entry.kind} transcription failed${entry === list.at(-1) ? '' : ', trying the next provider'}`, result)
       transient ||= isRetryable(result)
+      reached ||= !(result instanceof WhisperUnreachableError)
       last = result
     }
     if (!transient) return last
+    if (!reached && ++down >= UNREACHABLE_ROUNDS) return last
     const delay = Math.min(ROUND_DELAY_MS * 2 ** round, MAX_ROUND_DELAY_MS)
     logger.warn(`every transcriber failed, trying them again in ${delay / 1000}s`)
     onRetry?.({ delayMs: delay, attempt: round + 2 })

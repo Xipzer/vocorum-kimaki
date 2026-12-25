@@ -40,15 +40,15 @@ function control(status: McpServer['status']) {
   const reason = (label: string, error: string) => `${label}: ${truncate(error.replace(/\s+/g, ' '), MAX_ERROR_CHARS)}`
   switch (status.status) {
     case 'connected':
-      return { text: 'Connected', action: 'disconnect', label: 'Disconnect', style: ButtonStyle.Secondary } as const
+      return { text: 'Connected', action: 'disconnect', label: 'Disconnect', style: ButtonStyle.Danger } as const
     case 'pending':
       return { text: 'Connecting…', action: 'connect', label: 'Connecting', style: ButtonStyle.Secondary, disabled: true } as const
     case 'disabled':
       return { text: 'Disabled', action: 'connect', label: 'Connect', style: ButtonStyle.Success } as const
     case 'failed':
-      return { text: reason('Failed', status.error), action: 'connect', label: 'Retry', style: ButtonStyle.Primary } as const
+      return { text: reason('Failed', status.error), action: 'connect', label: 'Retry', style: ButtonStyle.Success } as const
     case 'needs_auth':
-      return { text: reason('Sign in required', status.error), action: 'connect', label: 'Retry', style: ButtonStyle.Primary } as const
+      return { text: reason('Sign in required', status.error), action: 'connect', label: 'Retry', style: ButtonStyle.Success } as const
   }
 }
 

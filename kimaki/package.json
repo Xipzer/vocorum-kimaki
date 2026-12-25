@@ -1,8 +1,8 @@
 {
   "name": "kimaki",
-  "version": "1.13.0",
-  "description": "A collaborative agent orchestrator for OpenCode, inside Discord",
-  "repository": "https://github.com/remorses/kimaki",
+  "version": "1.13.0-vocorum.1",
+  "description": "Kimaki by Tommy D. Rossi (remorses), with changes for Vocorum",
+  "repository": "https://github.com/Xipzer/vocorum-kimaki",
   "type": "module",
   "bin": {
     "kimaki": "./dist/cli.js"
@@ -49,7 +49,9 @@
     "postcss-value-parser": "^4.2.0",
     "prism-media": "^1.3.5",
     "string-dedent": "^3.0.2",
+    "undici": "6.24.1",
     "werift": "^0.25.0",
+    "ws": "^8.18.0",
     "zod": "^4.4.3",
     "zustand": "^5.0.14"
   },
@@ -63,7 +65,8 @@
     "opencode-deterministic-provider": "workspace:^",
     "tsx": "^4.20.5",
     "typescript": "^5.9.2",
-    "vitest": "^3.2.4",
-    "ws": "^8.18.0"
-  }
+    "vitest": "^3.2.4"
+  },
+  "license": "MIT",
+  "bugs": "https://github.com/Xipzer/vocorum/issues"
 }

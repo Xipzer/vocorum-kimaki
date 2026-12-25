@@ -11,7 +11,7 @@
 import os from 'node:os'
 import { defineConfig } from 'vitest/config'
 
-const workers = Number(process.env['KIMAKI_TEST_WORKERS']) || Math.max(2, Math.floor(os.availableParallelism() / 3))
+const workers = Number(process.env['KIMAKI_TEST_WORKERS']) || Number(process.env['VITEST_MAX_WORKERS']) || Math.max(2, Math.floor(os.availableParallelism() / 4))
 
 export default defineConfig({
   test: {
@@ -19,6 +19,9 @@ export default defineConfig({
     hookTimeout: 60_000,
     env: {
       KIMAKI_VITEST: '1',
+      OPENAI_API_KEY: '',
+      GEMINI_API_KEY: '',
+      KIMAKI_WHISPER_URL: '',
     },
     pool: 'forks',
     maxWorkers: workers,

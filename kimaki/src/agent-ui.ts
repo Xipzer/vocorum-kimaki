@@ -4,12 +4,16 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { FileUploadBuilder, LabelBuilder, ModalBuilder, MessageFlags, type ButtonInteraction, type ModalSubmitInteraction } from 'discord.js'
+import { ChannelType, FileUploadBuilder, LabelBuilder, ModalBuilder, MessageFlags, PermissionFlagsBits, type Attachment, type ButtonInteraction, type ModalSubmitInteraction } from 'discord.js'
 import { sessionDirectory, type Bot } from './bot.ts'
 import { ConfigError, DiscordError } from './errors.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { send } from './prompt.ts'
-import { shellCallShown, type AgentButton, type AgentPrompt, type ThreadView } from './thread-reducer.ts'
+import { sameQuestion, shellCallShown, type AgentButton, type AgentPrompt, type ThreadView } from './thread-reducer.ts'
+import { action, actionsWith, saveAction, closeJournal } from './delivery-store.ts'
+import { pressedLate } from './late-press.ts'
+import { choiceKind, takeChoice, type Claim } from './mirror-choice.ts'
+import { askPeers, fanOutToPeers } from './mirror.ts'
 
 export function parseButton(value: string): ConfigError | AgentButton {
   const match = value.match(/:(white|blue|green|red)$/)
@@ -24,6 +28,7 @@ type UploadResult = { paths: string[] } | { cancelled: true }
 
 // A `kimaki upload-request` call waiting for the user's files.
 type UploadWait = {
+  mirrored: boolean
   resolve: (value: UploadResult) => void
   timer: ReturnType<typeof setTimeout>
   controller: AbortController
@@ -34,6 +39,8 @@ type AgentUiInput = {
   content: { buttons: AgentButton[] } | { prompt: string; maxFiles: number }
   fromShell?: boolean
   toolCall?: string
+  id?: string
+  mirrored?: boolean
   signal: AbortSignal
 }
 
@@ -42,10 +49,15 @@ export type AgentUi = {
   // at once; an upload request waits until the user uploads or it is dismissed.
   request: (input: AgentUiInput) => Promise<ConfigError | { shown: true } | UploadResult>
   // The upload modal: saves the files under <session cwd>/uploads/<id>/ and answers the waiting call.
-  submitUpload: (interaction: ModalSubmitInteraction) => Promise<unknown>
+  submitUpload: (bot: Bot, interaction: ModalSubmitInteraction) => Promise<unknown>
+  finishUpload: (id: string, paths: string[]) => boolean
   // Cancels the calls still waiting.
   stop: () => void
+  resumeHeld: () => void
 }
+
+const HELD = 'held:'
+const HELD_FOR_MS = 24 * 60 * 60_000
 
 function cancelUpload(pending: UploadWait) {
   clearTimeout(pending.timer)
@@ -89,13 +101,22 @@ async function waitForShellCall(
 }
 
 // One per bot (bot.features.agentUi). The upload waits stay in this closure.
-export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode'>): AgentUi {
+export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' | 'dataDir'>): AgentUi {
   // Agent UI upload id -> the `kimaki upload-request` call waiting for files.
   const uploads = new Map<string, UploadWait>()
 
-  // The one reactive side effect of uploads: a prompt that leaves every view
-  // (dismissed by a new message, the session ended) cancels its waiting call.
+  const held = new Map<string, { threadId: string; seen: boolean }>()
   const unsubscribe = bot.store.subscribe((state, previous) => {
+    for (const [id, entry] of held) {
+      const view = state.threads[entry.threadId]
+      const holding = view?.heldUi?.includes(id) ?? false
+      if (holding || (!entry.seen && !view?.agentUi.some((prompt) => prompt.id === id))) {
+        if (holding) entry.seen = true
+        continue
+      }
+      held.delete(id)
+      saveAction(bot, `${HELD}${entry.threadId}:${id}`)
+    }
     for (const [id, pending] of uploads) {
       if (!promptShown(previous.threads, id) || promptShown(state.threads, id)) continue
       cancelUpload(pending)
@@ -103,10 +124,10 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode'>
     }
   })
 
-  async function request({ sessionId, content, fromShell, toolCall, signal }: AgentUiInput) {
+  async function request({ sessionId, content, fromShell, toolCall, id, mirrored = false, signal }: AgentUiInput) {
     const threadId = bot.store.getState().sessionThreads[sessionId]
     if (!threadId) return new ConfigError({ reason: 'This session has no local Discord thread' })
-    const prompt: AgentPrompt = { id: crypto.randomBytes(8).toString('hex'), sessionId, ...content }
+    const prompt: AgentPrompt = { id: id ?? crypto.randomBytes(8).toString('hex'), sessionId, ...content }
     if (fromShell) {
       if (!toolCall) {
         return new ConfigError({
@@ -115,6 +136,12 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode'>
       }
       const waited = await waitForShellCall(bot, { toolCall, signal })
       if (waited instanceof Error) return waited
+    }
+    if (prompt.buttons) {
+      if (action(bot, `buttons:${threadId}:${prompt.id}`) === 'answered') return { shown: true as const }
+      saveAction(bot,`buttons:${threadId}:${prompt.id}`,prompt)
+      saveAction(bot, `${HELD}${threadId}:${prompt.id}`, Date.now())
+      held.set(prompt.id, { threadId, seen: false })
     }
     bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui', prompt })
     if (prompt.buttons) return { shown: true as const }
@@ -128,17 +155,27 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode'>
         finish({ cancelled: true })
       }
       const timer = setTimeout(abort, 6 * 60_000)
-      uploads.set(prompt.id, { resolve: finish, timer, controller: new AbortController() })
+      uploads.set(prompt.id, { mirrored, resolve: finish, timer, controller: new AbortController() })
       signal.addEventListener('abort', abort, { once: true })
       if (signal.aborted) abort()
     })
   }
 
-  async function submitUpload(interaction: ModalSubmitInteraction) {
+  function finishUpload(id: string, paths: string[]) {
+    const pending = uploads.get(id)
+    if (!pending || pending.mirrored) return false
+    uploads.delete(id)
+    clearTimeout(pending.timer)
+    pending.resolve({ paths })
+    return true
+  }
+
+  async function submitUpload(owner: Bot, interaction: ModalSubmitInteraction) {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral })
-    const threadId = interaction.channelId
-    if (!threadId) return interaction.editReply({ content: 'Use this upload in its session thread' })
+    const { channelId, guildId, user } = interaction
+    if (!channelId) return interaction.editReply({ content: 'Use this upload in its session thread' })
     const id = interaction.customId.split(':')[1] ?? ''
+    const threadId = await askedIn(owner, { channelId, guildId, user }, id)
     const prompt = shownPrompt(bot, { id, threadId })
     const pending = uploads.get(id)
     if (!prompt || !pending) return interaction.editReply({ content: 'Upload request expired' })
@@ -148,52 +185,118 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode'>
     if (directory instanceof Error) return interaction.editReply({ content: directory.message })
     const files = [...interaction.fields.getUploadedFiles('files', true).values()]
     if (files.length < 1 || files.length > (prompt.maxFiles ?? 5)) return interaction.editReply({ content: 'Too many files' })
-    const output = path.join(directory, 'uploads', id)
+    const base = path.join(directory, 'uploads', id)
+    const own = await fs.promises.mkdir(path.dirname(base), { recursive: true }).then(() => fs.promises.mkdir(base)).then(() => base, () => `${base}-${crypto.randomBytes(4).toString('hex')}`)
     const created = await fs.promises
-      .mkdir(output, { recursive: true })
+      .mkdir(own, { recursive: true })
       .catch((cause) => new DiscordError({ operation: 'create upload directory', cause }))
     if (created instanceof Error) return interaction.editReply({ content: created.message })
+    const { said, keep = false } = await receive(owner, { id, prompt, pending, files, output: own })
+    if (!keep) await fs.promises.rm(own, { recursive: true, force: true }).catch(() => undefined)
+    return interaction.editReply({ content: said })
+  }
+
+  async function receive(owner: Bot, { id, prompt, pending, files, output }: { id: string; prompt: AgentPrompt; pending: UploadWait; files: Attachment[]; output: string }): Promise<{ said: string; keep?: boolean }> {
+    const active = () => uploads.get(id) === pending && !pending.controller.signal.aborted
     const paths: string[] = []
     for (const [index, file] of files.entries()) {
       const signal = AbortSignal.any([pending.controller.signal, AbortSignal.timeout(30000)])
       const response = await fetch(file.url, { signal }).catch((cause) => new DiscordError({ operation: 'download upload', cause }))
-      if (!active()) return interaction.editReply({ content: 'Upload cancelled' })
-      if (response instanceof Error || !response.ok) return interaction.editReply({ content: 'Upload download failed. Try again.' })
+      if (!active()) return { said: 'Upload cancelled' }
+      if (response instanceof Error || !response.ok) return { said: 'Upload download failed. Try again.' }
       const bytes = await response.arrayBuffer().catch((cause) => new DiscordError({ operation: 'read upload', cause }))
-      if (!active()) return interaction.editReply({ content: 'Upload cancelled' })
-      if (bytes instanceof Error) return interaction.editReply({ content: bytes.message })
+      if (!active()) return { said: 'Upload cancelled' }
+      if (bytes instanceof Error) return { said: bytes.message }
       const destination = path.join(output, `${index}-${path.basename(file.name)}`)
       const written = await fs.promises
         .writeFile(destination, Buffer.from(bytes), { signal: pending.controller.signal })
         .catch((cause) => new DiscordError({ operation: 'save upload', cause }))
-      if (!active()) return interaction.editReply({ content: 'Upload cancelled' })
-      if (written instanceof Error) return interaction.editReply({ content: written.message })
+      if (!active()) return { said: 'Upload cancelled' }
+      if (written instanceof Error) return { said: written.message }
       paths.push(destination)
     }
-    uploads.delete(id)
-    clearTimeout(pending.timer)
-    pending.resolve({ paths })
-    bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id })
-    return interaction.editReply({ content: `Uploaded ${paths.length} file(s)` })
+    const taken = pending.mirrored
+      ? await askPeers<Claim>(owner, 'choice.claim', { kind: 'upload', id, sessionId: prompt.sessionId, label: 'Uploaded', paths })
+      : { chosen: finishUpload(id, paths) }
+    if (!taken) return { said: 'Could not hand the files to the agent. Try again.', keep: true }
+    const threadId = bot.store.getState().sessionThreads[prompt.sessionId]
+    if (threadId) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id })
+    if (!taken.chosen) return { said: 'This request was answered already, or the agent stopped waiting.' }
+    return { said: `Uploaded ${paths.length} file(s)`, keep: true }
+  }
+
+  function resumeHeld() {
+    for (const { id: key, value: at } of actionsWith<number>(bot, HELD)) {
+      const [threadId = '', id = ''] = key.slice(HELD.length).split(':')
+      const prompt = action<AgentPrompt | 'answered'>(bot, `buttons:${threadId}:${id}`)
+      if (typeof prompt !== 'object' || !prompt.buttons || !(typeof at === 'number' && Date.now() - at <= HELD_FOR_MS)) {
+        saveAction(bot, key)
+        continue
+      }
+      held.set(id, { threadId, seen: false })
+      bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui', prompt })
+    }
   }
 
   return {
     request,
     submitUpload,
+    finishUpload,
+    resumeHeld,
     stop() {
       unsubscribe()
       for (const pending of uploads.values()) cancelUpload(pending)
       uploads.clear()
+      closeJournal(bot)
     },
   }
+}
+
+async function askedIn(bot: Bot, { channelId, guildId, user }: { channelId: string; guildId: string | null; user: { id: string } }, id: string): Promise<string> {
+  const { roots, threads } = bot.store.getState()
+  if (!/^\w+$/.test(id) || roots[channelId]) return channelId
+  const open = Object.keys(threads).find((threadId) => shownPrompt(bot, { id, threadId }))
+  const other = open ?? actionsWith(bot, 'buttons:').find(({ id: key }) => key.endsWith(`:${id}`))?.id.split(':')[1]
+  const thread = other && other !== channelId ? await bot.discord.channels.fetch(other).catch(() => null) : null
+  if (!thread?.isThread() || thread.guildId !== guildId) return channelId
+  const can = thread.permissionsFor(await thread.guild.members.fetch(user.id).catch(() => user.id))
+  const sees = can?.has(PermissionFlagsBits.ViewChannel) &&
+    (thread.type !== ChannelType.PrivateThread || can.has(PermissionFlagsBits.ManageThreads) || Boolean(await thread.members.fetch(user.id).catch(() => null)))
+  return sees ? thread.id : channelId
 }
 
 // Buttons of an agent prompt: an action button sends `User clicked: <label>`; the
 // upload button opens the file modal.
 async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
   const [, id = '', index = '0'] = interaction.customId.split(':')
-  const prompt = shownPrompt(bot, { id, threadId: interaction.channelId })
-  if (!prompt) return interaction.reply({ content: 'This request has expired', flags: MessageFlags.Ephemeral })
+  const threadId=await askedIn(bot,interaction,id)
+  const key=`buttons:${threadId}:${id}`
+  const live=shownPrompt(bot, { id, threadId })
+  const stored=action<AgentPrompt | 'answered'>(bot,key)
+  const answered=()=>{const label=action<string>(bot,`${key}:label`);return label?`clicked "${label}"`:'Answered'}
+  if (stored==='answered') return pressedLate(interaction,answered())
+  const prompt=live ?? stored
+  if (interaction.customId.startsWith('action_button:')) {
+    const component=interaction.component
+    const label=prompt?.buttons?.[Number(index)]?.label ?? ('label' in component ? component.label : null)
+    const { roots, btws }=bot.store.getState()
+    const btw=prompt && btws[prompt.sessionId]===threadId ? prompt.sessionId : undefined
+    const sessionId=btw ?? roots[threadId]
+    if (!sessionId || (prompt && prompt.sessionId!==sessionId) || !label || interaction.message.author.id!==bot.discord.user?.id) {
+      return interaction.reply({content:'This button is not attached to its original session.',flags:MessageFlags.Ephemeral})
+    }
+    await interaction.deferUpdate()
+    const taken=await takeChoice(bot,{kind:'buttons',sessionId,id,label})
+    if(!taken.chosen) return pressedLate(interaction,answered())
+    const result=await send(bot,{threadId,...(btw && {sessionId:btw}),prompt:`User clicked: ${label}`,user:[interaction.user.id]},{shownIn:interaction.message.id,clicked:true,buttons:id})
+    if(result instanceof Error){
+      saveAction(bot,key,prompt)
+      return interaction.followUp({content:result.message,flags:MessageFlags.Ephemeral})
+    }
+    if(!live || threadId!==interaction.channelId) await interaction.message.edit({content:`-# clicked "${label}"`,components:[],allowedMentions:{parse:[]}}).catch(()=>undefined)
+    return
+  }
+  if (!prompt) return pressedLate(interaction, 'Closed: the agent no longer waits for files')
   if (!prompt.buttons) {
     const files = new FileUploadBuilder().setCustomId('files').setMinValues(1).setMaxValues(prompt.maxFiles ?? 5).setRequired(true)
     const modal = new ModalBuilder()
@@ -202,16 +305,38 @@ async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
       .addLabelComponents(new LabelBuilder().setLabel('Files').setFileUploadComponent(files))
     return interaction.showModal(modal)
   }
-  await interaction.deferUpdate()
-  const item = prompt.buttons[Number(index)]
-  if (!item) return
-  bot.eventLoop.dispatch(interaction.channelId, { type: 'kimaki.agent-ui-dismiss', id, result: `clicked "${item.label}"` })
-  // The dismissed buttons show the click.
-  const result = await send(bot, { threadId: interaction.channelId, prompt: `User clicked: ${item.label}`, user: [interaction.user.id] }, { shownIn: interaction.message.id })
-  if (result instanceof Error) await interaction.followUp({ content: result.message, flags: MessageFlags.Ephemeral })
 }
+
+export function claimButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, { sessionId, id, label }: { sessionId: string; id: string; label: string }): { chosen: boolean; label: string; copies?: string[] } {
+  const threadId = bot.store.getState().sessionThreads[sessionId]
+  if (!threadId) return { chosen: true, label }
+  const key = `buttons:${threadId}:${id}`
+  if (action(bot, key) === 'answered') return { chosen: false, label: action<string>(bot, `${key}:label`) ?? label }
+  const shown = bot.store.getState().threads[threadId]?.agentUi ?? []
+  const asked = actionsWith<AgentPrompt | string>(bot, `buttons:${threadId}:`).flatMap(({ value }) => (value && typeof value === 'object' && value.buttons ? [value] : []))
+  const open = sameQuestion(shown, id).filter((copy) => copy !== id)
+  for (const copy of new Set([id, ...sameQuestion(shown, id), ...sameQuestion(asked, id)])) {
+    saveAction(bot, `buttons:${threadId}:${copy}`, 'answered')
+    saveAction(bot, `buttons:${threadId}:${copy}:label`, label)
+    if (shown.some((prompt) => prompt.id === copy)) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id: copy, result: `clicked "${label}"` })
+  }
+  return { chosen: true, label, copies: open }
+}
+
+choiceKind('buttons', (bot, { sessionId, id, label }) => {
+  const { copies = [], ...claim } = claimButtons(bot, { sessionId: sessionId ?? '', id, label })
+  for (const copy of copies) fanOutToPeers(bot, 'choice.claim', { kind: 'buttons', sessionId, id: copy, label })
+  return claim
+})
 
 export const agentUiRoutes: InteractionRoutes = {
   buttons: { 'action_button:': clickAgentButton, 'file_upload_btn:': clickAgentButton },
-  modals: { 'file_upload_modal:': (bot, interaction) => bot.features.agentUi.submitUpload(interaction) },
+  modals: { 'file_upload_modal:': (bot, interaction) => bot.features.agentUi.submitUpload(bot, interaction) },
 }
+
+choiceKind('upload', (bot, { id, sessionId, label, paths }) => {
+  const chosen = !paths || bot.features.agentUi.finishUpload(id, paths)
+  const threadId = sessionId && bot.store.getState().sessionThreads[sessionId]
+  if (threadId) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id })
+  return { chosen, label }
+})
