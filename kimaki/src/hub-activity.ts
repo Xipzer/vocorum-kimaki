@@ -1,6 +1,6 @@
 import type { Bot } from './bot.ts'
 import { ALIVE_MOST, hubJson, hubSender, transient } from './hub-sender.ts'
-import { backgroundCount } from './thread-background.ts'
+import { backgroundCount, backgroundEnd } from './thread-background.ts'
 
 const ENDS_MS = 10 * 60_000
 
@@ -23,7 +23,7 @@ export function activityProducer(bot:Bot, hello:()=>void) {
       const workers = Object.values(v.children).some(child=>child.running)
       const waiting = !!(Object.keys(v.forms).length || Object.keys(v.permissions).length)
       const background = tellsBackground ? backgroundCount(v) : 0
-      return running || workers || waiting || background ? [{id,running,workers,waiting,...(v.turn && {startedAt:v.turn.startedAt}),...(background && {background})}] : []
+      return running || workers || waiting || background ? [{id,running,workers,waiting,...(v.turn && {startedAt:v.turn.startedAt}),...(background && {background,...backgroundEnd(v)})}] : []
     })
     const ended = Object.entries(bot.store.getState().threads).flatMap(([id,v])=>
       v.ended && !v.turn && Date.now()-v.ended.at<ENDS_MS ? [{id,how:v.ended.how,at:v.ended.at}] : [])

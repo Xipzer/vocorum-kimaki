@@ -2,17 +2,21 @@ import type { Plugin } from '@opencode/plugin'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
+import { SESSION_MARK } from '../edition.ts'
+
 function threadAddress(session: { parentID?: string | null; metadata?: { readonly [key: string]: unknown } } | null) {
-  const m = session?.metadata?.['kimaki']
+  const m = session?.metadata?.[SESSION_MARK]
   if (session?.parentID || !m || typeof m !== 'object' || Array.isArray(m)) return null
   const { threadId, channelId, dataDir, lockPort } = Object.fromEntries(Object.entries(m)) as Record<string, unknown>
   if (typeof threadId !== 'string' || !threadId || typeof channelId !== 'string' || !channelId || channelId === threadId || typeof dataDir !== 'string' || !path.isAbsolute(dataDir) || typeof lockPort !== 'number' || !Number.isInteger(lockPort) || lockPort < 1 || lockPort > 65535) return null
   return { dataDir, lockPort }
 }
 
+export const WORKSPACE_TOOL = 'kimaki_workspace'
+
 export async function registerWorkspace(ctx: Plugin.Context) {
   await ctx.tool.transform((editor) => editor.add({
-    name: 'kimaki_workspace', options: { codemode: false },
+    name: WORKSPACE_TOOL, options: { codemode: false },
     description: [
       'Put a page or a document beside this thread for the person to open in the Vocorum Workspace.',
       'op put publishes `file` under a stable `id` (1-32 of a-z 0-9 -): a new file under the same id is its next version, and an unchanged file is not sent again.',

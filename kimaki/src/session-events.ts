@@ -11,6 +11,7 @@
 //   kimaki session read <sessionId|threadId>     print the messages from OpenCode
 //   kimaki session sync                          write <dataDir>/transcripts/<sessionId>.md for rg
 
+import { SESSION_MARK } from './edition.ts'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -205,13 +206,13 @@ export function finalAnswer(messages: readonly Message[]): string | null {
 
 // Users the bot added to the session's thread (marker `followers`, sessions.ts): they see it in their sidebar.
 export function threadFollowers(metadata: SessionMetadata | undefined): string[] {
-  const followers: unknown = Object(metadata?.['kimaki'])['followers']
+  const followers: unknown = Object(metadata?.[SESSION_MARK] ?? metadata?.['kimaki'])['followers']
   return Array.isArray(followers) ? followers.filter((id): id is string => typeof id === 'string') : []
 }
 
 // The session's thread and its followers. Who of them still reads it is checked just in time (`threadReaders` in coordinator.ts).
 export function followedThread(metadata: SessionMetadata | undefined): { threadId: string; followers: string[] } | null {
-  const threadId: unknown = Object(metadata?.['kimaki'])['threadId']
+  const threadId: unknown = Object(metadata?.[SESSION_MARK] ?? metadata?.['kimaki'])['threadId']
   const followers = threadFollowers(metadata)
   return typeof threadId === 'string' && followers.length > 0 ? { threadId, followers } : null
 }

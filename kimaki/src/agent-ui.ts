@@ -12,7 +12,8 @@ import { send } from './prompt.ts'
 import { sameQuestion, shellCallShown, type AgentButton, type AgentPrompt, type ThreadView } from './thread-reducer.ts'
 import { action, actionsWith, saveAction, closeJournal } from './delivery-store.ts'
 import { pressedLate } from './late-press.ts'
-import { choiceKind, takeChoice, type Claim } from './mirror-choice.ts'
+import { choiceKind } from './choice-kinds.ts'
+import { takeChoice, type Claim } from './mirror-choice.ts'
 import { askPeers, fanOutToPeers } from './mirror.ts'
 
 export function parseButton(value: string): ConfigError | AgentButton {

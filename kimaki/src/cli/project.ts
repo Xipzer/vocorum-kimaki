@@ -12,18 +12,19 @@ import { action, DATA_DIR_HELP, dataDirOrDefault, fail, openCliDb, printJson } f
 const WORKTREE_TIMEOUT_MS = 25 * 60_000
 
 // SQLite and Discord helpers load lazily: see the note in shared.ts.
-async function addProject({ db, dataDir, guild, directory, machine }: { db: KimakiDb; dataDir: string; guild: string | undefined; directory: string; machine: string }) {
-  const [{ readSavedCredentials, restApiUrl }, { addProjectChannel, countUserProjects, createApi, resolveGuildId }] = await Promise.all([import('../credentials.ts'), import('../project.ts')])
+async function addProject({ db, dataDir, guild, directory, machine }: { db: KimakiDb; dataDir: string; guild: string | undefined; directory: string; machine: string | undefined }) {
+  const [{ readSavedCredentials, restApiUrl }, { addProjectChannel, countUserProjects, createApi, defaultMachineName, resolveGuildId }] = await Promise.all([import('../credentials.ts'), import('../project.ts')])
   const credentials = await readSavedCredentials({ db })
   if (credentials instanceof Error) return credentials
   if (!credentials) return new Error('No saved bot credentials. Start kimaki once to onboard.')
   const guildId = await resolveGuildId({ db, guildId: guild })
   if (guildId instanceof Error) return guildId
   const api = createApi({ token: credentials.token, restUrl: restApiUrl(credentials) })
-  const added = await addProjectChannel({ api, db, guildId, directory, machine })
+  const status = await callBot({ dataDir, route: 'status', input: {} })
+  const running = status instanceof Error ? null : status.data.machine
+  const added = await addProjectChannel({ api, db, guildId, directory, machine: machine ?? running ?? defaultMachineName() })
   if (added instanceof Error || !added.created) return added
   // Agents run this while the bot runs: follow the bot's --no-analytics.
-  const status = await callBot({ dataDir, route: 'status', input: {} })
   const botAnalytics = status instanceof Error ? null : status.data.analytics
   const analytics = createAnalytics({ dataDir, botMode: credentials.mode, enabled: botAnalytics !== false })
   const projects = await countUserProjects({ db, dataDir })
@@ -49,16 +50,15 @@ export function registerProjectCommands(cli: Goke) {
   cli.command('project add [directory]', 'Create a channel for a directory (default: current directory)')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('-g, --guild <guildId>', 'Server (default: the one with Kimaki channels)')
-    .option('--machine-name <name>', 'Machine name of a new category and of a channel name suffix (default: hostname)')
+    .option('--machine-name <name>', 'Machine name of a new category and of a channel name suffix (default: that of the running bot, else the hostname)')
     .action(async (directory, options) => {
-      const { defaultMachineName } = await import('../project.ts')
       const opened = await openCliDb(options.dataDir)
       const result = await addProject({
         db: opened.db,
         dataDir: dataDirOrDefault(options.dataDir),
         guild: options.guild,
         directory: path.resolve(directory ?? process.cwd()),
-        machine: options.machineName ?? defaultMachineName(),
+        machine: options.machineName,
       })
       opened.close()
       if (result instanceof Error) fail(result)

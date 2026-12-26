@@ -26,6 +26,8 @@ import type { WorkspaceItems } from './workspace-items.ts'
 import type { QueueMerge } from './queue-merge.ts'
 import type { Askers } from './askers.ts'
 import type { ThreadQuestions } from './thread-questions.ts'
+import type { LentModels } from './lent-models.ts'
+import type { WayBack } from './way-back.ts'
 import type { Asks } from './asks.ts'
 import type { Jobs } from './jobs.ts'
 import type { SiteRelay } from './workspace-relay.ts'
@@ -42,6 +44,7 @@ import type { ScheduledRun } from './system-prompt.ts'
 import type { TranscriptionBaseUrls } from './voice.ts'
 import type { RealtimeBaseUrls, VoiceCalls } from './voice-call.ts'
 import type { MachineStatus } from './machine-status.ts'
+import { SESSION_MARK } from './edition.ts'
 
 const logger = createLogger('BOT')
 
@@ -74,6 +77,8 @@ export type BotFeatures = {
   siteRelay: SiteRelay
   remoteWaits: RemoteWaits
   threadQuestions: ThreadQuestions
+  wayBack: WayBack
+  lent: LentModels
   machineStatus: MachineStatus
   queues: HubQueues
   live: HubLive
@@ -209,8 +214,8 @@ export async function textChannel(bot: Bot, channelId: string): Promise<DiscordE
   return channel
 }
 
-// metadata.kimaki of a session: what the plugin and the agent's `kimaki` calls read.
 export type SessionMarker = {
+  own: boolean
   // Every stored field; kept when the bot rewrites the marker.
   fields: { readonly [key: string]: JsonValue }
   dataDir: string | null
@@ -228,7 +233,8 @@ function jsonObject(value: JsonValue | undefined): { readonly [key: string]: Jso
 }
 
 export function readMarker(metadata: SessionMetadata | undefined): SessionMarker | null {
-  const fields = jsonObject(metadata?.['kimaki'])
+  const ownFields = jsonObject(metadata?.[SESSION_MARK])
+  const fields = ownFields ?? jsonObject(metadata?.['kimaki'])
   if (!fields) return null
   const { dataDir, lockPort, parentSessionId } = fields
   const task = jsonObject(fields['task'])
@@ -236,6 +242,7 @@ export function readMarker(metadata: SessionMetadata | undefined): SessionMarker
   const cronExpr = task?.['cronExpr']
   const timezone = task?.['timezone']
   return {
+    own: ownFields !== null,
     fields,
     dataDir: typeof dataDir === 'string' ? dataDir : null,
     lockPort: typeof lockPort === 'number' ? lockPort : null,
@@ -245,6 +252,12 @@ export function readMarker(metadata: SessionMetadata | undefined): SessionMarker
       : null,
     followers: threadFollowers(metadata),
   }
+}
+
+export function withMarker(bot: Pick<Bot, 'dataDir'>, metadata: SessionMetadata | undefined, fields: SessionMarker['fields']) {
+  const { kimaki, ...rest } = metadata ?? {}
+  const theirs = kimaki !== undefined && jsonObject(kimaki)?.['dataDir'] !== bot.dataDir
+  return { ...rest, ...(theirs && { kimaki }), [SESSION_MARK]: fields }
 }
 
 // The marker fields that point the agent's `kimaki` calls at this bot.

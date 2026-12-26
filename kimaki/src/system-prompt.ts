@@ -5,6 +5,7 @@
 import dedent from 'string-dedent'
 import { z } from 'zod'
 
+import { DEBUG_SKILL } from './builtin-skills.ts'
 import { REPORT_BUGS } from './edition.ts'
 import { POINTED_HEAD } from './plugin/pointed.ts'
 import { RepliedSchema, repliedLine } from './replied.ts'
@@ -131,7 +132,7 @@ export function baseInstructions({
     ['kimaki-debugging', dedent`
       ## debugging kimaki issues
 
-      When sessions do not respond, the bot shows errors, or you need the Kimaki or OpenCode logs, load the \`kimaki-debug\` skill (logs, profiling, \`kimaki login\` for provider credentials) and read the logs before guessing. Do not restart the bot unless the user explicitly asks. ${REPORT_BUGS}
+      When sessions do not respond, the bot shows errors, or you need the Kimaki or OpenCode logs, load the \`${DEBUG_SKILL}\` skill (logs, profiling, \`kimaki login\` for provider credentials) and read the logs before guessing. Do not restart the bot unless the user explicitly asks. ${REPORT_BUGS}
     `],
     [null, dedent`
       ## uploading files to discord
@@ -183,8 +184,8 @@ export function baseInstructions({
     ['session-sleep', dedent`
       ## sleeping the session
 
-      Use \`kimaki sleep\` to pause this session for hours or days, then continue when the time is reached. The wake is stored in SQLite and survives bot restarts.
-      Pass either \`--duration\` (\`30s\`, \`2h\`, \`1d\`) or \`--until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`), and optionally \`--reason 'text'\`.
+      Use \`kimaki sleep\` to pause this session for hours or days and go on then. The wake survives bot restarts.
+      Pass either \`--duration\` (\`30s\`, \`2h\`, \`1d\`) or \`--until\` (UTC ISO ending with \`Z\`, example \`2026-08-20T09:00:00Z\`), and optionally \`--reason 'text'\`: a few words the person reads, your notes go in a file.
       Run \`kimaki sleep\` as the last command of the turn, before your final text. Do not run more commands after it.
       A new user message cancels the sleep. If you still need to wake later after answering, run \`kimaki sleep\` again with \`--until\` set to the original UTC time.
       The command output is not a wake. After it succeeds, write your full answer if this turn has not given it yet, then one short line that you are waiting, then stop. Do not continue the wait reason and do not pretend time has passed.
@@ -464,7 +465,7 @@ export function baseInstructions({
 
       ### discord links to sessions
 
-      When the user points at a thread (a link, \`<#id>\`, a number, or its name as in "go talk to the login page thread"), read it before you answer. Ask its agent only when the chat does not hold the answer, or the user says so: "go talk to him" says so. A \`${POINTED_HEAD}\` note beside his message says which thread it is. For a name without a link run \`kimaki thread find '<the name>'\`: if one fits, go on; if several do, ask which one.
+      When the user points at a thread (a link, \`<#id>\`, a number, or its name as in "go talk to the login page thread"), read it before you answer. Ask its agent only when the chat does not hold the answer, or the user says so: "go talk to him" says so. A \`${POINTED_HEAD}\` note beside his message says which thread it is. Without a link run \`kimaki thread find '<the name, or what was done there>'\`: if one fits, go on; if several do, ask which one.
 
       When the user asks you to find a session, always show the Discord thread as a clickable link, not just the raw session ID or thread ID: \`https://discord.com/channels/<guild_id>/<thread_id>\`. Use the current guild ID unless the search result is from a different guild. \`kimaki session url <id>\` prints the link.
 

@@ -14,6 +14,7 @@ import * as orm from 'drizzle-orm'
 import { Duration, Option, Schema } from 'effect'
 import { z } from 'zod'
 
+import { notByAgents } from './lent-list.ts'
 import { parseButton } from './agent-ui.ts'
 import { claimHere } from './mirror-choice.ts'
 import { fetchConversation, isCoordinatorChannel, modelFlags, oc, parseModel, projectOf, type Bot, type ModelChoice } from './bot.ts'
@@ -28,7 +29,7 @@ import { callBot, RESTART_EXIT_CODE } from './lock-server.ts'
 import { abort, cancelQueuedPrompt, clearQueue, interrupt, send, shell, upload } from './prompt.ts'
 import { createTask, deleteTask, editTask, runTaskNow } from './scheduler.ts'
 import * as schema from './schema.ts'
-import { hubTakesQuestions, mayWrite } from './thread-questions.ts'
+import { hubTakesQuestions, mayWrite, shownThere } from './thread-questions.ts'
 import { findThreads, pointedNote, readThread } from './thread-reading.ts'
 import { fanOutToPeers, followPeerPrompt, mirrorChannel, sendToPeers, tellPeers } from './mirror.ts'
 import { createLogger } from './logger.ts'
@@ -49,6 +50,7 @@ import { hubAsksForSecrets, secretAccess, SECRET_NAME, staleSecretNames, useSecr
 import { applyCopySettings, knownCopies, parseCopySettings, readCopySettings, sendCopies } from './discord-copy.ts'
 import { apostrophes } from './apostrophes.ts'
 import { ASK_STATES, isPrivate } from './asks.ts'
+import { forget } from './thread-gone.ts'
 import { JOB_ID, type RunReply } from './jobs.ts'
 import { rememberSecret } from './secret-mask.ts'
 import { itemInput } from './workspace-items.ts'
@@ -199,7 +201,7 @@ function savedModel(input: { model?: string; variant?: string }): ConfigError | 
   const flags = modelFlags(input)
   if (flags instanceof Error) return flags
   if (!flags.model) return new ConfigError({ reason: 'Use provider/model' })
-  return { ...flags.model, variant: flags.variant }
+  return notByAgents(flags.model) ?? { ...flags.model, variant: flags.variant }
 }
 
 const invalidChannelValue = 'Invalid channel action or value'
@@ -408,9 +410,10 @@ export const lockRoutes = {
     },
   }),
   'send.may': route({
-    input: z.strictObject({ from: text('from'), to: text('to') }),
+    input: z.strictObject({ from: text('from'), to: text('to'), itself: z.boolean().optional() }),
     run: async (bot, input) => { const no = await mayWrite(bot, input); return { no: no?.message ?? null } },
   }),
+  'send.shown': route({ input: z.strictObject({ from: text('from'), to: text('to') }), run: async (bot, input) => ({ shown: await shownThere(bot, input) }) }),
   'thread.chat': route({
     input: z.object({ id: text('id').regex(/^\d{17,20}$/, { error: 'id must be a thread ID' }), sessionId: text('sessionId').optional(), from: text('from').optional(), message: z.string().regex(/^\d{17,20}$/, { error: '--message takes the ID of a message' }).optional(), before: z.string().regex(/^\d{17,20}$/, { error: '--before takes the ID of a message' }).optional(), limit: z.number().int().min(0).max(100).optional(), forwarded: z.boolean().optional(), timeoutMs: z.number().optional() }),
     run: (bot, input) => readThread(bot, input),
@@ -455,6 +458,7 @@ export const lockRoutes = {
         pid: process.pid,
         uptimeSec: Math.round(process.uptime()),
         dataDir: bot.dataDir,
+        machine: bot.machine,
         mode: bot.token.includes(':') ? 'gateway' as const : 'self_hosted' as const,
         analytics: bot.analytics.enabled,
         opencode: { connected: bot.opencode.connected, url: endpoint?.url ?? null, version: endpoint?.version ?? null },
@@ -745,6 +749,7 @@ export const lockRoutes = {
       return { jobs: bot.features.jobs.list(sessionId).map(({ id, label, value, max, unit, detail, state, updatedAt, threadId: thread }) => ({ id, label, value, max, unit, detail, state, updatedAt, threadId: thread })) }
     },
   }),
+  'session.forget': route({ input: z.object({ sessionIds: z.array(text('sessionId')).max(500) }), run: (bot, { sessionIds }) => forget(bot, sessionIds) }),
   'ask.arrive': route({
     input: z.object({ sessionId: text('sessionId'), text: z.string(), metadata: z.record(z.string(), z.unknown()) }),
     run: async (bot, { sessionId, text: said, metadata }) => {

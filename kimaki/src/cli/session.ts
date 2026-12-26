@@ -104,7 +104,14 @@ export function registerSessionQueryCommands(cli: Goke) {
         return
       }
       const sessionIds: string[] = []
-      for (const id of ids) sessionIds.push((await resolveTarget(id, options.dataDir)).sessionId)
+      for (const id of ids) {
+        const found = await findTarget(id, options.dataDir)
+        if (found.sessionId !== null) { sessionIds.push(found.sessionId); continue }
+        const there = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'thread.chat', input: { id: found.threadId, sessionId: process.env['OPENCODE_SESSION_ID'] || undefined, limit: 1 } }).catch(() => null)
+        if (!there || there instanceof Error) fail(found.missing)
+        process.stdout.write(`=== ${id} runs elsewhere, so it cannot be waited for here. An answer to what you asked there comes as a message by itself: end your turn ===\n`)
+      }
+      if (sessionIds.length === 0) return
       const client = await readClient()
       const done = await waitAndPrintSessions({
         client,

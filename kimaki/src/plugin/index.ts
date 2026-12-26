@@ -11,25 +11,31 @@ import { fileEditTool, recordToolEdits } from '../file-edit-log.ts'
 import { askNotes } from './asks.ts'
 import { createReminders, registerWarmup } from './coordinator.ts'
 import { createStoredMetadata } from './message-metadata.ts'
+import { registerLent } from './lent.ts'
 import { pointedNotes } from './pointed.ts'
 import { NOTES_KEY, readNotes, untoldNotes } from './prompt-notes.ts'
+import { gitTrace } from './git-trace.ts'
 import { prefixCommand } from './shell-prefix.ts'
-import { registerWorkspace } from './workspace.ts'
+import { registerWorkspace, WORKSPACE_TOOL } from './workspace.ts'
 import { turnContext, localTimestamp } from '../system-prompt.ts'
+import { PLUGIN_NAME, SESSION_MARK } from '../edition.ts'
 
 const exec = promisify(execFile)
 
 const decodeSkill = Schema.decodeUnknownSync(Skill.Info)
+
+const TAKES = 'Only with background: true. How long it will run, such as 40s, 8m or 2h: the user sees a clock. Only for work with a length of its own (a test run, a build, a copy, a training), and when you can compare it with an earlier run, a count or a size. Leave it out for anything that waits for an event, a turn, a queue, a person or another agent. A wrong time is worse than none.'
 
 const BRANCH_PREFIX = '[current git branch is '
 // Prompt metadata key: when OpenCode admitted the prompt (epoch ms).
 const SENT_KEY = 'sentAt'
 
 export default Plugin.define({
-  id: 'kimaki',
+  id: PLUGIN_NAME,
   async setup(ctx) {
-    autostartBot()
+    if (PLUGIN_NAME === 'kimaki') autostartBot()
     await registerWorkspace(ctx)
+    await registerLent(ctx)
     // Skills are per location, not per session, so OpenCode lists them in every
     // session, TUI included. Descriptions say they are for Kimaki sessions only;
     // the bot denies disabled ones per session (--disable-skills). A failed read
@@ -44,12 +50,12 @@ export default Plugin.define({
     }
     async function marker(sessionID: string) {
       const session = await ctx.session.get({ sessionID }).catch(() => null)
-      const value: unknown = session?.metadata?.['kimaki']
+      const value: unknown = session?.metadata?.[SESSION_MARK]
       if (!value || typeof value !== 'object' || Array.isArray(value)) return null
       const current = new Map(Object.entries(value))
       if (!session?.parentID) return current
       const parent = await ctx.session.get({ sessionID: session.parentID }).catch(() => null)
-      const parentMarker = parent?.metadata?.['kimaki']
+      const parentMarker = parent?.metadata?.[SESSION_MARK]
       if (parentMarker && typeof parentMarker === 'object' && !Array.isArray(parentMarker) && parentMarker['threadId'] === current.get('threadId')) return marker(session.parentID)
       return current
     }
@@ -91,7 +97,10 @@ export default Plugin.define({
       // The only prompt change for every session, TUI included. The ID never
       // changes in a session, so the cached prompt prefix stays stable.
       event.system.push({ type: 'text', text: `OpenCode session ID: ${event.sessionID}` })
-      if (!(await marker(event.sessionID))) return
+      if (!(await marker(event.sessionID))) {
+        delete event.tools[WORKSPACE_TOOL]
+        return
+      }
       // Same tools on every request of a session, so the cached prompt prefix stays stable.
       if (event.tools['question'] && (await isKimakiSubagent(event.sessionID))) delete event.tools['question']
       const prompts: Array<{ message: SessionContext['messages'][number]; metadata: Readonly<Record<string, unknown>> | undefined }> = []
@@ -119,6 +128,7 @@ export default Plugin.define({
         shell: {
           description: { type: 'string', description: 'Short 5-10 word summary of what this command does, shown in Discord' },
           hasSideEffect: { type: 'boolean', description: 'True if Discord should show this command so the user is aware it runs. False hides it' },
+          takes: { type: 'string', description: TAKES },
         },
         // Discord shows one line per execute call; the tool calls inside the script get none.
         execute: { description: { type: 'string', description: 'Short 5-10 word summary of what this script does, shown in Discord' } },
@@ -150,7 +160,7 @@ export default Plugin.define({
       if (typeof dataDir !== 'string' || typeof lockPort !== 'number') return
       if (!('command' in event.input) || typeof event.input.command !== 'string') return
       const bin = path.join(dataDir, 'bin')
-      const env = { KIMAKI_DATA_DIR: dataDir, KIMAKI_LOCK_PORT: String(lockPort), KIMAKI_TOOL_CALL: `${event.messageID}:${event.id}` }
+      const env = { KIMAKI_DATA_DIR: dataDir, KIMAKI_LOCK_PORT: String(lockPort), KIMAKI_TOOL_CALL: `${event.messageID}:${event.id}`, ...gitTrace(dataDir) }
       const command = event.input.command
       const prefixed = prefixCommand(command, { bin, env })
       event.input.command = prefixed

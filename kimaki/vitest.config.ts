@@ -13,10 +13,12 @@ import { defineConfig } from 'vitest/config'
 
 const workers = Number(process.env['KIMAKI_TEST_WORKERS']) || Number(process.env['VITEST_MAX_WORKERS']) || Math.max(2, Math.floor(os.availableParallelism() / 4))
 
+const patience = Number(process.env['KIMAKI_TEST_PATIENCE']) || 1
+
 export default defineConfig({
   test: {
-    testTimeout: 30_000,
-    hookTimeout: 60_000,
+    testTimeout: 30_000 * patience,
+    hookTimeout: 60_000 * patience,
     env: {
       KIMAKI_VITEST: '1',
       OPENAI_API_KEY: '',

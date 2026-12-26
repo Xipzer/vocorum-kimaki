@@ -28,6 +28,7 @@ import type { IntegrationInfo } from '@opencode/client'
 import { oc, type Bot } from '../bot.ts'
 import { ConfigError, DbError } from '../errors.ts'
 import { button, buttonRow, paginate, SELECT_PAGE_SIZE, selectedPage, selectRow } from '../format-parts.ts'
+import { watchSignIn, whoAnswers } from '../signed-in.ts'
 import { replyError, resolveTarget, type InteractionRoutes } from '../interaction-context.ts'
 import { handleTranscriptionKeyModal, TRANSCRIPTION_KEY_MODAL, transcriptionKeyModal } from '../voice.ts'
 
@@ -111,8 +112,8 @@ async function finishOAuth(bot: Bot, { request, code }: { request: { integration
   return new ConfigError({ reason: 'Login still pending. Check it again in a moment.' })
 }
 
-function statusText({ provider, status }: { provider: string; status: { status: string; message?: string } }) {
-  if (status.status === 'complete') return `${provider} OAuth connected. Use /model to select a model.`
+async function statusText(bot: Bot, { provider, channelId, directory, status }: { provider: IntegrationInfo; channelId: string; directory: string; status: { status: string; message?: string } }) {
+  if (status.status === 'complete') return `Signed in to ${provider.name}. ${await whoAnswers(bot, { channelId, directory, provider })}`
   if (status.status === 'failed') return status.message ?? 'Login failed'
   return 'Login expired. Run /login again.'
 }
@@ -308,6 +309,7 @@ async function accounts(bot: Bot, directory: string) {
 
 // The login wizard: provider select ─▶ method select ─▶ key modal or OAuth buttons. One per bot.
 export function createLoginRoutes(): InteractionRoutes {
+  const told = new Set<string>()
   const wizards = new Map<string, LoginWizard>()
 
   function remember(wizard: LoginWizard) {
@@ -413,6 +415,11 @@ export function createLoginRoutes(): InteractionRoutes {
       // TODO: read `result.data.paste` directly once @opencode/client is past 2.0.29, whose types lack it.
       const paste = !code && 'paste' in result.data && result.data.paste === true
       const pasteHint = '-# If the browser is on another device, its last page fails to load. Copy that page URL and press Paste redirect URL.'
+      void watchSignIn(bot, {
+        request: { integrationID: provider.id, attemptID: result.data.attemptID, location: { directory: wizard.directory } },
+        open: () => !told.has(result.data.attemptID),
+        say: async (status) => interaction.editReply({ content: await statusText(bot, { provider, channelId: interaction.channelId, directory: wizard.directory, status }), components: [] }),
+      })
       return interaction.editReply({
         content: [result.data.url, result.data.instructions, ...(paste ? [pasteHint] : [])].join('\n'),
         components: [
@@ -453,7 +460,7 @@ export function createLoginRoutes(): InteractionRoutes {
     const result = await connectKey(bot, { provider: provider.id, key: interaction.fields.getTextInputValue('key'), directory: wizard.directory })
     if (result instanceof Error) return replyError(interaction, result)
     wizards.delete(id)
-    await interaction.editReply({ content: `Connected ${provider.name}. Use /model to select a model.` })
+    await interaction.editReply({ content: `Connected ${provider.name}. ${await whoAnswers(bot, { channelId: interaction.channelId ?? '', directory: wizard.directory, provider })}` })
   }
 
   async function codeModal(bot: Bot, interaction: ModalSubmitInteraction) {
@@ -467,7 +474,7 @@ export function createLoginRoutes(): InteractionRoutes {
     const result = await finishOAuth(bot, { request, code })
     if (result instanceof Error) return replyError(interaction, result)
     wizards.delete(id)
-    return interaction.editReply({ content: statusText({ provider: provider.name, status: result }) })
+    return interaction.editReply({ content: await statusText(bot, { provider, channelId: interaction.channelId ?? '', directory: wizard.directory, status: result }) })
   }
 
   // The OAuth attempt of a button, or null after an error reply.
@@ -506,6 +513,7 @@ export function createLoginRoutes(): InteractionRoutes {
     const result = await oc(bot, 'integration.oauth.cancel', (client) => client.integration.oauth.cancel(found.request))
     if (result instanceof Error) return replyError(interaction, result)
     wizards.delete(found.id)
+    told.add(found.request.attemptID)
     return interaction.editReply({ content: 'Login cancelled', components: [] })
   }
 
@@ -520,7 +528,8 @@ export function createLoginRoutes(): InteractionRoutes {
       return interaction.followUp({ content: 'Login still pending. Finish authorization, then check again.', flags: MessageFlags.Ephemeral })
     }
     wizards.delete(found.id)
-    return interaction.editReply({ content: statusText({ provider: found.provider.name, status }), components: [] })
+    told.add(found.request.attemptID)
+    return interaction.editReply({ content: await statusText(bot, { provider: found.provider, channelId: interaction.channelId, directory: found.request.location.directory, status }), components: [] })
   }
 
   return {

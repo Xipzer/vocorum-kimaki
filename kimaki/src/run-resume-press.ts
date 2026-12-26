@@ -11,7 +11,7 @@ import { RUN_RESUME_PREFIX, resumeNote, settledMessage, type Failure, type Resum
 
 const logger = createLogger('RESUME')
 
-const LOGIN_STEPS = 'Log in again: run `/login` in this server, or `kimaki login <provider>` in a terminal on the machine that runs this session. Then press Resume on the failure line.'
+const LOGIN_STEPS = 'Log in again: run `/login` in this server, or `kimaki login <provider>` in a terminal on the machine that runs this session. The run goes on by itself once the login works.'
 
 const NO_RUN = new Set(['idle', 'agent-switched', 'model-switched', 'location-switched', 'system'])
 
@@ -28,6 +28,8 @@ async function fromLine(bot: Bot, { sessionId, attempt, cause, content }: { sess
   return { attempt, cause: 'network', text, message: text.replace(/^-# ✗ /, ''), model: null }
 }
 
+export const resumeChoice = (sessionId: string, attempt: string) => ({ kind: 'resume', id: JSON.stringify([sessionId, attempt]), sessionId, label: 'Resumed' })
+
 async function press(bot: Bot, interaction: ButtonInteraction | StringSelectMenuInteraction) {
   const [attempt = '', cause = '', ...rest] = interaction.customId.slice(RUN_RESUME_PREFIX.length).split(':')
   const sessionId = bot.store.getState().roots[interaction.channelId]
@@ -36,7 +38,7 @@ async function press(bot: Bot, interaction: ButtonInteraction | StringSelectMenu
     return interaction.reply({ content: LOGIN_STEPS, flags: MessageFlags.Ephemeral }).catch(() => undefined)
   }
   await interaction.deferUpdate().catch(() => undefined)
-  const choice = { kind: 'resume', id: JSON.stringify([sessionId, attempt]), sessionId, label: 'Resumed' }
+  const choice = resumeChoice(sessionId, attempt)
   const { chosen, done } = holdReceipt(bot, choice)
   if (done) return interaction.editReply({ content: `${interaction.message.content}\n${asSubtext('A newer run started')}`, components: [] }).catch(() => undefined)
   if (!chosen) return

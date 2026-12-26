@@ -5,6 +5,7 @@
 //
 // Any new input in the thread cancels the sleep (prompt.ts dispatch).
 
+import { closedCode } from './apostrophes.ts'
 import crypto from 'node:crypto'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -16,7 +17,8 @@ import { parseDuration } from './duration.ts'
 import { ConfigError, DbError } from './errors.ts'
 import { asSubtext } from './format-parts.ts'
 import { createLogger } from './logger.ts'
-import { choiceKind, type Claim } from './mirror-choice.ts'
+import { choiceKind } from './choice-kinds.ts'
+import type { Claim } from './mirror-choice.ts'
 import { askPeers } from './mirror.ts'
 import { prompt } from './prompt.ts'
 import * as schema from './schema.ts'
@@ -58,6 +60,16 @@ export function parseWakeAt({ duration, until, now }: { duration?: string; until
 
 function utcLabel(time: number): string {
   return `${new Date(time).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+}
+
+const REASON_CHARS = 100
+
+export function shortReason(reason: string | null): string {
+  const line = (reason ?? '').trim().split('\n')[0]!.trim()
+  const chars = Array.from(line)
+  if (chars.length <= REASON_CHARS) return closedCode(line)
+  const cut = chars.slice(0, REASON_CHARS - 1).join('')
+  return closedCode(`${(/^(.{50,})\s/su.exec(cut)?.[1] ?? cut).replace(/[\s,;:.]+$/, '')}…`)
 }
 
 // What the agent reads after `kimaki sleep` (the V1 kimaki_sleep tool result).
@@ -212,7 +224,8 @@ async function wake(bot: Bot, row: SleepRow): Promise<Error | void> {
   const wakeAt = row.wake_at.getTime()
   const reason = row.reason?.trim() || null
   const time = bot.clock.now()
-  const echo = asSubtext(`Woke after sleeping until ${utcLabel(wakeAt)}${reason ? `. Reason: ${reason}` : ''}`)
+  const short = shortReason(reason)
+  const echo = asSubtext(`Woke at <t:${Math.floor(wakeAt / 1000)}:t>${short ? `: ${short}` : ''}`)
   const text = dedent`
     Woke after sleeping until ${utcLabel(wakeAt)}.${reason ? `\nReason: ${reason}` : ''}
     Continue the work you were waiting for.

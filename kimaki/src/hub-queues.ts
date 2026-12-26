@@ -5,6 +5,7 @@ import type { V2Event } from '@opencode/client'
 
 import { isCoordinatorChannel, rootSession, type Bot } from './bot.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
+import { LENT_FEATURE } from './lent-models.ts'
 import { createLogger } from './logger.ts'
 import { cancelQueuedPrompt } from './prompt.ts'
 import { changeQueue, resubmission } from './queue-plan.ts'
@@ -52,7 +53,7 @@ const clip = (s: string, n: number) => {
 export const SLEEP_REASON_MAX = 300
 export function sleepOf(row: Record<string, unknown>): Sleep {
   const until = Date.parse(String(row['wake_at']))
-  return Number.isFinite(until) ? { until, reason: clip(row['reason'] ? String(row['reason']) : '', SLEEP_REASON_MAX) } : null
+  return Number.isFinite(until) ? { until, reason: clip(row['reason'] ? String(row['reason']).trim().split('\n')[0]!.trim() : '', SLEEP_REASON_MAX) } : null
 }
 
 function bounded<K, V>(map: Map<K, V>, key: K, value: V) {
@@ -231,7 +232,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     const node = await nodeForHello()
     const chats = await channelChats()
     if (!chats) return false
-    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...extraFeatures()] , ...(node && { node }), chats })
+    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...extraFeatures()] , ...(node && { node }), chats })
     if (!response || transient(response.status)) return false
     if (!response.ok) {
       if (response.status !== 404) return false
@@ -251,6 +252,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     bot!.features.jobs.setHub(features.has('jobs'), features.has('job-cancel'), features.has('job-cancel-hook'))
     hubSaidSecretAsks(bot!, features.has(SECRET_ASK_FEATURE))
     bot!.features.threadQuestions.hubSaid(bot!, features.has(QUESTIONS_FEATURE), features.has(MAY_FEATURE))
+    if (features.has(LENT_FEATURE)) void bot!.features.lent.look(bot!)
     void syncCopies(bot!)
     await readSleeps()
     hubSender(bot!).submit('queues', { send: sweep })
@@ -311,6 +313,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
   }
 
   function observe(event: V2Event) {
+    if (event.type === 'server.connected') bot?.features.lent.handAgain(bot)
     if (event.type === 'server.connected') return void recheck().catch((error: Error) => logger.warn('queue recheck after a reconnect', error))
     if (event.type !== 'session.inbox.delivered' && event.type !== 'session.inbox.cancelled' && event.type !== 'session.inbox.delivery.changed') return
     if (event.type === 'session.inbox.delivery.changed' && event.data.delivery !== 'steer') return

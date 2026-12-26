@@ -1,6 +1,7 @@
 // `send`, `routine ...` and `sleep`: start, schedule and wake sessions through
 // the running bot. scheduler.ts is bot code: only `routine list` loads it, lazily.
 
+import { isSessionNotFoundError } from '@opencode/client'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -35,6 +36,7 @@ export function registerSendCommand(cli: Goke) {
     .option('--permission <rule>', wrapJsonSchema<string[]>({ type: 'array', items: { type: 'string' }, description: 'Repeatable: tool[:pattern]:allow|deny|ask' }))
     .option('--notify-only', 'Post a notification thread without a model turn')
     .option('--fyi', 'To a thread: news that needs no answer. It starts no run there and is read with the next one (fork)')
+    .option('--answer', 'Nothing to add any more: a question to a thread always brings its answer back (fork)')
     .option('--interrupt', 'From an agent to a busy thread: stop its run now instead of waiting for it (the default for agents)')
     .option('--wait [seconds]', 'Wait until idle or input is needed (at most this many seconds, default 1 day), then print the session')
     .option('--send-at <when>', 'Schedule: UTC ISO date ending in Z, or cron expression (UTC)')
@@ -95,11 +97,17 @@ export function registerSendCommand(cli: Goke) {
       process.stdout.write(`${JSON.stringify(result.data)}\n`)
       if (wait === undefined) return
       const data = result.data
-      if (data && typeof data === 'object' && 'waiting' in data) fail(new Error('Nothing to --wait for yet: the message waits for its machine'))
-      if (!data || typeof data !== 'object' || !('sessionId' in data) || typeof data.sessionId !== 'string') fail(new Error('--wait requires an AI session, not --notify-only'))
+      if (data && typeof data === 'object' && 'waiting' in data) return
+      const client = await readClient()
+      const to = data && typeof data === 'object' && 'sessionId' in data && typeof data.sessionId === 'string' ? data.sessionId : null
+      if (!options.notifyOnly && (to === null || (await client.session.get({ sessionID: to }).then(() => false, isSessionNotFoundError)))) {
+        if (!data || typeof data !== 'object' || !('note' in data)) process.stdout.write('It is sent. --wait cannot follow a thread of another computer: end your turn, and read that thread later.\n')
+        return
+      }
+      if (to === null) fail(new Error('--wait requires an AI session, not --notify-only'))
       await waitAndPrintSessions({
-        client: await readClient(),
-        sessionIds: [data.sessionId],
+        client,
+        sessionIds: [to],
         dataDir: options.dataDir,
         signal: AbortSignal.timeout(wait * 1000),
         timeout: `${wait}s`,
@@ -243,7 +251,7 @@ export function registerScheduleCommands(cli: Goke) {
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('--duration <duration>', 'Relative wait, e.g. 30m, 2h, 1d')
     .option('--until <date>', 'UTC ISO date ending in Z')
-    .option('--reason <text>', 'Shown in Discord and in the wake message')
+    .option('--reason <text>', 'A few words the person reads at the wake; notes for yourself belong in a file')
     .option('-s, --session <id>', SESSION_HELP)
     .action(async (options) => {
       // The bot parses --duration/--until with its own clock (scheduler.ts parseWakeAt).

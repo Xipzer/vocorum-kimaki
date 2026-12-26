@@ -27,6 +27,7 @@ import {
 import * as errore from 'errore'
 import * as orm from 'drizzle-orm'
 
+import { notByAgents } from './lent-list.ts'
 import { modelFlags, oc, projectOf, threadOfSession, type Bot } from './bot.ts'
 import { markRoutineThread } from './hub-threads.ts'
 import type { KimakiDb } from './db.ts'
@@ -36,6 +37,7 @@ import { createLogger } from './logger.ts'
 import type { SendInput } from './lock-routes.ts'
 import { namedModel } from './commands/preference-commands.ts'
 import { send } from './prompt.ts'
+import { PRE_RUN_HEAD } from './queue.ts'
 import { mayWrite } from './thread-questions.ts'
 import { liveProject, projectAt } from './sessions.ts'
 import * as schema from './schema.ts'
@@ -200,6 +202,8 @@ export function encodeTaskPayload({ send, preRun, allowConcurrency, username, in
 function routineModel(flags: { model?: string; variant?: string }) {
   const parsed = modelFlags(flags)
   if (parsed instanceof Error) return parsed
+  const lent = notByAgents(parsed.model)
+  if (lent) return lent
   return { model: parsed.model ? `${parsed.model.providerID}/${parsed.model.id}` : undefined, variant: parsed.variant ?? undefined }
 }
 
@@ -335,7 +339,7 @@ async function preRun({ row, job, signal }: { row: TaskRow; job: TaskJob; signal
   }
   const output = result.stdout.trim()
   logger.log(`routine ${row.id} pre-run passed`)
-  return { prompt: output ? `${prompt}\n\n## Pre-run command output\n\n${output}` : prompt }
+  return { prompt: output ? `${prompt}${PRE_RUN_HEAD}${output}` : prompt }
 }
 
 async function execute(bot: Bot, row: TaskRow, signal: AbortSignal): Promise<Error | RunOutcome | 'stopped'> {

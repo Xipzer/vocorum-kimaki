@@ -143,7 +143,10 @@ export function replayPeerMedia(message: Pick<Extract<SessionMessageInfo, { type
   return fields.mirror && copyOnReceipt(fields.mirror) ? { type: 'send' as const, text: fields.echo ?? '', echo: true, mirror: fields.mirror } : null
 }
 
+export const PRE_RUN_HEAD = '\n\n## Pre-run command output\n\n'
+
 function echoLine({ username, text }: { username: string | null; text: string }): string {
+  if (username?.startsWith('routine #')) text = text.split(PRE_RUN_HEAD)[0]!
   // Block markdown only renders at the start of a line, so it goes below the prefix.
   const separator = BLOCK_MARKDOWN_START.test(text) ? '\n' : ' '
   return `» **${username ?? 'queued'}:**${separator}${text}`

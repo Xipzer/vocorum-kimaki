@@ -2,7 +2,7 @@ import { ChannelType } from 'discord.js'
 import * as orm from 'drizzle-orm'
 
 import { mask } from './board-mask.ts'
-import type { Bot } from './bot.ts'
+import { oc, type Bot } from './bot.ts'
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError } from './errors.ts'
 import { createLogger } from './logger.ts'
@@ -150,6 +150,12 @@ export function createAsks({ db }: { db: KimakiDb }) {
       }
     },
 
+    again: (sessionId: string) => inTurn('tell the asks again', async () => {
+      const open = await db.select().from(asks).where(orm.and(of(sessionId), orm.notInArray(asks.state, [...CLOSED, 'queued']))).orderBy(asks.n)
+      told.set(sessionId, new Map(open.map((ask) => [ask.n, standing(ask)])))
+      return asksNote(open.map((ask) => (ask.state === 'reading' ? { ...ask, state: 'open' } : ask)), null)
+    }),
+
     changed: (source: string, text: string | null) => watched('follow a changed message', async () => {
       if (text === null) return db.update(asks).set({ words: null, note: null, state: 'withdrawn', updated_at: new Date() }).where(orm.eq(asks.source, source))
       const words = stripQueueSuffix(text.trim()).text
@@ -180,6 +186,17 @@ export function createAsks({ db }: { db: KimakiDb }) {
       return (await move(orm.and(of(sessionId), orm.eq(asks.n, n)), state, note && ask.words !== null ? kept(note) : null).returning())[0]!
     }),
   }
+}
+
+export function asksAfterCompaction(bot: Bot, event: ThreadEvent) {
+  if (event.type !== 'session.compaction.ended') return
+  const sessionID = event.data.sessionID, threadId = bot.store.getState().sessionThreads[sessionID]
+  if (!threadId || !bot.store.getState().threads[threadId]?.turn) return
+  void (async () => {
+    const note = await bot.features.asks.again(sessionID)
+    const told = note && !(note instanceof Error) ? await oc(bot, 'session.synthetic', (client) => client.session.synthetic({ sessionID, text: note, description: 'What is still open', metadata: { source: 'asks' }, resume: false })) : note
+    if (told instanceof Error) logger.warn(`session ${sessionID} was not told what is open`, told)
+  })()
 }
 
 export type Asks = ReturnType<typeof createAsks>

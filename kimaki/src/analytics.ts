@@ -19,7 +19,6 @@
 
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import { createRequire } from 'node:module'
 import path from 'node:path'
 import { flush, initStrada, track } from '@strada.sh/sdk'
 import * as errore from 'errore'
@@ -28,6 +27,7 @@ import { ANALYTICS } from './edition.ts'
 import { ConfigError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import type { V2Event } from './opencode-server.ts'
+import { ownVersion } from './version.ts'
 
 const logger = createLogger('ANALYTICS')
 
@@ -182,11 +182,6 @@ function readInstallId(dataDir: string): ConfigError | string {
   return id
 }
 
-function kimakiVersion(): string {
-  const pkg = createRequire(import.meta.url)('../package.json') as { version: string }
-  return pkg.version
-}
-
 export function createAnalytics({
   dataDir,
   botMode,
@@ -213,7 +208,7 @@ export function createAnalytics({
     token: process.env['KIMAKI_STRADA_TOKEN'] || DEFAULT_TOKEN,
     service: 'kimaki-cli',
     environment: process.env['KIMAKI_STRADA_ENVIRONMENT'] || process.env['NODE_ENV'] || 'production',
-    version: kimakiVersion(),
+    version: ownVersion(),
     userId: installId,
     enabled: true,
     // The bot handles its own crashes; the SDK must never exit the process.

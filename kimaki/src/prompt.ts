@@ -16,6 +16,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { notByAgents } from './lent-list.ts'
 import { reservedBoardFile } from './board-document.ts'
 import crypto from 'node:crypto'
 import { Events, MessageFlags, type Message } from 'discord.js'
@@ -75,7 +76,7 @@ import {
   switchModel,
   withVariant,
 } from './sessions.ts'
-import { cancelSleep } from './sleeps.ts'
+import { cancelSleep, plannedWake } from './sleeps.ts'
 import type { ScheduledRun } from './system-prompt.ts'
 import { attachmentsBlock, stripTurnContext, type PromptAttachment, type TurnContext } from './system-prompt.ts'
 import { isBusy, runningWork, sessionTree, type UploadFile } from './thread-reducer.ts'
@@ -567,6 +568,7 @@ export async function dispatch(
     model,
     parentSessionId,
     btw,
+    sleepsOn = false,
   }: {
     conversation: Conversation
     route: Route
@@ -581,6 +583,7 @@ export async function dispatch(
     parentSessionId?: string
     // The input continues this btw session (a Discord reply to one of its messages), not the root.
     btw?: string
+    sleepsOn?: boolean
   },
 ) {
   // askBtw, forkWithPrompt and startSession log their own input.
@@ -594,7 +597,7 @@ export async function dispatch(
   if (bound instanceof Error) return bound
   await recordPromptLinks(bot, { sessionId: bound, text: routeText(route), senderSessionId: sender?.sessionId })
   // New input for the root supersedes its pending `kimaki sleep`. A btw or a fork runs beside it.
-  if (!btw && route.kind !== 'btw' && route.kind !== 'fork') await cancelSleep(bot, bound)
+  if (!btw && !sleepsOn && route.kind !== 'btw' && route.kind !== 'fork') await cancelSleep(bot, bound)
   const found = await conversationProject(bot, conversation)
   const replaced = !btw && found instanceof Error && isSessionGone(found) ? await replaceGoneSession(bot, { conversation, sessionId: bound, route, author }) : null
   if (replaced instanceof Error) return replaced
@@ -728,6 +731,8 @@ export async function redo(bot: Bot, { threadId }: { threadId: string }) {
 
 // --- `kimaki send` and remote sends.
 
+const LONG_MESSAGE = 1_000
+
 // The target channel belongs to another machine: post an envelope there and
 // wait for that machine's bot to answer with the result (remote-send.ts).
 async function remoteSend(bot: Bot, input: SendInput) {
@@ -766,6 +771,7 @@ async function remoteSend(bot: Bot, input: SendInput) {
       if (result && !(result instanceof Error) && input.senderSessionId) {
         void linkRemote(bot, { sessionId: input.senderSessionId, remote: { sessionId: result.sessionId, threadId: result.threadId } })
       }
+      if (result && !(result instanceof Error) && input.threadId) void message.delete().catch((error: Error) => logger.warn('remove the receipt of a remote send', error))
       if (result) finish(result)
     }
     const timer = setTimeout(() => void (async () => finish((posted && (await waits(posted, false))) || noAnswerError()))(), REMOTE_TIMEOUT_MS)
@@ -808,7 +814,7 @@ export function layDown(bot: Bot, { sessionId, text, from, sender, echo }: { ses
 export async function send(
   bot: Bot,
   input: SendInput,
-  { localOnly = false, task, shownIn, messageId: given, clicked, buttons, username, person = false }: { localOnly?: boolean; task?: ScheduledRun; shownIn?: string; messageId?: string; clicked?: boolean; buttons?: string; username?: string; person?: boolean } = {},
+  { localOnly = false, task, shownIn, messageId: given, clicked, buttons, username, person = false, back = false }: { localOnly?: boolean; task?: ScheduledRun; shownIn?: string; messageId?: string; clicked?: boolean; buttons?: string; username?: string; person?: boolean; back?: boolean } = {},
 ) {
   const reserved = reservedBoardFile(input.files)
   if (reserved) return reserved
@@ -850,6 +856,8 @@ export async function send(
 
   const flags = modelFlags(input)
   if (flags instanceof Error) return flags
+  const lent = kind === 'agent' || kind === 'routine' ? notByAgents(flags.model) : null
+  if (lent) return lent
   const levelled = async <T>(choose: (variant: string | null) => Promise<T | Error>) => {
     const chosen = await choose(flags.variant)
     if (!(chosen instanceof ConfigError) || !task || !flags.variant) return chosen
@@ -862,17 +870,34 @@ export async function send(
     const btw = input.sessionId && bot.store.getState().btws[input.sessionId] ? input.sessionId : undefined
     const threadId = input.threadId ?? (btw ? bot.store.getState().btws[btw] : threadOfSession(bot, input.sessionId!))
     if (!threadId) return new ConfigError({ reason: 'No local thread for this session. Use --thread on its owning machine.' })
+    const agents = kind === 'agent' && fromThreadId && !btw && 'text' in route && route.kind !== 'btw' && route.kind !== 'fork' ? { from: fromThreadId, to: threadId, text: route.text } : null
+    if (agents && input.senderSessionId && !back) {
+      const held = await bot.features.wayBack.before(bot, { ...agents, sessionId: input.senderSessionId, target: bot.store.getState().roots[threadId] })
+      if (held) return held
+    }
+    const gone = <T extends object>(result: T, here?: { prompt: string; sessionId: string; wake: number | null }) => {
+      const passed = agents && bot.features.wayBack.passed(bot, { ...agents, ...here, quiet: input.fyi === true, waits: input.wait !== undefined && Reflect.get(result, 'sessionId') !== null })
+      if (passed?.answers && here) void handOver(bot, { threadId: agents!.to, after: 0 }).then((handed) => { if (handed instanceof Error) logger.warn(`an answer waits in thread ${agents!.to}`, handed) })
+      const own = Reflect.get(result, 'note'), note = [typeof own === 'string' ? own : passed && passed.asks && 'Its answer comes here as a message by itself: go on, or end your turn.', agents && !back && agents.text.length > LONG_MESSAGE && `${agents.text.length.toLocaleString('en')} characters: next time say what you need, name files and threads instead of retelling them.`].filter(Boolean).join(' ')
+      return input.senderSessionId && note ? { ...result, note } : result
+    }
     const thread = await fetchConversation(bot, threadId)
-    if (thread instanceof Error) return (!localOnly && ((await sendByHub(bot, input)) ?? (await sendOverHub(bot, input, { anywhere: true })))) || thread
-    const no = input.senderSessionId ? await mayWrite(bot, { sessionId: input.senderSessionId, to: thread.id }) : null
+    if (thread instanceof Error) {
+      const sent = localOnly ? null : (await sendByHub(bot, input, back)) ?? (await sendOverHub(bot, input, { anywhere: true }))
+      return !sent ? thread : sent instanceof Error ? sent : gone(sent)
+    }
+    const no = input.senderSessionId ? await mayWrite(bot, { sessionId: input.senderSessionId, to: thread.id, itself: back }) : null
     if (no) return no
     const sessionId = bot.store.getState().roots[thread.id]
     if (!sessionId) {
       const channelId = projectChannelOf(thread)
       const project = channelId ? await projectOf(bot, channelId) : null
       if (project instanceof Error) return project
-      return !project && !localOnly ? (await sendOverHub(bot, input)) ?? remoteSend(bot, input) : new ConfigError({ reason: 'No local session for this thread' })
+      if (project || localOnly) return new ConfigError({ reason: 'No local session for this thread' })
+      const sent = (await sendOverHub(bot, input)) ?? (await remoteSend(bot, input))
+      return sent instanceof Error ? sent : gone(sent)
     }
+    if (agents && (await bot.features.wayBack.known(bot, { ...agents, text: input.prompt, sessionId, fromSession: input.senderSessionId ?? input.sourceSessionId }))) return gone({ threadId, sessionId })
     addMembers(thread, userIds)
     if (thread.isThread() && userIds.length > 0) {
       const followed = await addFollowers(bot, { sessionId, userIds })
@@ -885,7 +910,7 @@ export async function send(
       else if (input.senderSessionId) await linkSessions(bot, { a: target, b: input.senderSessionId, source: 'send' })
       const echo = shownIn ? undefined : `${formatEcho({ username: author.username, text: route.text })}\n-# ${NEWS}`
       const laid = await layDown(bot, { sessionId: target, text: route.text, from: fromThread, sender: input.senderSessionId, echo })
-      return laid instanceof Error ? laid : { threadId, sessionId: target }
+      return laid instanceof Error ? laid : gone({ threadId, sessionId: target })
     }
     // The coordinator keeps its model; /model in its channel changes it. A fork or btw of it is not the coordinator.
     const fork = route.kind === 'btw' || route.kind === 'fork'
@@ -907,10 +932,10 @@ export async function send(
     }
     const echo = shownIn ? undefined : formatEcho({ username: author.username, text: routeText(route) })
     if (source) await linkRemote(bot, { sessionId: target, remote: source })
-    // --model reaches the agent switch too, so an agent with its own model cannot replace it.
-    const result = await dispatch(bot, { conversation: thread, route, author, messageId, files: input.files, echo, sender, parentSessionId: input.parentSessionId, model, btw })
+    const wake = agents && bot.features.wayBack.isQuestion(agents) ? await plannedWake(bot, target) : null
+    const result = await dispatch(bot, { conversation: thread, route, author, messageId, files: input.files, echo, sender, parentSessionId: input.parentSessionId, model, btw, sleepsOn: wake !== null })
     if (result instanceof Error) return result
-    return result ?? { threadId, sessionId: target }
+    return gone(result ?? { threadId, sessionId: target }, { prompt: promptIdForMessage(messageId), sessionId: target, wake })
   }
 
   const row = !input.channelId

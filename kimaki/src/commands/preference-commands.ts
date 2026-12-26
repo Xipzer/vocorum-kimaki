@@ -9,13 +9,14 @@ import {
   type StringSelectMenuInteraction,
 } from 'discord.js'
 
+import { isLent, LENT_NOTE } from '../lent-list.ts'
 import { globalModel, isCoordinatorChannel, oc, parseModel, type Bot, type ModelChoice } from '../bot.ts'
 import { verbosityFromV1, verbosityToV1, type Verbosity } from '../db.ts'
 import { ConfigError, DbError } from '../errors.ts'
 import { button, buttonRow, paginate, selectedPage, selectRow, type UiMessage } from '../format-parts.ts'
 import { replyError, resolveTarget, respondChoices, type InteractionRoutes, type InteractionTarget } from '../interaction-context.ts'
 import * as schema from '../schema.ts'
-import { agentSelection, checkVariant, enabledModels, listedAgents, switchAgent, switchModel } from '../sessions.ts'
+import { agentSelection, checkVariant, defaultModel, enabledModels, listedAgents, switchAgent, switchModel } from '../sessions.ts'
 
 const MODEL_PREFIX = 'model:'
 const MODEL_RESET_PREFIX = 'model_reset:'
@@ -130,15 +131,14 @@ async function current(bot: Bot, target: InteractionTarget) {
   const global = await globalModel(bot)
   if (global instanceof Error) return global
   if (global) return { scope: 'channel' as const, modelScope: 'global' as const, agent, model: global }
-  const fallback = await oc(bot, 'model.default', (client) => client.model.default({ location: { directory: target.directory } }))
+  const fallback = await defaultModel(bot, target.directory)
   if (fallback instanceof Error) return fallback
-  const defaultModel = fallback.data ? { providerID: fallback.data.providerID, id: fallback.data.id, variant: null } : null
-  return { scope: 'channel' as const, modelScope: 'OpenCode default' as const, agent, model: defaultModel }
+  return { scope: 'channel' as const, modelScope: 'OpenCode default' as const, agent, model: fallback && { providerID: fallback.providerID, id: fallback.id, variant: null } }
 }
 
 // The model a new session of the channel starts with, like startSession:
 // channel model, channel agent model, global model, OpenCode default.
-async function channelDefaultModel(bot: Bot, target: InteractionTarget): Promise<Error | ModelChoice | null> {
+export async function channelDefaultModel(bot: Bot, target: Pick<InteractionTarget, 'channelId' | 'directory'> & Partial<InteractionTarget>): Promise<Error | ModelChoice | null> {
   const row = await bot.db.query.channel_directories
     .findFirst({ where: { channel_id: target.channelId }, with: { channel_agent: true, channel_model: true } })
     .catch((cause) => new DbError({ operation: 'read channel preferences', cause }))
@@ -151,9 +151,9 @@ async function channelDefaultModel(bot: Bot, target: InteractionTarget): Promise
   if (selected?.model) return selected.model
   const global = await globalModel(bot)
   if (global instanceof Error || global) return global
-  const fallback = await oc(bot, 'model.default', (client) => client.model.default({ location: { directory: target.directory } }))
+  const fallback = await defaultModel(bot, target.directory)
   if (fallback instanceof Error) return fallback
-  return fallback.data ? { providerID: fallback.data.providerID, id: fallback.data.id, variant: null } : null
+  return fallback ? { providerID: fallback.providerID, id: fallback.id, variant: null } : null
 }
 
 // OpenCode reports a session without a variant as variant "default".
@@ -192,12 +192,12 @@ async function baseModel(bot: Bot, { target, agent }: { target: InteractionTarge
   const [now, models, fallback] = await Promise.all([
     current(bot, target),
     enabledModels(bot, target.directory),
-    oc(bot, 'model.default', (client) => client.model.default({ location: { directory: target.directory } })),
+    defaultModel(bot, target.directory),
   ])
   if (now instanceof Error) return now
   if (models instanceof Error) return models
   if (fallback instanceof Error) return fallback
-  const model = selected?.model ?? now.model ?? (fallback.data ? { providerID: fallback.data.providerID, id: fallback.data.id } : null)
+  const model = selected?.model ?? now.model ?? (fallback ? { providerID: fallback.providerID, id: fallback.id } : null)
   const info = model ? models.find((candidate) => candidate.providerID === model.providerID && candidate.id === model.id) : null
   if (!model || !info) return new ConfigError({ reason: 'No model configured. Use /model to set one first.' })
   return { model, info }
@@ -374,7 +374,7 @@ async function writeModel(
         ? await setGlobalModel(bot, { model })
         : await setChannelModel(bot, { channelId: target.channelId, model })
   if (result instanceof Error) return result
-  const label = `**${providerName}** / **${model.id}**${model.variant ? ` (${model.variant})` : ''}\n\`${modelLabel(model)}\``
+  const label = `**${providerName}** / **${model.id}**${model.variant ? ` (${model.variant})` : ''}\n\`${modelLabel(model)}\`${isLent(model) ? `\n${LENT_NOTE}` : ''}`
   return scope === 'session' && sessionId
     ? `Model set for this session:\n${label}\nApplies from the next step.`
     : scope === 'global'

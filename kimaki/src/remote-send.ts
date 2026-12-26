@@ -26,7 +26,7 @@ export { REMOTE_RESULT_PREFIX, REMOTE_SEND_PREFIX }
 export const REMOTE_PROMPT_FILE = 'kimaki-prompt.md'
 export const REMOTE_TIMEOUT_MS = 20_000
 
-export type RemoteResult = { threadId: string; sessionId: string | null; waiting?: { machine: string; messageId: string; note: string } }
+export type RemoteResult = { threadId: string; sessionId: string | null; note?: string; waiting?: { machine: string; messageId: string; note: string } }
 
 // A PromptFile URI as a local path.
 export function promptFilePath(file: { uri: string }): string {

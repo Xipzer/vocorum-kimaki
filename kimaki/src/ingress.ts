@@ -34,6 +34,7 @@ import {
   MessageFlags,
   MessageType,
   PermissionFlagsBits,
+  Routes,
   type Attachment,
   type ButtonInteraction,
   type Guild,
@@ -56,7 +57,8 @@ import { REMOTE_PROMPT_FILE, REMOTE_RESULT_PREFIX, REMOTE_SEND_PREFIX } from './
 import { echoPayloads, formatEcho } from './queue.ts'
 import { parseTextMessage, type Route } from './routes.ts'
 import { btwOfReply, primaryAgents, startCoordinator, startSession } from './sessions.ts'
-import { isVoiceAttachment, parseVoiceMessage, transcribe, voiceFailureText, voiceMediaType, VoiceNoteIncompleteError, type AttachmentLike } from './voice.ts'
+import { isVoiceAttachment, notePcm, parseVoiceMessage, transcribe, voiceFailureText, voiceMediaType, VoiceNoteIncompleteError, wavOf, type AttachmentLike } from './voice.ts'
+import { MARKS_MS, placeMarks, readVoiceMarks } from './voice-marks.ts'
 import { attachmentName, type VoiceNote } from './voice-note.ts'
 import { createDeliveries, withDelivery, type Capture, type Obligation } from './delivery.ts'
 import { obligationReceipt, type Receipt } from './obligation.ts'
@@ -210,29 +212,53 @@ async function voiceRoute(
   const agents = await primaryAgents(bot, directory)
   if (agents instanceof Error) return agents
   const contentType = voiceMediaType(attachment)
-  const result = await transcribe({
+  const asked = {
     db: bot.db,
     token: bot.token,
     opencodeDbFile: bot.opencodeDbFile,
     baseUrls: bot.transcriptionBaseUrls,
-    audio,
-    mediaType: contentType,
     directory,
     // The ID is what switchAgent and session.create take.
     agents: agents.map((agent) => ({ name: agent.id, description: agent.description ?? '' })),
     inSession,
+  }
+  const result = await transcribe({
+    ...asked,
+    audio,
+    mediaType: contentType,
     onRetry: ({ delayMs, attempt }) => onRetry(`transcription failed, retrying in ${delayMs / 1000}s (attempt ${attempt})`),
   })
   if (result instanceof Error) return result
   logger.log(`voice message ${message.id} -> ${result.route}${result.agent ? ` (${result.agent})` : ''}`)
-  const text = [message.content.trim(), result.transcription].filter(Boolean).join('\n')
+  const heard = await markedWords(bot, { message, note: attachment, text: result.transcription, audio, contentType, hear: (part) => transcribe({ ...asked, audio: part, mediaType: 'audio/wav', only: result.by ?? '' }) })
+  const text = [message.content.trim(), heard].filter(Boolean).join('\n')
   const voiceNote: VoiceNote = {
     transcript: text,
     ...(attachment.duration !== null && Number.isFinite(attachment.duration) && attachment.duration >= 0 && { durationSecs: attachment.duration }),
     attachment: { id: attachment.id, name: attachmentName(attachment.name), contentType },
   }
   if (!bot.hubUrl && bot.peerDataDirs.length) await cacheVoiceSource(bot.dataDir, message.id, attachment.id, audio)
-  return { route: parseVoiceMessage({ ...result, transcription: text }), voiceNote, heard: result.transcription }
+  return { route: parseVoiceMessage({ ...result, transcription: text }), voiceNote, heard }
+}
+
+async function markedWords(bot: Bot, { message, note, text, audio, contentType, hear }: { message: Message; note: Attachment; text: string; audio: Buffer; contentType: string; hear: (part: Buffer) => ReturnType<typeof transcribe> }) {
+  const files = [...message.attachments.values()].filter((file) => file !== note)
+  if (!files.length) return text
+  const late = AbortSignal.timeout(MARKS_MS)
+  const marks = readVoiceMarks(await bot.discord.rest.get(Routes.channelMessage(message.channelId, message.id), { signal: late }).catch(() => null), files.length)
+  if (!marks.length) return text
+  const kind = (n: number) => /^(image|video)\//.exec(files[n - 1]!.contentType ?? '')?.[1]
+  const placed = await placeMarks({
+    text, marks, late,
+    name: (n) => `${{ image: 'picture', video: 'video' }[kind(n) ?? ''] ?? 'file'} ${n}`,
+    pcm: await notePcm(audio, contentType),
+    hear: async (pcm, rate) => {
+      const part = await hear(wavOf(pcm, rate))
+      return part instanceof Error ? null : part.transcription
+    },
+  })
+  logger.log(`voice message ${message.id}: ${marks.length} mark(s) on its files`)
+  return placed
 }
 
 // The one status reply under a voice message. `initial` is the error message whose Retry was clicked.
@@ -320,6 +346,7 @@ async function handleRemoteEnvelope(bot: Bot, { message, channelId, threadId, cu
   const lost = saved instanceof Error ? null : saved.find((file) => file.missing)
   const files = lost ? new AttachmentError({ file: lost.name }) : saved
   const result = input instanceof Error ? input : files instanceof Error ? files : await send(bot, { ...input, files }, { localOnly: true, shownIn: message.id })
+  if (!(result instanceof Error) && Reflect.get(value.options, 'receipt') === false) return result
   const answer = JSON.stringify(result instanceof Error ? { error: result.message } : result)
   await message
     .reply({

@@ -197,6 +197,25 @@ export async function ensureVoiceChannels(bot: Bot, { machine }: { machine: stri
 
 // --- audio
 
+function quietOnceClosed(connection: VoiceConnection) {
+  connection.on('stateChange', (was, now) => {
+    if (!('networking' in now) || ('networking' in was && was.networking === now.networking)) return
+    now.networking.on('stateChange', (before, after) => {
+      if (!('udp' in after) || 'udp' in before) return
+      const { udp } = after
+      const close = udp.destroy.bind(udp)
+      udp.destroy = () => {
+        udp.send = () => {}
+        close()
+      }
+    })
+  })
+}
+
+function hangUp(connection: VoiceConnection) {
+  if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy()
+}
+
 // Sums the 20 ms frames of all speaking users into the one stream the model hears.
 // GPT-Live is full duplex, so everyone is heard at once and can interrupt it.
 function createMixer() {
@@ -574,10 +593,13 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
       return
     }
     const connection = joinVoiceChannel({ guildId: guild.id, channelId, adapterCreator: guild.voiceAdapterCreator, selfDeaf: false, selfMute: false })
-    const ready = await entersState(connection, VoiceConnectionStatus.Ready, 20_000)
+    quietOnceClosed(connection)
+    const closed = new AbortController()
+    connection.once(VoiceConnectionStatus.Destroyed, () => closed.abort())
+    const ready = await entersState(connection, VoiceConnectionStatus.Ready, AbortSignal.any([closed.signal, AbortSignal.timeout(20_000)]))
       .catch((cause) => new VoiceCallError({ operation: 'join', cause }))
     if (ready instanceof Error) {
-      connection.destroy()
+      hangUp(connection)
       logger.error(`voice call`, ready)
       post(bot, { channelId, text: formatError(ready.message) })
       return
@@ -630,7 +652,7 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
       logger.error(`voice call`, live)
       post(bot, { channelId, text: formatError(live.message) })
       speaker.stop()
-      connection.destroy()
+      hangUp(connection)
       return
     }
     const call: Call = {
@@ -682,7 +704,7 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
     for (const child of call.background) killGroup(child)
     await call.live.close()
     call.speaker.stop()
-    if (call.connection.state.status !== VoiceConnectionStatus.Destroyed) call.connection.destroy()
+    hangUp(call.connection)
     logger.info(`voice call ended in ${call.channelId}${reason ? `: ${reason}` : ''}`)
     post(bot, { channelId: call.channelId, text: `-# voice call ended${reason ? `: ${reason}` : ''}` })
   }

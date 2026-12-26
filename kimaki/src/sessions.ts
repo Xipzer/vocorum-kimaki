@@ -30,6 +30,7 @@ import {
   type Conversation,
   type ModelChoice,
   type PromptFile,
+  withMarker,
 } from './bot.ts'
 import { noteWorkerStarted } from './coordinator.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
@@ -45,11 +46,13 @@ import type { VoiceNote } from './voice-note.ts'
 import type { Route } from './routes.ts'
 import * as schema from './schema.ts'
 import { disabledSkillRules } from './builtin-skills.ts'
-import { recordPromptLinks } from './session-links.ts'
+import { isLent } from './lent-list.ts'
+import { recordPromptLinks, withoutSource } from './session-links.ts'
 import { transcriptsDir } from './session-events.ts'
 import { baseInstructions, INSTRUCTION_KEY, type ScheduledRun } from './system-prompt.ts'
 import { createWorktree, isLinkedWorktree, resolveWorkingDirectory } from './worktrees.ts'
 import { JOB_INSTRUCTIONS } from './jobs.ts'
+import { PLUGIN_NAME, SESSION_MARK } from './edition.ts'
 
 const logger = createLogger('SESSIONS')
 
@@ -146,7 +149,7 @@ export async function replaceGoneSession(
       ...(chosen.model && { model: chosen.model }),
       ...(chosen.agent && { agent: chosen.agent }),
       permissions: disabledSkillRules(bot.disabledSkills),
-      metadata: { kimaki: { threadId: conversation.id, channelId, source: 'discord', ...(bot.warmupTimers && { warmup: bot.warmupTimers }), ...cliContext(bot) } },
+      metadata: { [SESSION_MARK]: { threadId: conversation.id, channelId, source: 'discord', ...(bot.warmupTimers && { warmup: bot.warmupTimers }), ...cliContext(bot) } },
     }),
   )
   if (session instanceof Error) return session
@@ -221,6 +224,20 @@ export async function catalogReady(bot: Pick<Bot, 'opencode'>, directory: string
   if (ready instanceof Error) return ready
 }
 
+export async function defaultModel(bot: Pick<Bot, 'opencode'>, directory: string) {
+  const found = await oc(bot, 'model.default', (client) => client.model.default({ location: { directory } }))
+  if (found instanceof Error) return found
+  if (!isLent(found.data)) return found.data ?? null
+  const [models, sessions] = await Promise.all([
+    oc(bot, 'model.list', (client) => client.model.list({ location: { directory } })),
+    oc(bot, 'session.list', (client) => client.session.list({ limit: 100, order: 'desc' })),
+  ])
+  if (models instanceof Error) return models
+  const own = models.data.filter((model) => model.enabled && !isLent(model))
+  const used = sessions instanceof Error ? [] : sessions.data.flatMap(({ model }) => own.filter((one) => one.providerID === model?.providerID && one.id === model.id))
+  return used[0] ?? own[0] ?? null
+}
+
 // Agents a session may switch to (not subagents, not hidden ones). OpenCode lists
 // its default agent (`default_agent`, else build) first: core/src/agent.ts `list`.
 export async function primaryAgents(bot: Pick<Bot, 'opencode'>, directory: string) {
@@ -264,12 +281,18 @@ const modelLists = new WeakMap<object, LocationLists<EnabledModel>>()
 type EnabledModel = Exclude<Awaited<ReturnType<typeof loadEnabledModels>>, Error>[number]
 
 export function enabledModels(bot: Pick<Bot, 'opencode'>, directory: string) {
-  let lists = modelLists.get(bot)
-  if (!lists) modelLists.set(bot, (lists = createLocationLists((dir) => loadEnabledModels(bot, dir), { machineWide: true })))
+  let lists = modelLists.get(bot.opencode)
+  if (!lists) modelLists.set(bot.opencode, (lists = createLocationLists((dir) => loadEnabledModels(bot, dir), { machineWide: true })))
   return lists(directory)
 }
 
 const shownProviders = new WeakMap<object, Map<string, string[]>>()
+
+export function lentChanged(bot: Pick<Bot, 'opencode'>, provider: string | null) {
+  modelLists.delete(bot.opencode)
+  const shown = shownProviders.get(bot.opencode)
+  for (const [directory, providers] of shown ?? []) shown!.set(directory, [...providers.filter((providerID) => !isLent({ providerID })), ...(provider ? [provider] : [])])
+}
 
 async function loadEnabledModels(bot: Pick<Bot, 'opencode'>, directory: string) {
   const location = { directory }
@@ -284,7 +307,8 @@ async function loadEnabledModels(bot: Pick<Bot, 'opencode'>, directory: string) 
   let last: string | null = null
   for (let attempt = 0; attempt < 5 && !(models instanceof Error); attempt++) {
     const now = providersOf(models)
-    if (now.length > 0 && (before ? before.every((id) => now.includes(id)) : now.join() === last)) break
+    const listed = providers, named = listed instanceof Error || now.every((id) => listed.data.some((provider) => provider.id === id))
+    if (now.length > 0 && named && (before ? before.every((id) => now.includes(id)) : now.join() === last)) break
     last = now.join()
     await sleep(300)
     ;[models, providers] = await load()
@@ -320,9 +344,7 @@ async function agentOrDefaultModel(bot: Pick<Bot, 'opencode'>, { directory, agen
   if (agents instanceof Error) return agents
   const selected = agent ? agents.find((candidate) => candidate.id === agent) : agents[0]
   if (selected?.model) return selected.model
-  const fallback = await oc(bot, 'model.default', (client) => client.model.default({ location: { directory } }))
-  if (fallback instanceof Error) return fallback
-  return fallback.data ?? null
+  return defaultModel(bot, directory)
 }
 
 // `model` with thinking level `variant` (`kimaki send --variant`). No model: the one the session's `agent` runs on.
@@ -436,12 +458,6 @@ function waitingForPlugin(conversation: Conversation) {
   void conversation.send({ content: '-# OpenCode is starting. Your message is queued and will run automatically.', allowedMentions: { parse: [] } }).catch((error:Error)=>logger.warn('plugin wait notice',error))
 }
 
-// The bot writes plugins/kimaki/ on start (opencode-server.ts), but
-// OpenCode's watcher picks it up a moment later: wait for it, bounded.
-// Checked on every input, never cached: a reload (a `pnpm build`, an npm
-// upgrade) can leave the plugin failed after it was active, and sessions
-// would silently run without it (no KIMAKI_TOOL_CALL, no turn context).
-// One per bot (bot.features.waitForPlugin).
 export function createPluginWait(bot: Pick<Bot, 'opencode'>): PluginWait {
   return async (directory, waiting) => {
     const location = { directory }
@@ -460,9 +476,9 @@ export function createPluginWait(bot: Pick<Bot, 'opencode'>): PluginWait {
         .catch((cause) => new OpenCodeError({ operation: 'plugin.list', cause }))
       if (plugins instanceof Error) return plugins
       if (bot.opencode.endpoint !== endpoint) continue
-      if (plugins.data.some((plugin) => plugin.id === 'kimaki' && plugin.state.status === 'active')) return
+      if (plugins.data.some((plugin) => plugin.id === PLUGIN_NAME && plugin.state.status === 'active')) return
       // A plugin that fails to load has no ID: find the shim directory by its path.
-      const failed = plugins.data.find((plugin) => plugin.source.type === 'local' && path.basename(plugin.source.path) === 'kimaki')
+      const failed = plugins.data.find((plugin) => plugin.source.type === 'local' && path.basename(plugin.source.path) === PLUGIN_NAME)
       if (failed?.state.status === 'failed') {
         return new ConfigError({reason:'The Kimaki plugin failed to load. Your message did not run. Check the OpenCode log before retrying.'})
       }
@@ -470,16 +486,11 @@ export function createPluginWait(bot: Pick<Bot, 'opencode'>): PluginWait {
       delay = Math.min(2_000,delay * 2)
     }
     return new ConfigError({
-      reason: `Kimaki plugin is not active in OpenCode for ${directory}. Kimaki writes it to <OpenCode config dir>/plugins/kimaki/ on start; check \`opencode plugin list\` and the OpenCode logs`,
+      reason: `Kimaki plugin is not active in OpenCode for ${directory}. Kimaki writes it to <OpenCode config dir>/plugins/${PLUGIN_NAME}/ on start; check \`opencode plugin list\` and the OpenCode logs`,
     })
   }
 }
 
-// The plugin and the agent's `kimaki` calls read metadata.kimaki. Sessions
-// from V1 (imported thread_sessions) have no marker and no instructions
-// entry; sessions of an older bot run point at its old lock port. Checked
-// on each input instead of for every binding at startup (a V1 install has
-// thousands of bindings).
 export async function ensureSessionMarker(
   bot: Bot,
   {
@@ -501,7 +512,7 @@ export async function ensureSessionMarker(
   const info = await oc(bot, `get session ${sessionId}`, (client) => client.session.get({ sessionID: sessionId }))
   if (info instanceof Error) return info
   const marker = readMarker(info.metadata)
-  if (marker && marker.dataDir === bot.dataDir && marker.lockPort === bot.lockPort) return
+  if (marker?.own && marker.dataDir === bot.dataDir && marker.lockPort === bot.lockPort) return
   if (isPeerMarker(bot, marker)) return
   // Instructions first: the marker means "set up", so a failure here is retried on the next input.
   if (!marker) {
@@ -513,7 +524,7 @@ export async function ensureSessionMarker(
   }
   const kimaki = { ...marker?.fields, source: 'discord', ...cliContext(bot), threadId: conversation.id, channelId }
   const updated = await oc(bot, 'session.update', (client) =>
-    client.session.update({ sessionID: sessionId, metadata: { ...info.metadata, kimaki } }),
+    client.session.update({ sessionID: sessionId, metadata: withMarker(bot, info.metadata, kimaki) }),
   )
   if (updated instanceof Error) return updated
 }
@@ -532,9 +543,9 @@ export async function refreshCliContext(bot: Bot) {
     }
     const marker = readMarker(info.metadata)
     if (!marker) continue
-    if (marker.dataDir === bot.dataDir && marker.lockPort === bot.lockPort) continue
+    if (marker.own && marker.dataDir === bot.dataDir && marker.lockPort === bot.lockPort) continue
     if (isPeerMarker(bot, marker)) continue
-    const metadata = { ...info.metadata, kimaki: { ...marker.fields, ...cliContext(bot) } }
+    const metadata = withMarker(bot, info.metadata, { ...marker.fields, ...cliContext(bot) })
     const result = await oc(bot, 'refresh Kimaki CLI context', (client) => client.session.update({ sessionID: sessionId, metadata }))
     if (result instanceof Error) return result
   }
@@ -549,7 +560,7 @@ export async function addFollowers(bot: Bot, { sessionId, userIds }: { sessionId
   if (!marker) return
   const followers = [...new Set([...marker.followers, ...userIds])].filter((id) => id !== bot.discord.user?.id)
   if (followers.length === marker.followers.length) return
-  const metadata = { ...info.metadata, kimaki: { ...marker.fields, followers } }
+  const metadata = withMarker(bot, info.metadata, { ...marker.fields, followers })
   const result = await oc(bot, 'add followers', (client) => client.session.update({ sessionID: sessionId, metadata }))
   if (result instanceof Error) return result
 }
@@ -575,8 +586,11 @@ async function agentAndModel(
   const picked = explicitModel ?? agentModel ?? parseModel(defaults?.channel_model?.model_id, defaults?.channel_model?.variant) ?? selected?.model ?? global
   const choice = variant ? await withVariant(bot, { directory, model: picked, agent: selected?.agent ?? null, variant }) : picked
   if (choice instanceof Error) return choice
-  const model = choice
-    ? { providerID: choice.providerID, id: choice.id, ...(choice.variant && { variant: choice.variant }) }
+  const own = !choice && bot.features.lent.any() ? await agentOrDefaultModel(bot, { directory, agent: selected?.agent ?? null }) : choice
+  if (own instanceof Error) return own
+  if (!own && bot.features.lent.any()) return new ConfigError({ reason: 'Only a model lent by a friend is there, and that one is used only when you choose it. Pick one with /model.' })
+  const model = own
+    ? { providerID: own.providerID, id: own.id, ...('variant' in own && own.variant && { variant: own.variant }) }
     : undefined
   return { model, agent: selected?.agent }
 }
@@ -650,9 +664,10 @@ export async function startSession(
   const text = routeText(route)
   const channelWorktrees = defaults?.channel_worktree ? defaults.channel_worktree.enabled === 1 : bot.autoWorktrees
   const useWorktree = typeof worktree === 'string' || (worktree !== false && channelWorktrees)
-  const textSlug = text.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40).replace(/^-|-$/g, '') || 'session'
+  const words = withoutSource(text)
+  const textSlug = words.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40).replace(/^-|-$/g, '') || 'session'
   const slug = typeof worktree === 'string' && worktree ? worktree : `${textSlug}-${crypto.randomBytes(4).toString('hex')}`
-  const threadName = explicitName ?? (useWorktree ? slug : text.replace(/\s+/g, ' ').slice(0, 80) || 'Kimaki session')
+  const threadName = explicitName ?? (useWorktree ? slug : words.replace(/\s+/g, ' ').slice(0, 80) || 'Kimaki session')
   const followers = [...new Set([author.id, ...members])].filter((id) => id !== bot.discord.user?.id)
 
   // The thread shows in Discord while the checkout, plugin, agent and model are resolved.
@@ -714,7 +729,7 @@ export async function startSession(
       ...(model && { model }),
       ...(agent && { agent }),
       permissions: [...disabledSkillRules(bot.disabledSkills), ...(permissions ?? [])],
-      metadata: { kimaki },
+      metadata: { [SESSION_MARK]: kimaki },
     }),
   )
   if (session instanceof Error) return session
@@ -803,7 +818,7 @@ export async function startCoordinator(
       ...(chosen.model && { model: chosen.model }),
       ...(chosen.agent && { agent: chosen.agent }),
       permissions: disabledSkillRules(bot.disabledSkills),
-      metadata: { kimaki: { threadId: channel.id, channelId: channel.id, source: 'discord', ...(bot.warmupTimers && { warmup: bot.warmupTimers }), ...cliContext(bot) } },
+      metadata: { [SESSION_MARK]: { threadId: channel.id, channelId: channel.id, source: 'discord', ...(bot.warmupTimers && { warmup: bot.warmupTimers }), ...cliContext(bot) } },
     }),
   )
   if (session instanceof Error) return session
@@ -896,7 +911,7 @@ async function adoptSession(
     const missing = disabledSkillRules(bot.disabledSkills).filter((skill) => !rules.some((rule) => rule.action === skill.action && rule.resource === skill.resource))
     const permissions = [...missing, ...rules]
     const marked = await oc(bot, 'session.update', (client) =>
-      client.session.update({ sessionID: sessionId, metadata: { ...session.metadata, kimaki }, permissions }),
+      client.session.update({ sessionID: sessionId, metadata: withMarker(bot, session.metadata, kimaki), permissions }),
     )
     if (marked instanceof Error) return marked
     const instructions = await putInstructions(bot, {
@@ -1211,7 +1226,7 @@ export async function forkWithPrompt(
   }
   const fromCoordinator = !source.isThread()
   // A fork of a btw must not keep its `btw` marker field: the new marker replaces the copied one.
-  const marked = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: forked.id, title: thread.name, metadata: { kimaki } }))
+  const marked = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: forked.id, title: thread.name, metadata: { [SESSION_MARK]: kimaki } }))
   if (marked instanceof Error) return marked
   // A fork of a thread keeps its copied instructions (prompt cache); a fork of a coordinator gets thread
   // ones. The plugin makes it a worker (plugin/coordinator.ts).
@@ -1332,7 +1347,7 @@ export async function askBtw(
       ...(parentSessionId && { parentSessionId }),
     }
     const title = `btw: ${text.replace(/\s+/g, ' ')}`.slice(0, 100)
-    const marked = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: forked.id, title, metadata: { ...forked.metadata, kimaki } }))
+    const marked = await oc(bot, 'session.update', (client) => client.session.update({ sessionID: forked.id, title, metadata: withMarker(bot, forked.metadata, kimaki) }))
     if (marked instanceof Error) return marked
     const inserted = await bot.db
       .insert(schema.btw_sessions)

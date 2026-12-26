@@ -35,3 +35,28 @@ export function apostrophes(text: string): string {
   }
   return parts.map(({ code, lines }) => (code ? lines.join('\n') : paragraph(lines.join('\n')))).join('\n')
 }
+
+export function closedCode(text: string): string {
+  if (!/[`~]/.test(text)) return text
+  let fence = '', open = 0
+  const lines = text.split('\n')
+  for (const [index, line] of lines.entries()) {
+    const mark = line.match(/^\s*(?:> ?)*(`{3,}|~{3,})/)?.[1]
+    if (!fence && mark && !line.slice(line.indexOf(mark) + mark.length).includes('`')) fence = mark
+    else if (fence && mark && mark[0] === fence[0] && mark.length >= fence.length && line.trim().endsWith(mark)) [fence, open] = ['', index + 1]
+    else if (!fence && !line.trim()) open = index + 1
+  }
+  if (fence) return `${text}\n${fence}`
+  if (open === lines.length) return text
+  const last = lines.slice(open).join('\n')
+  let out = ''
+  for (let at = 0; at < last.length; ) {
+    const run = /^`+/.exec(last.slice(at))?.[0]
+    if (!run) { out += last[at++]; continue }
+    const close = last.slice(at + run.length).search(new RegExp(`(?<!\`)${run}(?!\`)`))
+    const end = close < 0 ? at + run.length : at + close + 2 * run.length
+    out += close < 0 ? run.replaceAll('`', '\\`') : last.slice(at, end)
+    at = end
+  }
+  return [...lines.slice(0, open), out].join('\n')
+}

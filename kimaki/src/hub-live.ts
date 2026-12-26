@@ -30,7 +30,7 @@ function titleOf(input: Record<string, unknown> | undefined): string | undefined
 }
 
 export function liveTools(tools: Iterable<Tool>): Array<Omit<Tool, 'called'>> {
-  return [...tools].filter((tool) => tool.called).map(({ called: _called, ...tool }) => tool)
+  return [...tools].filter((tool) => tool.called && tool.status === 'running').map(({ called: _called, ...tool }) => tool)
 }
 
 function progressOf(metadata: Record<string, unknown> | undefined): string | undefined {

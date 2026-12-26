@@ -11,6 +11,7 @@ import { createLogger } from './logger.ts'
 import { agentsCommand } from './plugin/shell-prefix.ts'
 import { maskSecrets } from './secret-mask.ts'
 import { nameOfCommand } from './shell-name.ts'
+import { jobOf, lastEnd } from './shell-time.ts'
 import type { ThreadView } from './thread-reducer.ts'
 import { STEP_FILE } from './workspace-steps.ts'
 
@@ -22,15 +23,15 @@ const LINE_CHARS = 200
 const TITLE_CHARS = 140
 const COMMAND_CHARS = 2_000
 const STEPS_SHOWN = 20
-const JOB = /\bkimaki job (?:run|set)\b[\s\S]*?\s--id(?:=|\s+)(["']?)([\w.:-]{1,64})\1/
 
-type Item = { id: string; kind: 'shell' | 'task'; title: string; startedAt: number; line?: string; lineAt?: number; job?: string }
+type Item = { id: string; kind: 'shell' | 'task'; title: string; startedAt: number; line?: string; lineAt?: number; endsAt?: number; job?: string }
 type Opened = { id: string; command?: string; text: string }
 type Ask = { thread: string; now: number; open: string | null; stop: string | null }
 
-type Going = Pick<ThreadView, 'shells' | 'children'>
+type Going = Pick<ThreadView, 'shells' | 'shellTimes' | 'children'>
 const tasksOf = (view: Going) => Object.entries(view.children).filter(([, child]) => child.running && child.background)
 export const backgroundCount = (view: Going) => Object.keys(view.shells ?? {}).length + tasksOf(view).length
+export const backgroundEnd = (view: Going) => lastEnd(view.shells ?? {}, view.shellTimes)
 
 const safe = (text: string) => maskSecrets(mask(text))
 const oneLine = (text: string, most: number) => {
@@ -110,9 +111,9 @@ async function told(bot: Bot, { thread, now, open, stop }: Ask): Promise<{ items
         const command = safe(agentsCommand(shell.command))
         if (open === shell.id) opened = { id: shell.id, command: command.slice(0, COMMAND_CHARS), text: tail?.text.slice(-OPENED_CHARS) ?? '' }
         const line = oneLine(tail?.text.split('\n').findLast((one) => /[\p{L}\p{N}]/u.test(one)) ?? '', LINE_CHARS)
-        const job = JOB.exec(shell.command)?.[2]
+        const job = jobOf(shell.command), endsAt = view.shellTimes?.[shell.id]?.at
         const name = view.shells[shell.id] || steps.nameOf(thread, shell.metadata['callID'])
-        return { id: shell.id, kind: 'shell', title: oneLine(safe(name || nameOfCommand(command)), TITLE_CHARS), startedAt: shell.time.started - ahead, ...(line && { line }), ...(tail && { lineAt: tail.at - ahead }), ...(job && { job }) }
+        return { id: shell.id, kind: 'shell', title: oneLine(safe(name || nameOfCommand(command)), TITLE_CHARS), startedAt: shell.time.started - ahead, ...(line && { line }), ...(tail && { lineAt: tail.at - ahead }), ...(endsAt && { endsAt: endsAt - ahead }), ...(job && { job }) }
       }),
       ...tasks.map(async ([id, child]): Promise<Item> => {
         const session = await oc(bot, 'session.get', (client) => client.session.get({ sessionID: id }))

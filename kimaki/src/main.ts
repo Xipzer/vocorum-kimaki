@@ -28,6 +28,7 @@ import { adoptPeerSession, mirrorPrompt, syncPeerChannels, watchHubStatus, watch
 import { watchDiscordMessages } from './discord-follow.ts'
 import { addPresenceIntent, dropPresenceIntent, watchPresences } from './discord-presence.ts'
 import type { ThreadEvent } from './thread-reducer.ts'
+import { createLoginResume, type LoginResume } from './login-resume.ts'
 import { createLogger } from './logger.ts'
 import { createCoordinatorNotes } from './coordinator.ts'
 import { installPluginShim, watchOpencode, type OpencodeEndpoint } from './opencode-server.ts'
@@ -50,12 +51,16 @@ import { heldForTurns } from './briefing-turns.ts'
 import { createWorkspaceItems } from './workspace-items.ts'
 import { createQueueMerge } from './queue-merge.ts'
 import { createAskers } from './askers.ts'
-import { createAsks } from './asks.ts'
+import { asksAfterCompaction, createAsks } from './asks.ts'
+import { createCommits } from './commits.ts'
+import { startThreadGone } from './thread-gone.ts'
 import { createJobs } from './jobs.ts'
 import { createSiteRelay } from './workspace-relay.ts'
 import { createRemoteWaits } from './remote-wait.ts'
 import { createThreadQuestions } from './thread-questions.ts'
 import { answerAsks } from './hub-asks.ts'
+import { createLentModels } from './lent-models.ts'
+import { createWayBack } from './way-back.ts'
 import { answerThreadBackground } from './thread-background.ts'
 import { answerThreadSteps } from './thread-steps.ts'
 import { createMachineStatus } from './machine-status.ts'
@@ -275,14 +280,18 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const asks = createAsks({ db })
   const askers = createAskers({ db })
   let catalogChanged = () => {}
+  let loginResume: LoginResume | null = null
   let compacted: (event: ThreadEvent) => void = () => {}
   const threadQuestions = createThreadQuestions()
+  const wayBack = createWayBack()
+  const lent = createLentModels()
   const eventLoop = createEventLoop({
     store, db, discord, effects, recorder, analytics: options.analytics, onRunEnded, onTranscriptDue,
     home: options.home ?? null,
-    observe: (view, event) => { asks.observe(view, event); askers.observe(view, event); threadQuestions.observe(view, event); compacted(event) },
+    observe: (view, event) => { asks.observe(view, event); askers.observe(view, event); threadQuestions.observe(view, event); wayBack.observe(view, event); compacted(event) },
     waitedBefore: queueLines.threads,
     catalogChanged: () => catalogChanged(),
+    loginChanged: () => loginResume?.changed(),
     adopt: async (sessionId, held) => {
       await mirror.ready
       return mirror.adopt ? mirror.adopt(sessionId, held) : null
@@ -339,10 +348,12 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     hubGateway: privateGateway,
     outbox,
     mentions,
-    features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, coordinatorNotes, ingress, boards, items: createWorkspaceItems(), queueMerge: createQueueMerge(), jobs: createJobs(), asks, askers, siteRelay: createSiteRelay(), remoteWaits: createRemoteWaits(), threadQuestions, machineStatus: createMachineStatus(), queues: createHubQueues({ hubUrl: privateGateway }), live: createHubLive({ hubUrl: privateGateway }) },
+    features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, coordinatorNotes, ingress, boards, items: createWorkspaceItems(), queueMerge: createQueueMerge(), jobs: createJobs(), asks, askers, siteRelay: createSiteRelay(), remoteWaits: createRemoteWaits(), threadQuestions, wayBack, lent, machineStatus: createMachineStatus(), queues: createHubQueues({ hubUrl: privateGateway }), live: createHubLive({ hubUrl: privateGateway }) },
   }
   catalogChanged = () => void firstPlan(bot)
-  compacted = (event) => linksAfterCompaction(bot, event)
+  loginResume = createLoginResume(bot)
+  cleanup.defer(() => loginResume?.stop())
+  compacted = (event) => { linksAfterCompaction(bot, event); asksAfterCompaction(bot, event) }
   if (bot.peerDataDirs.length > 0) mirror.adopt = (sessionId, held) => adoptPeerSession(bot, { sessionId, held })
   const scheduler = createScheduler({
     bot,
@@ -427,6 +438,10 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   cleanup.defer(bot.features.siteRelay.start(bot))
   cleanup.defer(bot.features.remoteWaits.start(bot))
   cleanup.defer(threadQuestions.start(bot))
+  cleanup.defer(wayBack.start(bot))
+  cleanup.defer(lent.start(bot))
+  cleanup.defer(createCommits({ db }).start(bot))
+  cleanup.defer(startThreadGone(bot))
   cleanup.defer(bot.features.machineStatus.start(bot))
   cleanup.defer(answerThreadSteps(bot))
   cleanup.defer(answerThreadBackground(bot))

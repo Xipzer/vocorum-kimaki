@@ -25,6 +25,7 @@ import { DbError, DiscordError, OpenCodeError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import type { ConnectContext, OpenCodeClient, V2Event } from './opencode-server.ts'
 import { formatDuration, type EventRecorder } from './session-events.ts'
+import { timeOfCall } from './shell-time.ts'
 import { queuedItems } from './queue.ts'
 import type { BotStore, State } from './store.ts'
 import {
@@ -50,6 +51,7 @@ const DISCORD_READY_WAIT_MS = 30_000
 const MAX_HELD_EVENTS = 1_000
 // Events that can change model context windows (opencode client data.ts does the same).
 const CATALOG_EVENTS: ReadonlySet<string> = new Set(['model.updated', 'provider.updated', 'integration.updated', 'credential.updated', 'credential.switched'])
+const LOGIN_EVENTS: ReadonlySet<string> = new Set(['integration.updated', 'credential.updated', 'credential.switched'])
 
 type Held = { events: ThreadEvent[]; loading: boolean; failures: number }
 
@@ -83,6 +85,7 @@ export function createEventLoop({
   observe,
   waitedBefore = () => [],
   catalogChanged,
+  loginChanged,
 }: {
   store: BotStore
   db: KimakiDb
@@ -99,6 +102,7 @@ export function createEventLoop({
   observe?: (view: ThreadView, event: ThreadEvent) => void
   waitedBefore?: () => readonly string[]
   catalogChanged?: () => void
+  loginChanged?: () => void
 }) {
   // The client of the current connection, set before hydration starts.
   const connection: { client: OpenCodeClient | null } = { client: null }
@@ -364,8 +368,8 @@ export function createEventLoop({
     if (active instanceof Error) return active
     const shells = await client.debug.location.list({ signal }).then(async (locations) => {
       const pages = await Promise.all(locations.map((location) => client.shell.list({ location }, { signal })))
-      return pages.flatMap(({ data }) => data.flatMap(({ id, status, metadata: { sessionID, callID, background } }) => status === 'running'
-        ? [{ id, owner: typeof sessionID === 'string' && typeof callID === 'string' && (background === true || !active[sessionID]) ? sessionID : null }] : []))
+      return pages.flatMap(({ data }) => data.flatMap((shell) => { const { id, status, metadata: { sessionID, callID, background } } = shell; return status === 'running'
+        ? [{ id, shell, owner: typeof sessionID === 'string' && typeof callID === 'string' && (background === true || !active[sessionID]) ? sessionID : null }] : [] }))
     }).catch((cause) => new OpenCodeError({ operation: 'sync running shells', cause }))
     if (shells instanceof Error) return shells
     const owners = shells.flatMap(({ owner }) => owner ?? [])
@@ -398,12 +402,15 @@ export function createEventLoop({
         if (failed instanceof Error) return failed
         const directory = info?.location.directory ?? null
         if (directory) await loadModels(directory)
+        const here = shells.filter(({ id, owner }) => view?.shells[id] !== undefined || (owner && sessionThreads[owner] === threadId))
+        const times = await Promise.all(here.filter(({ id }) => !view?.shellTimes?.[id]).map(async ({ id, shell }) => [id, await timeOfCall(client, shell, signal)] as const))
         const event: ThreadSnapshot['event'] = {
           type: 'kimaki.snapshot',
           at,
           directory,
           activeSessionIds,
-          activeShellIds: shells.flatMap(({ id, owner }) => view?.shells[id] !== undefined || (owner && sessionThreads[owner] === threadId) ? [id] : []),
+          activeShellIds: here.map(({ id }) => id),
+          shellTimes: Object.fromEntries(times),
           sessions: sessions.filter((session): session is SessionSnapshot => !(session instanceof Error)),
           model: info?.model ? { providerID: info.model.providerID, id: info.model.id, ...(info.model.variant && { variant: info.model.variant }) } : null,
         }
@@ -559,6 +566,7 @@ export function createEventLoop({
           if (modelCatalog.has(directory)) void loadModels(directory, { reload: true })
         }
         catalogChanged?.()
+        if (LOGIN_EVENTS.has(raw.type)) loginChanged?.()
         return
       }
       const event = jobEvent(raw) ?? raw

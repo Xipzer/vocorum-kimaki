@@ -1,3 +1,4 @@
+import { closedCode } from './apostrophes.ts'
 import { fileURLToPath } from 'node:url'
 
 import { resubmission, type Source, type Submission } from './queue-plan.ts'
@@ -101,7 +102,7 @@ export function mergedPrompt(sessionId: string, mergedId: string, taken: Source[
   }))].slice(0, 10)
   const spoken = taken.flatMap((item) => (record(item.payload.metadata?.['discord'])['talk'] ? [record(record(item.payload.metadata?.['discord'])['talk'])] : []))
   const talk = spoken.length > 0 && { unheard: [...new Set(spoken.flatMap(({ unheard }) => (Array.isArray(unheard) ? (unheard as string[]) : [])))].slice(-8), ...(spoken.every(({ line }) => line === true) && { line: true }) }
-  const echoParts = parts.map((part) => `**${part.name}** ${time(part.at)}: ${part.text.trim()}${part.files.length ? ` (with ${part.files.map((f) => f.name).join(', ')})` : ''}`).join('\n')
+  const echoParts = parts.map((part) => `**${part.name}** ${time(part.at)}: ${closedCode(part.text.trim())}${part.files.length ? `${/(?:`{3}|~{3})$/.test(closedCode(part.text.trim())) ? '\n' : ' '}(with ${part.files.map((f) => f.name).join(', ')})` : ''}`).join('\n')
   return {
     sessionID: sessionId, id: mergedId, text, delivery: 'queue', files: parts.flatMap((part) => part.carried.map(({ uri, name }) => ({ uri, ...(name && { name }) }))),
     metadata: {

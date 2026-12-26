@@ -4,7 +4,6 @@
 // Startup must stay light: bot modules (main.ts, onboarding.ts, scheduler.ts)
 // are imported lazily inside the commands that need them.
 
-import { createRequire } from 'node:module'
 import { goke } from 'goke'
 
 import { registerBotCommands, registerLoginCommands, registerStartCommand, registerToolCommands } from './cli/bot.ts'
@@ -17,6 +16,7 @@ import { registerJobCommands } from './cli/job.ts'
 import { registerExtraCommands } from './extras.ts'
 import { registerChannelPreferenceCommands, registerChannelWorktreeCommand, registerProjectCommands, registerWorktreeCommands } from './cli/project.ts'
 import { registerScheduleCommands, registerSendCommand } from './cli/schedule.ts'
+import { ownVersion } from './version.ts'
 import { registerSessionActionCommands, registerSessionHistoryCommands, registerSessionQueryCommands } from './cli/session.ts'
 
 const cli = goke('kimaki')
@@ -61,5 +61,5 @@ cli.section('Bot')
 registerBotCommands(cli)
 
 cli.help()
-cli.version(createRequire(import.meta.url)('../package.json').version, '-V, --version')
+cli.version(ownVersion(), '-V, --version')
 void cli.parse()

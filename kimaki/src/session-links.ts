@@ -162,6 +162,10 @@ export function sourceLine(remote: RemoteSide): string {
   return `-# ${parts.filter(Boolean).join(' · ')}`
 }
 
+const SOURCE_LINE = /\n\n-# from [^\n]+$/
+
+export const withoutSource = (text: string) => text.replace(SOURCE_LINE, '')
+
 export async function unlinkSessions(bot: Bot, { a, b, refresh = true }: { a: string; b: string; refresh?: boolean }): Promise<DbError | void> {
   const removed = await bot.db
     .delete(schema.session_links)

@@ -1,17 +1,11 @@
 import type { Bot } from './bot.ts'
 import path from 'node:path'
+import { kinds } from './choice-kinds.ts'
 import { fanOutToPeers } from './mirror.ts'
 import { action, actionsWith, closeJournal, journal, saveAction } from './delivery-store.ts'
 
 export type ChoiceInput = { kind: string; id: string; label: string; sessionId?: string; user?: string; paths?: string[] }
 export type Claim = { chosen: boolean; label: string }
-type ClaimHere = (bot: Bot, input: ChoiceInput) => Claim | Promise<Claim>
-
-const kinds = new Map<string, ClaimHere>()
-
-export function choiceKind(kind: string, claimHere: ClaimHere) {
-  kinds.set(kind, claimHere)
-}
 
 export async function claimHere(bot: Bot, input: ChoiceInput): Promise<Claim> {
   const claim = kinds.get(input.kind)

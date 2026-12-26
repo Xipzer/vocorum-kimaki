@@ -30,6 +30,7 @@ import * as errore from 'errore'
 import { parse as parseJsonc } from 'jsonc-parser'
 
 import { ConfigError, OpenCodeError, OpenCodeMissingError, OpenCodeUnavailableError, OpenCodeV1Error, OpenCodeVersionError } from './errors.ts'
+import { PLUGIN_NAME } from './edition.ts'
 import { createLogger } from './logger.ts'
 
 export type { OpenCodeClient, V2Event }
@@ -118,16 +119,6 @@ export async function checkOpencode({ serviceFile }: { serviceFile?: string }): 
   return binary instanceof Error ? binary : 'ready'
 }
 
-// Kimaki plugin registration. OpenCode auto-loads every entry of
-// `<config dir>/plugins/` (packages/core/src/plugin/source-directory.ts); a
-// folder entry resolves `server`, then `index` (Host.resolve). So the bot
-// writes `plugins/kimaki/index.js`, which re-exports the plugin of the
-// running Kimaki install. No opencode.json edit and no consent: the plugin
-// only acts on sessions with metadata.kimaki.
-//
-// The plugins folder is watched and any change reloads every location, which
-// cancels pending forms and permissions everywhere. So the shim is written
-// only when its content differs (first start, or another Kimaki install).
 
 // Same rule as OpenCode's global config dir (packages/util/src/global-roots.ts).
 export function opencodeConfigDir(): string {
@@ -143,24 +134,19 @@ export function opencodeDbFile(): string {
   return path.resolve(data, process.env['OPENCODE_DB'] || 'opencode.db')
 }
 
-// Shim folder under plugins/ -> plugin directory under dist/plugin/, loaded
-// through its index module. Always dist, also when the bot runs from src: OpenCode
-// reloads the plugin when its files change, so a src target would reload half
-// edited code on every save. dist only changes on `pnpm build`.
-// `kimaki` acts only on marked sessions (except the session ID line);
-// `kimaki-anthropic` (provider auth) applies to every session.
 const PLUGIN_SHIMS = [
-  { name: 'kimaki', directory: '' },
+  { name: PLUGIN_NAME, directory: '' },
   { name: 'kimaki-anthropic', directory: 'anthropic' },
 ] as const
 
 // Shims of older Kimaki versions, removed on bot start. kimaki-session-id moved into the kimaki plugin.
 const LEGACY_SHIMS = ['kimaki-session-id']
 
+const packageRoot = () => path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+
 export function kimakiPluginEntry(directory: string = ''): string {
   // This module is <package>/src/opencode-server.ts or <package>/dist/opencode-server.js.
-  const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
-  return path.join(root, 'dist', 'plugin', directory, 'index.js')
+  return path.join(packageRoot(), 'dist', 'plugin', directory, 'index.js')
 }
 
 export function pluginShimSource({ entry }: { entry: string }): string {
@@ -212,6 +198,20 @@ async function isKimakiPluginDirectory({ target, directory }: { target: string; 
   return false
 }
 
+async function shimOwner({ configDir, name }: { configDir: string; name: string }): Promise<'none' | 'gone' | 'ours' | 'theirs'> {
+  const text = await fs.promises.readFile(path.join(configDir, 'plugins', name, 'index.js'), 'utf8').catch(() => null)
+  if (text === null) return 'none'
+  const target = /^export \{ default \} from "(file:[^"]+)"/m.exec(text)?.[1]
+  const entry = target ? errore.try(() => fileURLToPath(target)) : null
+  if (!entry || entry instanceof Error) return 'theirs'
+  if (!fs.existsSync(entry)) return 'gone'
+  const root = entry.split(`${path.sep}dist${path.sep}plugin${path.sep}`)[0]!
+  if (root === packageRoot()) return 'ours'
+  const manifest = await fs.promises.readFile(path.join(root, 'package.json'), 'utf8').catch(() => '')
+  const version: unknown = Reflect.get(Object(errore.try((): unknown => JSON.parse(manifest))), 'version')
+  return typeof version === 'string' && version.includes('-vocorum.') ? 'ours' : 'theirs'
+}
+
 async function installShim({ configDir, name, entry }: { configDir: string; name: string; entry: string }) {
   const directory = path.join(configDir, 'plugins', name)
   const file = path.join(directory, 'index.js')
@@ -246,15 +246,18 @@ async function removeShim({ configDir, name, why }: { configDir: string; name: s
   return { file: directory, written: true }
 }
 
-export async function installPluginShim({ configDir }: { configDir: string }): Promise<ConfigError | { written: boolean }> {
+export async function installPluginShim({ configDir, name = PLUGIN_NAME }: { configDir: string; name?: string }): Promise<ConfigError | { written: boolean }> {
+  const apart = name !== 'kimaki'
   const targets = await configuredPluginTargets({ configDir })
   const results = await Promise.all([
     ...PLUGIN_SHIMS.map(async (shim) => {
+      if (apart && shim.directory && (await shimOwner({ configDir, name: shim.name })) === 'theirs') return { written: false }
       const configured = await Promise.all(targets.map((target) => isKimakiPluginDirectory({ target, directory: shim.directory })))
-      if (configured.includes(true)) return removeShim({ configDir, name: shim.name, why: 'opencode.json already loads this plugin' })
-      return installShim({ configDir, name: shim.name, entry: kimakiPluginEntry(shim.directory) })
+      if (configured.includes(true) && !(apart && !shim.directory)) return removeShim({ configDir, name: shim.name, why: 'opencode.json already loads this plugin' })
+      return installShim({ configDir, name: shim.directory ? shim.name : name, entry: kimakiPluginEntry(shim.directory) })
     }),
     ...LEGACY_SHIMS.map((name) => removeShim({ configDir, name, why: 'replaced by the kimaki plugin' })),
+    ...(apart && ['ours', 'gone'].includes(await shimOwner({ configDir, name: 'kimaki' })) ? [removeShim({ configDir, name: 'kimaki', why: `replaced by ${name}` })] : []),
   ])
   const failed = results.find((result) => result instanceof Error)
   if (failed instanceof Error) return failed

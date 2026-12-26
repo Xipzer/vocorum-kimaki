@@ -12,16 +12,9 @@ export const SECRET_PATTERNS: Record<string, RegExp> = {
   slack_token: /xox[baprs]-[A-Za-z0-9-]{10,}/g,
   telegram_bot_token: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/g,
   private_key_block: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g,
+  vocorum_pass: /vocorum-pass:[A-Za-z0-9_-]{40,600}/g,
   jwt: /(?<!eyJ[A-Za-z0-9_-]*?)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   env_secret: new RegExp(`^(?:[A-Z]${NAME_PART}(?:KEY|PASS|SEED)${NAME_PART}|(?=[A-Z])${SECRET_NAME})\\s*=\\s*\\S{8,}`, 'gm'),
-}
-
-const displayPatterns = Object.values(SECRET_PATTERNS)
-export function displayText(text: string): string {
-  return aroundReferences(text, (shown) => {
-    for (const pattern of displayPatterns) shown = shown.replace(pattern, (found) => hideAround(found, '••••••'))
-    return shown
-  })
 }
 
 const REFERENCE = /\[secret: ?(?!AKIA[0-9A-Z]{16}\]|(?=[A-Z]*\d)[A-Z0-9]{16,64}(?:\]|…?$))[A-Z][A-Z0-9_]{0,63}(?:\]|…?$)/g

@@ -39,6 +39,7 @@ import type {
 } from '@opencode/client'
 
 import type { Verbosity } from './db.ts'
+import { shellTime, takesMs, type ShellTime } from './shell-time.ts'
 import { thinkingDelta, thinkingEnded, thinkingStarted, type Thinking, type ThinkingEffect } from './thinking-status.ts'
 import { failureMessage, isBillingError, newFailure, newWaiting, readResumeMark, resumeKey, settledMessage, waitingMessage, type Failure, type Waiting } from './run-resume.ts'
 import {
@@ -126,7 +127,7 @@ export type ToolCall = {
   subagent: { agent: string; description: string; background: boolean } | null
   // Code Mode `execute`: an inner shell call is running.
   innerShell: boolean
-  shell: { id: string | null; description: string } | null
+  shell: { id: string | null; description: string; time?: ShellTime } | null
 }
 
 // A btw session of the thread (sessions.ts askBtw).
@@ -161,6 +162,7 @@ export type ThreadView = {
   // Background shells: shell ID -> description, until their finish notice. null: no tool call
   // tells it, e.g. a shell an `execute` script started (Code Mode calls get no tool events).
   shells: Readonly<Record<string, string | null>>
+  shellTimes?: Readonly<Record<string, ShellTime>>
   // Blank line between text and tool blocks. null: the current answer posted nothing yet (no footer).
   lastKind: 'text' | 'tool' | null
   lastRetryAt: number | null
@@ -236,7 +238,7 @@ export type KimakiEvent =
   | { type: 'kimaki.btw'; sessionId: string }
   // History of a resumed or forked session, oldest first, then a closing note.
   | { type: 'kimaki.replay'; messages: readonly SessionMessageInfo[]; note: string; mirrorFromThread?: string }
-  | { type: 'kimaki.snapshot'; at: number; directory: string | null; activeSessionIds: readonly string[]; activeShellIds: readonly string[]; sessions: readonly SessionSnapshot[]; model?: ModelRef | null; importedPeer?: string }
+  | { type: 'kimaki.snapshot'; at: number; directory: string | null; activeSessionIds: readonly string[]; activeShellIds: readonly string[]; shellTimes?: Readonly<Record<string, ShellTime>>; sessions: readonly SessionSnapshot[]; model?: ModelRef | null; importedPeer?: string }
   // OpenCode's `experimental.job.updated` (see jobEvent).
   | { type: 'kimaki.job'; job: z.infer<typeof JobUpdated>['data']['info'] }
 
@@ -886,7 +888,8 @@ function applyTool(context: Context & { event: V2Event; label: string | undefine
       const key = toolKey(event.data)
       const name = draft.tools[key]?.name ?? 'tool'
       const input = event.data.input
-      const shell = name === 'shell' ? { id: null, description: stringInput(input, 'description') || stringInput(input, 'command') } : null
+      const command = stringInput(input, 'command')
+      const shell = name === 'shell' ? { id: null, description: stringInput(input, 'description') || command, time: shellTime({ command, takes: takesMs(input['takes']), from: event.created }) } : null
       const tool: ToolCall = { sessionId: event.data.sessionID, name, phase: 'called', subagent: null, innerShell: false, shell }
       if (name === 'subagent') {
         const reused = typeof input['sessionID'] === 'string' ? draft.children[input['sessionID']] : undefined
@@ -924,7 +927,10 @@ function applyTool(context: Context & { event: V2Event; label: string | undefine
       // OpenCode can detach a call even when its input did not request background mode.
       if (event.type === 'session.tool.success' && event.data.metadata?.['status'] === 'running') {
         const shell = tool?.shell
-        if (shell?.id) draft.shells[shell.id] = shell.description
+        if (shell?.id) {
+          draft.shells[shell.id] = shell.description
+          if (shell.time) (draft.shellTimes ??= {})[shell.id] = shell.time
+        }
         const childId = event.data.metadata['sessionID']
         const child = name === 'subagent' && typeof childId === 'string' ? draft.children[childId] : null
         if (child) child.background = true
@@ -958,6 +964,7 @@ function finishShell({
   const description = context.draft.shells[shellID] ?? pending?.shell?.description ?? null
   if (pending) pending.shell = null
   delete context.draft.shells[shellID]
+  delete context.draft.shellTimes?.[shellID]
   if (!render || context.prefs.verbosity === 'text') return
   toolLine(context, formatShellFinished({
     description,
@@ -1065,9 +1072,15 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
       for (const [id, btw] of Object.entries(draft.btws)) btw.running = active.has(id) || (stale && btw.running)
       const activeShells = new Set(event.activeShellIds)
       for (const id of Object.keys(draft.shells)) {
-        if (!activeShells.has(id) && !stale) delete draft.shells[id]
+        if (activeShells.has(id) || stale) continue
+        delete draft.shells[id]
+        delete draft.shellTimes?.[id]
       }
-      if (!stale) for (const id of activeShells) if (draft.shells[id] === undefined) draft.shells[id] = null
+      if (!stale) for (const id of activeShells) {
+        if (draft.shells[id] === undefined) draft.shells[id] = null
+        const time = event.shellTimes?.[id]
+        if (time) (draft.shellTimes ??= {})[id] ??= time
+      }
       if (!active.has(draft.sessionId)) {
         if (!stale) {
           releaseHeldPrompts({ draft, emit })

@@ -9,7 +9,7 @@ import type { SendInput } from './lock-routes.ts'
 import { callPeerBot } from './lock-server.ts'
 import { createLogger } from './logger.ts'
 import { lastRunMessages } from './last-run.ts'
-import { dispatch, layDown, promptIdForMessage, stopRun } from './prompt.ts'
+import { dispatch, handOver, layDown, promptIdForMessage, stopRun } from './prompt.ts'
 import type { RemoteResult } from './remote-send.ts'
 import { originOf } from './queue.ts'
 import { standingOf, takenBefore } from './remote-wait.ts'
@@ -46,7 +46,7 @@ const isId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]{1,
 
 const said = (body: Record<string, unknown>, status: number) => (typeof body['error'] === 'string' ? body['error'] : `Vocorum answered ${status}`)
 
-async function askHub(bot: Bot, question: { from: string; to: string; text: string; answer: false; fyi?: boolean; session?: string }): Promise<Error | Record<string, unknown>> {
+async function askHub(bot: Bot, question: { from: string; to: string; text: string; answer: false; fyi?: boolean; itself?: boolean; session?: string }): Promise<Error | Record<string, unknown>> {
   return postHub(bot, '/hub/questions', { key: crypto.randomUUID(), ...question })
 }
 
@@ -62,29 +62,42 @@ async function postHub(bot: Bot, path: string, body: Record<string, unknown>, un
   return response.ok ? answer : new ConfigError({ reason: `${said(answer, response.status)}${response.status === 404 ? ' Nothing was sent: tell the user so here in one line.' : ''}` })
 }
 
-export async function mayWrite(bot: Bot, { sessionId, from: given, to }: { sessionId?: string; from?: string; to: string }): Promise<Error | null> {
+export async function mayWrite(bot: Bot, { sessionId, from: given, to, itself }: { sessionId?: string; from?: string; to: string; itself?: boolean }): Promise<Error | null> {
   const from = (sessionId && bot.store.getState().sessionThreads[sessionId]) || given
   if (!from || from === to) return null
   if (bot.hubGateway) {
-    const answer = judges.get(bot.discord) ? await postHub(bot, '/hub/questions/may', { from, to }, 'Nothing was sent: try again in a minute') : null
+    const answer = judges.get(bot.discord) ? await postHub(bot, '/hub/questions/may', { from, to, ...(itself && { itself }) }, 'Nothing was sent: try again in a minute') : null
     return answer instanceof Error ? answer : null
   }
   for (const dataDir of bot.peerDataDirs) {
-    const answer = await callPeerBot({ dataDir, route: 'send.may', input: { from, to }, timeoutMs: 40_000 })
+    const answer = await callPeerBot({ dataDir, route: 'send.may', input: { from, to, ...(itself && { itself }) }, timeoutMs: 40_000 })
     if (answer?.ok) return typeof record(answer.data)['no'] === 'string' ? new ConfigError({ reason: String(record(answer.data)['no']) }) : null
   }
   return null
 }
 
+export async function shownThere(bot: Bot, { from, to }: { from: string; to: string }): Promise<boolean> {
+  if (bot.hubGateway) {
+    if (!judges.get(bot.discord)) return true
+    const answer = await postHub(bot, '/hub/questions/shown', { from, to })
+    return !(answer instanceof Error) && answer['shown'] === true
+  }
+  for (const dataDir of bot.peerDataDirs) {
+    const answer = await callPeerBot({ dataDir, route: 'send.shown', input: { from, to }, timeoutMs: 40_000 })
+    if (answer?.ok) return record(answer.data)['shown'] === true
+  }
+  return bot.peerDataDirs.length === 0
+}
+
 const named = (name: unknown) => (typeof name === 'string' ? { title: attribute(name) } : {})
 
-export async function sendByHub(bot: Bot, input: SendInput): Promise<Error | RemoteResult | null> {
+export async function sendByHub(bot: Bot, input: SendInput, itself = false): Promise<Error | RemoteResult | null> {
   const from = input.senderSessionId && bot.store.getState().sessionThreads[input.senderSessionId]
   if (!hubTakesQuestions(bot) || !input.threadId || !from) return null
   if (input.files?.length) return new ConfigError({ reason: 'Files cannot go to a thread of another computer this way yet. Say in the text what is in them' })
-  const answer = await askHub(bot, { from, to: input.threadId, text: stripQueueSuffix(input.prompt.trim()).text, answer: false, ...(input.fyi && { fyi: true }), session: input.senderSessionId })
+  const answer = await askHub(bot, { from, to: input.threadId, text: stripQueueSuffix(input.prompt.trim()).text, answer: false, ...(input.fyi && { fyi: true }), ...(itself && { itself }), session: input.senderSessionId })
   if (answer instanceof Error) return answer
-  if (typeof answer['id'] === 'string') return { threadId: input.threadId, sessionId: null }
+  if (typeof answer['id'] === 'string') return { threadId: input.threadId, sessionId: null, note: 'Your friend\'s side reads it first and sends the answer when it likes. It comes here as a message by itself: do not wait or look for it. Tell the user in one line that you asked, and end your turn.' }
   const messageId = String(answer['message']), machine = String(answer['computer'])
   const sessionId = bot.store.getState().roots[from] ?? null
   if (sessionId) void linkRemote(bot, { sessionId, remote: { threadId: input.threadId, machine, ...named(answer['name']) } })
@@ -361,8 +374,12 @@ export function createThreadQuestions() {
       return dispatch(bot, { conversation: thread, route: { kind: 'queue', text: prompt }, author: { id: bot.discord.user!.id, username: 'CLI' }, messageId, sender: { kind: 'agent' } })
     })().catch((error: Error) => error)
     telling.delete(messageId)
-    if (result instanceof Error) logger.warn(`thread ${threadId} was not told an answer yet`, result)
     if (!(result instanceof Error) || Date.now() - at > DAY_MS) saveAction(bot, `${NEWS}${messageId}`)
+    if (result instanceof Error) logger.warn(`thread ${threadId} was not told an answer yet`, result)
+    else if (!quiet) {
+      const handed = await handOver(bot, { threadId, after: 0 }).catch((error: Error) => error)
+      if (handed instanceof Error) logger.warn(`an answer waits in thread ${threadId}`, handed)
+    }
   }
 
   async function begin(bot: Bot, id: string, { threadId, messageId, words, asker }: { threadId: string; messageId: string; words: string; asker: Record<string, unknown> }): Promise<Error | void> {

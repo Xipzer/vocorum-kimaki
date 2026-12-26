@@ -21,7 +21,8 @@ import { pressedLate } from './late-press.ts'
 import { createLogger } from './logger.ts'
 import { arrived, send } from './prompt.ts'
 import { recordAnswers } from './briefing-outbox.ts'
-import { choiceKind, choiceNote, closeChoice, freeReceipt, freeReceipts, holdReceipt, keepReceipt, receiptDone, saveChoiceNote, type ChoiceInput } from './mirror-choice.ts'
+import { choiceKind } from './choice-kinds.ts'
+import { choiceNote, closeChoice, freeReceipt, freeReceipts, holdReceipt, keepReceipt, receiptDone, saveChoiceNote, type ChoiceInput } from './mirror-choice.ts'
 
 const logger = createLogger('BRIEFING')
 const refuse = (reason: string) => new ConfigError({ reason })

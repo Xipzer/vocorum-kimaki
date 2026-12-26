@@ -31,6 +31,7 @@ import type { SessionContext } from '@opencode/plugin/promise/session'
 import dedent from 'string-dedent'
 
 import { readNotes, type Note } from './prompt-notes.ts'
+import { SESSION_MARK } from '../edition.ts'
 
 // The whole answer of a coordinator turn with nothing for the user. The reducer drops it.
 export const IDLE_REPLY = 'IDLE'
@@ -90,7 +91,7 @@ type Windows = { intervalMs: number; maxMs: number; coordinator: boolean }
 type Warmup = { directory: string; last: number; active: number }
 
 function markerValue(session: RoleSession, key: string): unknown {
-  const kimaki = session.metadata?.['kimaki']
+  const kimaki = session.metadata?.[SESSION_MARK]
   return kimaki && typeof kimaki === 'object' ? Reflect.get(kimaki, key) : null
 }
 
@@ -304,7 +305,7 @@ function needed(reminder: Reminder, texts: readonly string[]): boolean {
 type RoleSession = Awaited<ReturnType<Plugin.Context['session']['get']>>
 
 function markerString(session: RoleSession, key: string): string | null {
-  const kimaki = session.metadata?.['kimaki']
+  const kimaki = session.metadata?.[SESSION_MARK]
   const value: unknown = kimaki && typeof kimaki === 'object' ? Reflect.get(kimaki, key) : null
   return typeof value === 'string' ? value : null
 }

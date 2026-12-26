@@ -115,6 +115,7 @@ export type TranscriptionResult = {
   transcription: string
   route: VoiceRoute
   agent: string | null
+  by?: string
 }
 
 // --- attachment detection (V1 voice-attachment.ts)
@@ -400,14 +401,22 @@ async function m4aToWav(input: Buffer): Promise<TranscriptionError | Buffer> {
 async function openAIAudio({ audio, mediaType }: { audio: Buffer; mediaType: string }) {
   if (mediaType === 'audio/mpeg') return { data: audio, format: 'mp3' }
   if (mediaType === 'audio/wav') return { data: audio, format: 'wav' }
-  const converted = await (() => {
-    if (mediaType === 'audio/ogg') return oggToWav(audio)
-    if (mediaType === 'audio/mp4') return m4aToWav(audio)
-    return new TranscriptionError({ reason: `unsupported audio type ${mediaType}` })
-  })()
+  const converted = await decoded(audio, mediaType)
   if (converted instanceof Error) return converted
   return { data: converted, format: 'wav' }
 }
+
+function decoded(audio: Buffer, mediaType: string): Promise<TranscriptionError | Buffer> {
+  if (mediaType === 'audio/ogg') return oggToWav(audio)
+  if (mediaType === 'audio/mp4') return m4aToWav(audio)
+  return Promise.resolve(new TranscriptionError({ reason: `unsupported audio type ${mediaType}` }))
+}
+
+export async function notePcm(audio: Buffer, mediaType: string): Promise<Buffer | null> {
+  const wav = await decoded(audio, mediaType)
+  return wav instanceof Error ? null : wav.subarray(44)
+}
+export const wavOf = (pcm: Buffer, sampleRate: number) => Buffer.concat([wavHeader({ dataLength: pcm.length, sampleRate, channels: 1 }), pcm])
 
 // --- requests
 
@@ -727,6 +736,7 @@ export async function transcribe({
   directory,
   agents,
   inSession,
+  only,
   onRetry,
 }: {
   db: KimakiDb
@@ -741,12 +751,15 @@ export async function transcribe({
   directory: string
   agents: ReadonlyArray<{ name: string; description: string }>
   inSession: boolean
+  only?: string
   // Before each wait between rounds; `attempt` is the number of the coming round.
   onRetry?: (retry: { delayMs: number; attempt: number }) => void
 }): Promise<DbError | NoTranscriptionKeyError | NoAudioError | TranscriptionFailure | TranscriptionResult> {
   if (mediaType === 'audio/webm' && !audio.subarray(0, 4).equals(WEBM_MAGIC)) return new NoAudioError({ bytes: String(audio.length) })
-  const list = await transcribers({ db, token, opencodeDbFile })
-  if (list instanceof Error) return list
+  const all = await transcribers({ db, token, opencodeDbFile })
+  if (all instanceof Error) return all
+  const nameOf = (entry: Transcriber) => `${entry.kind}:${all.indexOf(entry)}`
+  const list = only === undefined ? all : all.filter((entry) => nameOf(entry) === only)
   const tool = buildTranscriptionTool({ agentNames: agents.map((agent) => agent.name), inSession })
   const prompt = list.some((entry) => entry.kind === 'openai' || entry.kind === 'gemini')
     ? transcriptionPrompt({ fileTree: await projectFileTree(directory), agents })
@@ -774,13 +787,14 @@ export async function transcribe({
     for (const entry of list) {
       if (signal.aborted) return new TranscriptionError({ reason: `no answer within ${timeoutMs / 60_000} minutes (${last.message})` })
       const result = await run(entry)
-      if (!(result instanceof Error) || result instanceof EmptyTranscriptionError) return result
+      if (!(result instanceof Error)) return { ...result, by: nameOf(entry) }
+      if (result instanceof EmptyTranscriptionError) return result
       logger.warn(`${entry.kind} transcription failed${entry === list.at(-1) ? '' : ', trying the next provider'}`, result)
       transient ||= isRetryable(result)
       reached ||= !(result instanceof WhisperUnreachableError)
       last = result
     }
-    if (!transient) return last
+    if (!transient || only !== undefined) return last
     if (!reached && ++down >= UNREACHABLE_ROUNDS) return last
     const delay = Math.min(ROUND_DELAY_MS * 2 ** round, MAX_ROUND_DELAY_MS)
     logger.warn(`every transcriber failed, trying them again in ${delay / 1000}s`)

@@ -94,7 +94,7 @@ export function registerAgentUiCommands(cli: Goke) {
 
 // thread list, thread remove-user, user list, upload-to-discord
 export function registerDiscordCommands(cli: Goke) {
-  cli.command('thread find <words>', 'Find a thread by its name as the user says it, on all of the user\'s computers')
+  cli.command('thread find <words>', 'Find a thread as the user says it, by its name or by what was done there, on all of the user\'s computers')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('--json', 'Output as JSON')
     .action(async (words, options) => {

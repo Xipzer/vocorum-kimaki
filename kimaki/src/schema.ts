@@ -212,6 +212,15 @@ export const asks = s.sqliteTable('asks', {
   s.index('asks_source_idx').on(table.source),
 ])
 
+export const commits = s.sqliteTable('commits', {
+  hash: s.text('hash').primaryKey().notNull(),
+  session_id: s.text('session_id').notNull(),
+  directory: s.text('directory').notNull(),
+  at: datetime('at').notNull(),
+}, (table) => [
+  s.index('commits_session_id_at_idx').on(table.session_id, table.at),
+])
+
 export const askers = s.sqliteTable('askers', {
   session_id: s.text('session_id').notNull(),
   message_id: s.text('message_id').notNull(),

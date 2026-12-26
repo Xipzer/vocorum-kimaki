@@ -10,14 +10,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { SKILL_PREFIX } from './edition.ts'
 import { ConfigError, FilesystemError } from './errors.ts'
 
-export const BUILTIN_SKILL_IDS = ['kimaki-debug', 'kimaki-tunnel', 'vocorum-panel', 'briefing'] as const
-
-export type BuiltinSkillId = (typeof BUILTIN_SKILL_IDS)[number]
+const SHARED = ['kimaki-debug', 'kimaki-tunnel']
+export const DEBUG_SKILL = `${SKILL_PREFIX}kimaki-debug`
+export const BUILTIN_SKILL_IDS: readonly string[] = [...SHARED.map((id) => `${SKILL_PREFIX}${id}`), 'vocorum-panel', 'briefing']
 
 export function isBuiltinSkill(id: string): boolean {
-  return (BUILTIN_SKILL_IDS as readonly string[]).includes(id)
+  return BUILTIN_SKILL_IDS.includes(id) || SHARED.includes(id)
 }
 
 // src/ and dist/ both sit next to skills/.
@@ -32,7 +33,7 @@ function frontmatterValue(frontmatter: string, key: string): string | undefined 
 export async function readBuiltinSkills(): Promise<FilesystemError | BuiltinSkill[]> {
   const skills: BuiltinSkill[] = []
   for (const id of BUILTIN_SKILL_IDS) {
-    const file = path.join(SKILLS_DIR, id, 'SKILL.md')
+    const file = path.join(SKILLS_DIR, SHARED.find((shared) => id === `${SKILL_PREFIX}${shared}`) ?? id, 'SKILL.md')
     const text = await fs.promises.readFile(file, 'utf8').catch((cause) => new FilesystemError({ operation: `read ${file}`, cause }))
     if (text instanceof Error) return text
     const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text)
@@ -44,13 +45,12 @@ export async function readBuiltinSkills(): Promise<FilesystemError | BuiltinSkil
   return skills
 }
 
-// `all` or a comma separated list of built-in skill ids.
-export function parseDisabledSkills(value: string | undefined): ConfigError | BuiltinSkillId[] {
-  const items = (value ?? '').split(',').map((item) => item.trim()).filter(Boolean)
+export function parseDisabledSkills(value: string | undefined): ConfigError | string[] {
+  const items = (value ?? '').split(',').map((item) => item.trim()).filter(Boolean).map((item) => (SHARED.includes(item) ? `${SKILL_PREFIX}${item}` : item))
   if (items.includes('all')) return [...BUILTIN_SKILL_IDS]
-  const unknown = items.filter((item) => !isBuiltinSkill(item))
+  const unknown = items.filter((item) => !BUILTIN_SKILL_IDS.includes(item))
   if (unknown.length > 0) return new ConfigError({ reason: `Unknown built-in skill ${unknown.join(', ')}. Choose from: all, ${BUILTIN_SKILL_IDS.join(', ')}` })
-  return items as BuiltinSkillId[]
+  return items
 }
 
 // Static parts of the session instructions (system-prompt.ts) that

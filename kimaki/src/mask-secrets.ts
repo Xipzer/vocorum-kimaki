@@ -453,6 +453,15 @@ function stillOpen(text: string, read: Span[]) {
   return -1
 }
 
+const PACKAGE = /["'](?:(?:[\w.@-]{1,80}\/){0,20}node_modules\/(?:@[\w.-]{1,80}\/)?|@[\w.-]{1,80}\/)[\w.-]{0,80}$/
+const VERSION = String.raw`\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[a-z]{1,10}[.\d]{0,12})?`
+const PACKAGED = new RegExp(String.raw`^(?:["'](?:npm:[\w.@/-]{1,120}@)?(?:[\^~]|[<>]=?)?[ \t]?${VERSION}["']|${VERSION}[ \t]*(?=\r?\n|$)|\{\s{0,40}["'](?:version["'][ \t]*:[ \t]*["']${VERSION}|resolved["'][ \t]*:|link["'][ \t]*:[ \t]*true))`)
+const RANGE = new RegExp(String.raw`^["'][\^~]${VERSION}["']`)
+const inPackages = (text: string, name: number, at: number) => {
+  const value = text.slice(at, at + 200)
+  return RANGE.test(value) || (PACKAGED.test(value) && PACKAGE.test(text.slice(Math.max(0, name - 400), name)))
+}
+
 function assigned(text: string, page: boolean, reads: Reads): Span[] {
   const spans: Span[] = []
   const read = new Map<string, number>()
@@ -466,7 +475,7 @@ function assigned(text: string, page: boolean, reads: Reads): Span[] {
     let at = ASSIGNED.lastIndex, sep = m[2] ?? m[3]!
     const two = sep === ':' && PAIR_NAME.test(m[1]!) ? pair(text, at) : null
     if (two) { spans.push(...two.hide); reads(m.index, two.end) }
-    if (!strength) continue
+    if (!strength || (sep === ':' && inPackages(text, m.index, at))) continue
     if (sep === ':') {
       CSS_VALUE.lastIndex = at
       if (text.startsWith('--', lead) && cssValue(CSS_VALUE.exec(text)?.[0] ?? '')) continue
@@ -549,7 +558,7 @@ const LOGIN = new RegExp(`(?:${[
   `\\bmongo(?:sh|dump|restore|export|import)?[ \\t](?:${GAP})?-p[ \\t]{0,8}(?=\\S)`, `\\bredis-cli[ \\t](?:${GAP})?-a[ \\t]{1,8}(?=\\S)`, `\\bssh-keygen[ \\t](?:${GAP})?-[NP][ \\t]{1,8}(?=\\S)`,
   `\\bopenssl[ \\t]${GAP}-(?:k|K)[ \\t]{1,8}(?=\\S)`, `\\bgh[ \\t]secret[ \\t]set[ \\t]${GAP}(?:-b|--body)[ \\t=]{1,8}(?=\\S)`,
 ].join('|')})`, 'g')
-const PIPED = /\b(?:echo[ \t]{1,8}(?:-n[ \t]{1,8})?|printf[ \t]{1,8}(?:(["']?)%[^\s"']{1,8}\1[ \t]{1,8})?)(?=[^\n|]{1,400}\|[^\n]{0,200}(?:--(?:[\w-]{1,40}-)?stdin|--with-token|\bsudo[ \t](?:[^\n|]{0,80}[ \t])?-S|\bchpasswd)\b)/g
+const PIPED = /\b(?:echo[ \t]{1,8}(?:-n[ \t]{1,8})?|printf[ \t]{1,8}(?:(["']?)%[^\s"']{1,8}\1[ \t]{1,8})?)(?=[^\n|]{1,400}\|[^\n]{0,200}(?:--(?:[\w-]{1,40}-)?stdin|--with-token|\bsudo[ \t](?:[^\n|]{0,80}[ \t])?-S|\bchpasswd|\bgh[ \t]secret[ \t]set|\bwrangler[ \t]secret[ \t]put)\b)/g
 const FED = /(?:--(?:[\w-]{1,40}-)?stdin|--with-token|\bsudo[ \t][^\n|<]{0,80}-S|\bchpasswd)\b[^\n|<]{0,200}<<<[ \t]{0,8}(?=\S)/g
 const LISTED = new RegExp(`(\\\\{0,7}["'])(?:[^\\s"']{0,200}/)?(?:${[
   `curl\\1${LIST_GAP}(?:-u|--(?:proxy-)?user)\\1[ \\t]{0,8},[ \\t]{0,8}\\1[^\\s:"'\\\\]{1,80}:`, `(?:mysql|mariadb)(?:dump|admin|import|check)?\\1${LIST_GAP}-p(?=[^"'\\\\])`, `7z[ar]?\\1${LIST_GAP}-p(?=[^"'\\\\])`,
@@ -564,6 +573,7 @@ const COOKIE_NAME = /^(?:.*[_.-])?(?:s?sid|sess|session|sessionid|auth|jwt|csrf|
 const URL_USER = /\bhttps?:\/\/(?=[^\s:@/"'`]{0,255}\d)([^\s:@/"'`]{8,256})(?=@)/gi
 const MORE = /(?:[\w@!#%^&*+=~/-]|["'][\w@!#%^&*+=~/-]|"'"')/y
 const LOGIN_FLAG = /(?<![\w-])(?:-u|--(?:proxy-)?user)(?:[ \t]{1,8}|=)\\{0,7}["']?[A-Za-z_][\w.@-]{0,80}:(?=[^\s"'\\]{5,4096})(?!\d+(?:[\s"'\\]|$))(?![^\s"'\\]{0,4096}\/)/g
+const CURL_LINES = /\bcurl\b[^\n]{0,1000}\\\r?\n(?:[^\n]{0,1000}\\\r?\n){0,40}/g
 const KEYED_URL = /\b(?:https?|wss?):\/\/([\w.-]{1,253})(?::\d{1,5})?(\/[^\s"'`<>\\]{1,2000})/gi
 const KEYED_HOST = /(?:^|\.)(?:moralis\.io|alchemy(?:api)?\.(?:com|io)|infura\.io|quiknode\.pro|ankr\.com|getblock\.io|chainstack\.com|drpc\.org|blastapi\.io|nodereal\.io|onfinality\.io|helius-rpc\.com|make\.com|zapier\.com|slack\.com|telegram\.org|pipedream\.net|webhook\.site|ifttt\.com)$|(?:^|[.-])(?:rpc|nodes?|hooks?|webhooks?)[.-]/i
 const URL_KEY = /^(?:bot\d{6,12}:[\w-]{20,}|[\dA-Fa-f]{8}-[\dA-Fa-f]{4}-[\dA-Fa-f]{4}-[\dA-Fa-f]{4}-[\dA-Fa-f]{12}|(?=[\w-]*\d)(?=[\w-]*[A-Za-z])(?!0x[\dA-Fa-f]+$)(?![a-z\d]+(?:[-_][a-z\d]+)+$)[\w-]{20,512})$/
@@ -623,8 +633,17 @@ function argued(text: string, page: boolean, reads: Reads): Span[] {
     if (value && value !== REDACTED && !STAND_IN.test(value)) spans.push([start, end])
     LISTED.lastIndex = end
   }
+  const curls: Span[] = []
+  for (const m of text.matchAll(CURL_LINES)) {
+    const last = m.index + m[0].length, eol = text.indexOf('\n', last)
+    curls.push([m.index, eol < 0 ? text.length : eol])
+    reads(m.index, last)
+  }
   LOGIN_FLAG.lastIndex = 0
-  while (LOGIN_FLAG.exec(text)) LOGIN_FLAG.lastIndex = given(LOGIN_FLAG.lastIndex, WEAK)
+  for (let curl = 0; LOGIN_FLAG.exec(text); ) {
+    while (curls[curl] && curls[curl]![1] < LOGIN_FLAG.lastIndex) curl++
+    LOGIN_FLAG.lastIndex = given(LOGIN_FLAG.lastIndex, curls[curl] && curls[curl]![0] < LOGIN_FLAG.lastIndex ? COUNTED : WEAK)
+  }
   for (const rule of [LOGIN, PIPED, FED]) for (rule.lastIndex = 0; rule.exec(text); ) rule.lastIndex = given(rule.lastIndex)
   SETS.lastIndex = 0
   for (let m = SETS.exec(text); m; m = SETS.exec(text)) { if (nameStrength(m[1]!.replace(/\W+/g, '_'))) SETS.lastIndex = given(SETS.lastIndex) }
@@ -647,7 +666,7 @@ function argued(text: string, page: boolean, reads: Reads): Span[] {
   return spans
 }
 
-const BESIDE = /(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_]{0,159})(?:["'`]\]?)?(?:\*{2,3}(?=[ \t]{0,8}(?:->|=>|→|⇒)))?[ \t]{0,8}(?:(?:[!=]==?|\|\||\?\?|-|->|=>|→|⇒|is|was|BY)[ \t]{1,8}|(?<![ \t])(?:[!=]==?|\|\||\?\?)(?=["'`])|(?<=[ \t]))(?:(["'`])(?=\S)|(?<!["'`]\]?[ \t]{0,8})(?=[^\s"'`]{0,40}\d)(?=[^\s"'`]{0,40}[A-Za-z])(?=[A-Za-z0-9_!@#$%^&*+/-]{8,256}(?:[\s,;.)]|$)))/g
+const BESIDE = /(?<![A-Za-z0-9_-])([A-Za-z_][A-Za-z0-9_]{0,159})(?:["'`]\]?)?(?:\*{2,3}(?=[ \t]{0,8}(?:->|=>|→|⇒)))?[ \t]{0,8}(?:(?:[!=]==?|\|\||\?\?|[-–—]|->|=>|→|⇒|is|was|BY)[ \t]{1,8}|(?<![ \t])(?:[!=]==?|\|\||\?\?)(?=["'`])|(?<=[ \t]))(?:(["'`])(?=\S)|(?<!["'`]\]?[ \t]{0,8})(?=[^\s"'`]{0,40}\d)(?=[^\s"'`]{0,40}[A-Za-z])(?=[A-Za-z0-9_!@#$%^&*+/-]{8,256}(?:[\s,;.)]|$)))/g
 const MARKUP = /<(?:([A-Za-z_][\w.:-]{0,80})(?=>)|[A-Za-z][\w.:-]{0,40}(?=[ \t])[^<>\n]{0,200}?[ \t](?:name|key|id|type)=["']([A-Za-z_][\w.:-]{0,80})["'])(?:[^<>\n]{0,200}?[ \t]value=(["'])(?=[^"'\s])|[^<>\n]{0,200}>(?=[^<\s]))/g
 const PHRASE = /(?<![A-Za-z0-9])(?:(?:[Ss]eed|[Rr]ecovery|[Bb]ackup|[Ss]ecret)[ _-](?:[Pp]hrase|[Ww]ords?)|[Mm]nemonic)(?:[ \t]\([^()\n]{0,40}\))?[*_`"']{0,4}[ \t]{0,40}(?:(?:is|was)[ \t]{1,8}[*_]{0,3}(?=[`"'])|(?:=>|->|[:=→⇒|])[*_]{0,3}[ \t]{0,40}[*_]{0,3})[`"']?(?=([a-z]{3,8}(?:[ ,\t]{1,4}[a-z]{3,8}){3,}(?:[ ,\t]{1,4}[a-z]{1,2}(?=\n|$))?))/g
 function besides(text: string): Span[] {
@@ -662,6 +681,7 @@ function besides(text: string): Span[] {
     if (!strength || ((strength !== STRONG || /^(?:\w*[a-z])?token/i.test(m[1]!)) && !/[|?]{2}[ \t]*["'`]?$/.test(m[0]))) { BESIDE.lastIndex = m.index + m[1]!.length; continue }
     const [start, end] = m[2] ? [at, at + upTo(text, at, m[2])] : [at, at + /^\S*/.exec(text.slice(at, at + 260))![0].replace(/[,;.)]+$/, '').length], value = text.slice(start, end)
     if (/^pwd$/i.test(m[1]!) && /^[~/.]/.test(value)) continue
+    if (/[–—][ \t]*["'`]$/.test(m[0]) && /\s/.test(value)) continue
     if (value && !value.startsWith(REDACTED) && !STAND_IN.test(value) && !nameStrength(value.replace(/-/g, '_')) && !/^(?:string|number|undefined|object|boolean|function)$/.test(value) && secretLike(value, strength, true)) spans.push([start, end])
     BESIDE.lastIndex = Math.max(end, m.index + m[1]!.length)
   }
@@ -675,6 +695,12 @@ function besides(text: string): Span[] {
   return spans
 }
 const TITLE = /(?:^|\n)([ \t>]{0,8})((?:[-*+]|\d{1,3}[.)])[ \t]{1,4})?(?:#{1,6}[ \t]{1,4}[*_]{0,3}|[*_]{2,3}|(?=[^\n]{0,60}(?:[Pp]hrase|[Ww]ords?|[Mm]nemonic)[^\n]{0,44}:[ \t]{0,40}\r?\n))(?:\d{1,3}[.)]?[ \t]{1,4})?(?:[^\w\s`*#|]{1,8}[ \t]{1,4})?`?([A-Za-z_](?:[\w -]{0,60}\w)?)`?(?:[ \t]{1,4}\([^()\n]{0,40}\))?[*_]{0,3}:?[*_]{0,3}(?:<br ?\/?>|\\)?[ \t]{0,40}\r?(?=\n)/g
+const UNDERLINED = /(?:^|\n)([ \t>]{0,8}([A-Za-z_](?:[\w -]{0,60}\w)?):?[ \t]{0,8}\r?\n)[ \t>]{0,8}(=*|-*)[ \t]{0,8}\r?(?=\n|$)/g
+const HTML_TITLE = /<(h[1-6]|dt|th|td|b|strong|label)(?:[ \t][^<>\n]{0,200})?>[ \t]{0,8}([A-Za-z_](?:[\w -]{0,60}\w)?)[ \t]{0,8}:?[ \t]{0,8}<\/\1>:?/gi
+const HTML_VALUE = /\s{0,40}(?:<(?:p|pre|code|div|span|td|dd|b|strong|br)(?:[ \t][^<>\n]{0,200})?\/?>\s{0,40}){1,3}([^<\s]{1,300})/iy
+const DRAWN_RULE = /\n[ \t>]{0,8}[+├╞]?[-=─═]{2,200}(?:[+┼╪][-=─═]{1,200}){1,60}[+┤╡]?[ \t]{0,40}\r?(?=\n)/g
+const DRAWN_LINE = /^[ \t>]{0,8}[+├╞]?[-=─═]{2,200}(?:[+┼╪][-=─═]{1,200}){1,60}[+┤╡]?[ \t]{0,40}\r?$/
+const FIELDS = /(?:^|\n)([\w "'-]{1,60}(?:[,;\t][\w "'-]{1,60}){1,60})\r?(?=\n)/g
 const TABLE_RULE = /\n[ \t>]{0,8}(?=[^\n]{0,2000}\|)\|?[ \t]{0,40}:?-{1,200}:?[ \t]{0,40}(?:\|[ \t]{0,40}(?::?-{1,200}:?[ \t]{0,40})?){0,60}\r?(?=\n)/g
 const TABLE_ROWS = 1000, TABLE_LENGTH = 64_000
 const titleStrength = (name: string) => (PHRASE_NAMED.test(name) ? STRONG : nameStrength(name.replace(/^key[ -]+(?=\w)/i, '').replace(/[ -]+/g, '_')))
@@ -694,11 +720,12 @@ const bare = (text: string, from: number, to: number): [number, number, boolean]
 }
 const cells = (text: string, from: number, to: number) => {
   const out: Span[] = []
-  let a = from + /^[ \t>]*\|?/.exec(text.slice(from, Math.min(to, from + 80)))![0].length
-  for (let i = a; i <= to && out.length < 60; i++) if (i === to || (text[i] === '|' && text[i - 1] !== '\\')) { out.push([a, i]); a = i + 1 }
+  let a = from + /^[ \t>]*[|│]?/.exec(text.slice(from, Math.min(to, from + 80)))![0].length
+  for (let i = a; i <= to && out.length < 60; i++) if (i === to || ((text[i] === '|' || text[i] === '│') && text[i - 1] !== '\\')) { out.push([a, i]); a = i + 1 }
   return out
 }
 const ofSecret = (name: string) => /^[A-Za-z_][\w -]*$/.test(name) && titleStrength(name) > 0
+const ofField = (name: string) => titleStrength(name) === STRONG && (!/token/i.test(name) || /(?:api|access|auth|bot|refresh|secret)[ _-]?token/i.test(name))
 const heads = (text: string, from: number, to: number) => cells(text, from, to).map(([a, b]) => { const [start, end] = bare(text, a, b); return text.slice(start, end).replace(/^[^\w`]{1,8}[ \t]+|[ \t]+\([^()]*\)$/g, '') })
 function titled(text: string, reads: Reads): Span[] {
   const spans: Span[] = []
@@ -709,22 +736,60 @@ function titled(text: string, reads: Reads): Span[] {
     const block = fenced(text, at, name, strength)
     if (block) { spans.push(...block.hide); reads(m.index + 1, block.end); continue }
     let from = at + 1, eol = text.indexOf('\n', from)
-    if (eol >= 0 && !text.slice(from, eol).trim()) { from = eol + 1; eol = text.indexOf('\n', from) }
+    for (let empty = 0; empty < 2 && eol >= 0 && !text.slice(from, eol).trim(); empty++) { from = eol + 1; eol = text.indexOf('\n', from) }
     const [start, end, code] = bare(text, from, eol < 0 ? text.length : eol)
     const next = m[2] !== undefined && /^([ \t>]*)[-*+•][ \t]/.exec(text.slice(from, from + 40))
     if (!(next && next[1]!.length <= m[1]!.length) && underName(name, text.slice(start, end), code)) spans.push([start, end])
     reads(m.index + 1, eol < 0 ? text.length : from)
   }
-  TABLE_RULE.lastIndex = 0
-  for (let m = TABLE_RULE.exec(text); m; m = TABLE_RULE.exec(text)) {
+  UNDERLINED.lastIndex = 0
+  for (let m = UNDERLINED.exec(text); m; m = UNDERLINED.exec(text)) {
+    const name = m[2]!, end = UNDERLINED.lastIndex
+    UNDERLINED.lastIndex = m.index + m[0].indexOf('\n', 1)
+    if (!titleStrength(name)) continue
+    if (end === text.length) { reads(m.index + 1, end); continue }
+    if (m[3]!.length < 3) continue
+    let from = end + 1, eol = text.indexOf('\n', from)
+    for (let empty = 0; empty < 2 && eol >= 0 && !text.slice(from, eol).trim(); empty++) { from = eol + 1; eol = text.indexOf('\n', from) }
+    const [start, stop, code] = bare(text, from, eol < 0 ? text.length : eol)
+    if (underName(name, text.slice(start, stop), code)) spans.push([start, stop])
+    reads(m.index + 1, eol < 0 ? text.length : from)
+  }
+  HTML_TITLE.lastIndex = 0
+  for (let m = HTML_TITLE.exec(text); m; m = HTML_TITLE.exec(text)) {
+    if (!titleStrength(m[2]!)) continue
+    HTML_VALUE.lastIndex = HTML_TITLE.lastIndex
+    const value = HTML_VALUE.exec(text), end = value ? HTML_VALUE.lastIndex : HTML_TITLE.lastIndex
+    if (value && underName(m[2]!, value[1]!, /<(?:pre|code)\b/i.test(value[0]))) spans.push([end - value[1]!.length, end])
+    const rest = value ? '' : text.slice(end, end + 700)
+    reads(m.index, value || !/^\s*(?:<[^<>\n]*>\s*){0,3}(?:<[^<>\n]*)?$/.test(rest) ? end : text.length)
+  }
+  FIELDS.lastIndex = 0
+  for (let m = FIELDS.exec(text); m; m = FIELDS.exec(text)) {
+    const apart = /[,;\t]/.exec(m[1]!)![0], split = (line: string) => line.replace(/\r$/, '').split(apart), names = split(m[1]!).map((name) => name.replace(/^(["'])(.*)\1$/, '$2'))
+    if (names.some((name) => !/^[A-Za-z_][\w -]*$/.test(name)) || !names.some(ofField)) continue
+    let line = FIELDS.lastIndex + 1, end = FIELDS.lastIndex
+    for (let row = 0; row < TABLE_ROWS && line - m.index < TABLE_LENGTH; row++) {
+      const newline = text.indexOf('\n', line), eol = newline < 0 ? text.length : newline, values = split(text.slice(line, Math.min(eol, line + 4000)))
+      if (newline >= 0 && values.length !== names.length) break
+      let at = line
+      values.forEach((value, n) => { const [start, stop] = bare(text, at, at + value.length); if (names[n] && ofField(names[n]!) && underName(names[n]!, text.slice(start, stop), false)) spans.push([start, stop]); at += value.length + 1 })
+      end = eol
+      if (newline < 0) break
+      line = eol + 1
+    }
+    reads(m.index, line >= text.length ? text.length : end)
+    FIELDS.lastIndex = Math.max(FIELDS.lastIndex, end)
+  }
+  for (const rule of [TABLE_RULE, DRAWN_RULE]) for (let m = (rule.lastIndex = 0, rule.exec(text)); m; m = rule.exec(text)) {
     const begin = text.lastIndexOf('\n', m.index - 1) + 1
-    if (m.index - begin > 4000) continue
+    if (m.index - begin > 4000 || (rule === DRAWN_RULE && !/[|│]/.test(text.slice(begin, m.index)))) continue
     const names = heads(text, begin, m.index)
     if (!names.some(ofSecret)) continue
-    let line = TABLE_RULE.lastIndex + 1, end = TABLE_RULE.lastIndex
+    let line = rule.lastIndex + 1, end = rule.lastIndex
     for (let row = 0; row < TABLE_ROWS && line <= text.length && line - begin < TABLE_LENGTH; row++) {
       const newline = text.indexOf('\n', line), eol = newline < 0 ? text.length : newline, said = text.slice(line, eol)
-      if (newline >= 0 && !said.includes('|')) break
+      if (newline >= 0 && !/[|│]/.test(said) && !DRAWN_LINE.test(said)) break
       cells(text, line, eol).forEach(([a, b], n) => { const [start, stop, code] = bare(text, a, b); if (names[n] && underName(names[n]!, text.slice(start, stop), code)) spans.push([start, stop]) })
       end = eol
       if (newline < 0) break
@@ -732,10 +797,112 @@ function titled(text: string, reads: Reads): Span[] {
       if (line >= text.length) { end = text.length; break }
     }
     reads(begin, end)
-    TABLE_RULE.lastIndex = Math.max(TABLE_RULE.lastIndex, end)
+    rule.lastIndex = Math.max(rule.lastIndex, end)
   }
   const last = text.lastIndexOf('\n'), before = last > 0 ? text.lastIndexOf('\n', last - 1) + 1 : 0
-  if (last > 0 && last - before < 4000 && text.length - last < 2000 && /^[\s>|:-]*$/.test(text.slice(last)) && text.slice(before, last).includes('|') && heads(text, before, last).some(ofSecret)) reads(before, text.length)
+  if (last > 0 && last - before < 4000 && text.length - last < 2000 && /^[\s>|:=+─═├╞┼╪┤╡-]*$/.test(text.slice(last)) && /[|│]/.test(text.slice(before, last)) && heads(text, before, last).some(ofSecret)) reads(before, text.length)
+  return spans
+}
+const BY_HAND: Array<[rule: RegExp, could: (value: string) => boolean]> = [
+  [/(?<![\w$.-])(?:PIN|PUK|[Pp]in|[Pp]uk)(?:[ _-]?(?:CODE|[Cc]ode))?[*_"'`\\]{0,4}(?:[ \t]{0,8}(?::=|[:=–—])(?!=)[*_]{0,3}|[ \t]{1,8}(?:is|was)(?=[ \t]))[ \t]{0,8}[*_"'`\\]{0,4}(\d{4,12})(?![\w%]|[.,:/-]\d)/g, () => true],
+  [/(?<![\w$.-])(?:wpa_)?(?:psk|pw)[*_"'`\\]{0,4}[ \t]{0,8}(?::=|[:=–—])(?!=)[*_]{0,3}[ \t]{0,8}[*_"'`\\]{0,4}(?=[^\s"'`\\]{0,200}\d)(?=[^\s"'`\\]{0,200}[A-Za-z])([^\s"'`\\,;<>(){}[\]*|]{6,128})(?![\w([])/gi, (value) => !/^[~.]{0,2}\//.test(value) && !PLACE.test(value) && secretLike(value, COUNTED, true)],
+  [/(?<![\w./@:%+-])(?!(?:mailto|sips?|xmpp|acct|npm|ssh|git|tel|cc|bcc|from|to):)[A-Za-z_][\w.-]{0,60}:([^\s:@/"'`\\]{4,200})(?=@(?:localhost|[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}):\d{2,5}(?!\w))/gi, (value) => secretLike(value, COUNTED, true)],
+  [/:(?:\\{1,4}\/){2}[^\s:@/\\"'`<>[]{0,256}:([^\s@/\\"'`<>]{1,1024})(?=@)/g, () => true],
+  [/%3A(?:%2F){2}(?:[^\s:%@&?#"'`/]|%(?!40|3A|2F|3F|23)[\dA-F]{2}){0,256}(?::|%3A)((?:[^\s%@&?#"'`/]|%(?!40|2F|3F|23)[\dA-F]{2}){1,1024})(?=@|%40)/gi, () => true],
+  [/\bwpa_passphrase[ \t]{1,8}(?:"[^"\n]{1,64}"|'[^'\n]{1,64}'|[^\s"']{1,64})[ \t]{1,8}["']?([^\s"'`|;<>]{8,63})/g, (value) => secretLike(value, WEAK, false)],
+  [/\bnet1?(?:\.exe)?[ \t]{1,8}user[ \t]{1,8}(?:"[^"\n]{1,64}"|[^\s"'/]{1,64})[ \t]{1,8}["']?(?=[^\s"'\/]{0,200}\d|[^\s"'\/]{1,200}["']?[ \t]{1,8}\/(?:add|domain|active|expires)\b)([^\s"'\/][^\s"']{3,200})/gi, (value) => secretLike(value, COUNTED, true)],
+  [/(?<=^|[\s{,\\])\\{0,7}["']_?auth\\{0,7}["'][ \t]{0,8}:[ \t]{0,8}\\{0,7}["'](?=[^\s"']{0,400}\d)([A-Za-z\d+/]{8,2000}={0,2})(?=\\{0,7}["'])/g, () => true],
+]
+const IN_CODE = 2
+const LOGIN_PAIR = /(?<!\w)(?:user(?:[ _-]?name)?|login|e-?mail|account)[ \t]{0,4}[/&+][ \t]{0,4}(?:password|passphrase|passcode|pass|pw)[*_`"']{0,4}[ \t]{0,8}(?:[:=–—][*_]{0,3}[ \t]{0,8}(?:\r?\n)?|\r?\n)/gi
+const LOGIN_VALUES = /[ \t>*_`"'-]{0,8}[^\s,;|]{1,100}?[*_`"']{0,4}([ \t]{0,8}[/,:|][ \t]{0,8}|[ \t]{1,8})[*_`"']{0,4}([^\s*`"'/,|]{4,200})/y
+function byHand(text: string, page: boolean, reads: Reads): Span[] {
+  const spans: Span[] = []
+  for (const [rule, could] of page ? BY_HAND.slice(IN_CODE) : BY_HAND) for (const m of text.matchAll(rule)) {
+    const end = m.index + m[0].length, value = m[1]!
+    if (!STAND_IN.test(value) && !value.includes(REDACTED) && could(value)) spans.push([end - value.length, end])
+  }
+  LOGIN_PAIR.lastIndex = 0
+  for (let m = LOGIN_PAIR.exec(text); m; m = LOGIN_PAIR.exec(text)) {
+    const at = LOGIN_VALUES.lastIndex = LOGIN_PAIR.lastIndex, value = LOGIN_VALUES.exec(text)
+    if (value && !STAND_IN.test(value[2]!) && !PLACE.test(value[2]!) && secretLike(value[2]!, value[1]!.trim() ? COUNTED : WEAK, false)) spans.push([LOGIN_VALUES.lastIndex - value[2]!.length, LOGIN_VALUES.lastIndex])
+    if (m[0].includes('\n')) reads(m.index, at)
+  }
+  return spans
+}
+const VALUE_FIRST = new RegExp(`(?<![\\w-])${MARK}(?:value|val|default|content)${MARK}[ \\t]{0,8}(?::|=(?=[ \\t]{0,8}["']))[ \\t]{0,8}(?=\\S)`, 'gi')
+const NAME_AFTER = new RegExp(`${MARK}${BETWEEN}${APART}${MARK}(?:name|key|id|label|variable|var|field|header)${MARK}[ \\t]{0,8}[:=][ \\t]{0,8}${MARK}([A-Za-z_][\\w-]{0,80})(?=${MARK}[ \\t]{0,8}(?:[,}\\])\\r\\n#]|$))`, 'iy')
+const FIELD_LINE = /^[ \t]*(?:["'][\w-]{1,60}["']|[A-Za-z_][\w-]{0,60})[ \t]*:/
+const INPUT = /<[A-Za-z][\w.:-]{0,40}(?=[ \t])[^<>\n]{0,200}?[ \t]value=(["'])([^"'\n]{1,400})\1[^<>\n]{0,200}?[ \t](?:name|key|id|type)=["']([A-Za-z_][\w.:-]{0,80})["']/g
+const NAMED_AFTER = /(?<=\S)[ \t]{1,8}(?:(?:is|was|as|=>|->|→|#|\/\/|(?<=["'`][*_]{0,3}[ \t]{1,8})for)[ \t]{1,8}|\()(?=[*_`"']{0,3}[A-Za-z_])/g
+const NAMELIKE = /^[A-Za-z]+\d{0,2}(?:_(?:[A-Za-z]+\d{0,2}|\d{1,2}))*$/
+const VERSIONED = /^[A-Za-z]+\d{0,2}(?:[-_.:](?:[A-Za-z]+\d{0,2}|\d{1,8}[A-Za-z]?))*$/
+const ARTICLE = /^(?:the|a|an|my|your|our|his|her|their|its|this|that)$/i
+const GOES_FURTHER = /^(?:for|of|to|on|in|at|from|by|with|and|or|but|so|now|there|here|until|again|you|we|i|it)$/i
+const QUOTED_ENV = /(?:\bEnvironment=[^\n"']{0,200}|(?<=[ \t])(?:-e|--env|--build-arg|--set)[ \t=]{1,4}|\bexport[ \t]{1,4})(["'])([A-Za-z_]\w{0,80})=(?=\S)/g
+const ENV_LENGTH = 400
+const WORDS_AFTER = /(?:^|\n)[ \t>]{0,8}(?:(?:[-*+•]|\d{1,3}[.)])[ \t]{1,4})?[*_`"']{0,3}([A-Za-z](?:[\w -]{0,60}\w)?)[*_`"']{0,3}:[*_]{0,3}[ \t]{1,8}(?=[^\s"'`([{<])([^\n]{1,200})/g
+const SPACED_NAME = /(?:^|[ _-]|[a-z](?=P))pass(?:word|wd|code)$|(?:^|[ _-])pwd$/i
+const TELLS = /^(?:the|a|an|my|our|is|are|be|been|must|should|can|was|were|to|for|your|you|see|ask|it|this|that|has|have|had|not|no|will|same|if|when|new|required|optional|string)$/i
+const SAID_WORD = /^[\p{L}\p{N}!@#$%^&*+_'’-]{1,60}[.,!?]?$/u
+function behind(text: string, page: boolean, reads: Reads): Span[] {
+  const spans: Span[] = []
+  const give = (start: number, end: number, name: string, quoted: boolean) => {
+    const value = text.slice(start, end), strength = nameStrength(name.replace(/\W+/g, '_'))
+    if (strength && value && !value.startsWith(REDACTED) && !STAND_IN.test(value) && value.toLowerCase() !== name.toLowerCase() && secretLike(value, strength, quoted)) spans.push([start, end])
+  }
+  const lineEnd = (at: number) => { const eol = text.indexOf('\n', at); return eol < 0 ? text.length : eol }
+  let eol = -1
+  VALUE_FIRST.lastIndex = 0
+  while (VALUE_FIRST.test(text)) {
+    const at = VALUE_FIRST.lastIndex
+    if (at > eol) eol = lineEnd(at)
+    const near = text.slice(at, Math.min(eol, at + ENV_LENGTH))
+    let [start, end] = argument(text, at, true)
+    const quoted = start > at
+    if (!quoted && !/[,}]/.test(near)) end = at + near.replace(/[ \t]#.*$/, '').trimEnd().length
+    NAME_AFTER.lastIndex = end
+    const name = NAME_AFTER.exec(text)?.[1]
+    if (name) give(start, end, name, quoted)
+    let to = name ? NAME_AFTER.lastIndex : eol
+    if (!name) for (let line = 0; line < 5 && to < text.length; line++) { const next = lineEnd(to + 1), said = text.slice(to + 1, Math.min(next, to + 200)); to = next; if (next < text.length && !FIELD_LINE.test(said)) break }
+    reads(at, to)
+    VALUE_FIRST.lastIndex = Math.max(at, end)
+  }
+  for (const m of text.matchAll(INPUT)) { const at = m.index + m[0].indexOf(m[2]!, m[0].search(/[ \t]value=/) + 7); give(at, at + m[2]!.length, m[3]!, false) }
+  NAMED_AFTER.lastIndex = 0
+  for (let m = NAMED_AFTER.exec(text); m; m = NAMED_AFTER.exec(text)) {
+    let from = m.index
+    while (from > 0 && m.index - from <= 256 && !/\s/.test(text[from - 1]!)) from--
+    const said = text.slice(from, m.index), lead = /^[*_("'`]*/.exec(said)![0], value = said.slice(lead.length).replace(/[*_"'`]{1,4}$/, ''), code = /["'`]/.test(lead)
+    if (value.length < 5 || value.length > 256) continue
+    const after = /^[^.,;:!?)\n]*/.exec(text.slice(NAMED_AFTER.lastIndex, NAMED_AFTER.lastIndex + 80))![0].replace(/[*_`"']+(?=\s|$)|(?<=^|\s)[*_`"']+/g, '').trim().split(/\s+/)
+    if (ARTICLE.test(after[0]!)) after.shift()
+    const more = after.findIndex((word) => GOES_FURTHER.test(word)), name = after.slice(0, more < 0 ? undefined : more).join(' ')
+    const last = name.split(' ').at(-1)!
+    if (m[0].endsWith('(') && (/^secrets?$|s$/i.test(last) || !/\d/.test(value))) continue
+    const spoken = /^[ \t]+(?:is|was|as|for)\b/.test(m[0]), named = nameStrength(value) > 0
+    if (spoken ? named && /^[A-Za-z]+(?:_[A-Za-z\d]+)*$/.test(value) : NAMELIKE.test(value) && (named || value.includes('_'))) continue
+    if (!CREDENTIAL.test(last) && !CREDENTIAL_WORDS.has(last.toLowerCase()) && VERSIONED.test(value)) continue
+    if (/^[A-Za-z_][\w -]*$/.test(name) && name.split(' ').length <= 4 && nameStrength(last) && underName(name, value, code)) spans.push([from + lead.length, from + lead.length + value.length])
+  }
+  QUOTED_ENV.lastIndex = 0
+  for (let m = QUOTED_ENV.exec(text); m; m = QUOTED_ENV.exec(text)) {
+    const at = QUOTED_ENV.lastIndex, near = text.slice(at, at + ENV_LENGTH)
+    let end = 0
+    while (end < near.length && near[end] !== m[1]) end += near[end] === '\\' ? 2 : 1
+    const closed = end < near.length
+    if (!closed) end = Math.min(...[near.indexOf('\n'), near.length].filter((n) => n >= 0))
+    if (nameStrength(m[2]!) === STRONG) { give(at, at + end, m[2]!, true); reads(m.index, closed ? at + end : at + near.length) }
+    QUOTED_ENV.lastIndex = at + end
+  }
+  WORDS_AFTER.lastIndex = 0
+  if (!page) for (let m = WORDS_AFTER.exec(text); m; m = WORDS_AFTER.exec(text)) {
+    const start = WORDS_AFTER.lastIndex - m[2]!.length, line = m[2]!.replace(/[ \t]\(.*$/, '').trimEnd(), words = line.split(/[ \t]+/)
+    if (!SPACED_NAME.test(m[1]!) || words.length < 2 || words.length > 8 || words.some((word) => TELLS.test(word) || !SAID_WORD.test(word) || NO_TEXT.test(word))) continue
+    if (/\d/.test(words[0]!) && words.slice(1).every((word) => PLAIN_WORD.test(word) && !/^[A-Z]/.test(word))) continue
+    give(start, start + line.length, 'password', false)
+  }
   return spans
 }
 function upTo(text: string, at: number, mark: string) {
@@ -782,7 +949,7 @@ export function maskShapes(text: string, at = 0, blocks?: Span[]) {
 
 const REMARK_BETWEEN = /(?<=([=:,(|?][ \t]{0,8})?)\/\*(?:[^*\n]|\*(?!\/)){0,400}\*\/(?=([ \t]{0,8}(?:[=:|?!\]]|\/\*))?)/g
 const withoutRemarks = (text: string) => (text.includes('/*') ? text.replace(REMARK_BETWEEN, (remark, before?: string, after?: string) => (before ?? after ? ' '.repeat(remark.length) : remark)) : text)
-const spansOf = (text: string, page: boolean, reads: Reads): Span[] => [...argued(text, page, reads), ...assigned(text, page, reads), ...besides(text), ...titled(text, reads)]
+const spansOf = (text: string, page: boolean, reads: Reads): Span[] => [...argued(text, page, reads), ...assigned(text, page, reads), ...besides(text), ...titled(text, reads), ...byHand(text, page, reads), ...behind(text, page, reads)]
 export function spansIn(text: string, page = false, reads: Reads = () => {}): Span[] {
   const plain = withoutRemarks(text), spans = spansOf(text, page, reads)
   return plain === text ? spans : [...spans, ...spansOf(plain, page, reads)]
@@ -810,6 +977,7 @@ export class MaskedText {
   private constructor(private readonly kept: string, private readonly keptShown: string, private readonly open: string, private readonly openShown: string) {}
   get length() { return this.kept.length + this.open.length }
   get shown() { return this.keptShown + this.openShown }
+  get clear() { return this.kept === this.keptShown && this.open === this.openShown }
 
   write(offset: number, text: string): { text: MaskedText; from: number; rest: string } {
     const base = offset < this.kept.length ? new MaskedText('', '', this.kept + this.open, this.shown) : this
