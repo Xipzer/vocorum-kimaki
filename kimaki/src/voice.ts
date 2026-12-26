@@ -368,19 +368,19 @@ function pcmToWav({ stream, label }: { stream: NodeJS.ReadableStream; label: str
 
 // prism constructors throw synchronously when the opus library or the
 // ffmpeg binary is missing.
-async function oggToWav(input: Buffer): Promise<TranscriptionError | Buffer> {
+async function opusToWav(input: Buffer, label: 'OGG' | 'WebM'): Promise<TranscriptionError | Buffer> {
   const pipeline = errore.try(
     () => {
-      const demuxer = new prism.opus.OggDemuxer()
+      const demuxer = label === 'OGG' ? new prism.opus.OggDemuxer() : new prism.opus.WebmDemuxer()
       const decoder = new prism.opus.Decoder({ rate: 48_000, channels: 1, frameSize: 960 })
       demuxer.on('error', (error) => decoder.emit('error', error))
       Readable.from(input).pipe(demuxer).pipe(decoder)
       return decoder
     },
-    (cause) => new TranscriptionError({ reason: 'the OGG Opus decoder could not start', cause }),
+    (cause) => new TranscriptionError({ reason: `the ${label} Opus decoder could not start`, cause }),
   )
   if (pipeline instanceof Error) return pipeline
-  return pcmToWav({ stream: pipeline, label: 'OGG Opus decode' })
+  return pcmToWav({ stream: pipeline, label: `${label} Opus decode` })
 }
 
 async function m4aToWav(input: Buffer): Promise<TranscriptionError | Buffer> {
@@ -407,7 +407,8 @@ async function openAIAudio({ audio, mediaType }: { audio: Buffer; mediaType: str
 }
 
 function decoded(audio: Buffer, mediaType: string): Promise<TranscriptionError | Buffer> {
-  if (mediaType === 'audio/ogg') return oggToWav(audio)
+  if (mediaType === 'audio/ogg') return opusToWav(audio, 'OGG')
+  if (mediaType === 'audio/webm') return opusToWav(audio, 'WebM')
   if (mediaType === 'audio/mp4') return m4aToWav(audio)
   return Promise.resolve(new TranscriptionError({ reason: `unsupported audio type ${mediaType}` }))
 }
