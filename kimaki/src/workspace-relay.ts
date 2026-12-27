@@ -11,7 +11,39 @@ const logger = createLogger('SITES')
 const IDLE_MS = 10 * 60_000
 const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'proxy-authorization', 'proxy-authenticate'])
 
-export const NAV_SCRIPT = '<script>(()=>{const s=()=>{try{parent.postMessage({type:"vocorum/site-location",href:location.href},"*")}catch{}};addEventListener("load",s);addEventListener("popstate",s);addEventListener("hashchange",s);for(const k of["pushState","replaceState"]){const o=history[k];history[k]=function(...a){const r=o.apply(this,a);s();return r}}})()</script>'
+export const NAV_SCRIPT = `<script>(()=>{
+let KEY="vocorum/site-steps";const doc=Math.random(),put=History.prototype.replaceState;
+for(let w=window;w!==w.parent;w=w.parent){try{if(w.parent.location.origin!==location.origin)break}catch{break}for(let i=0;i<w.parent.length;i++)if(w.parent[i]===w)KEY+="/"+i}
+const tell=()=>{try{parent.postMessage({type:"vocorum/site-location",href:location.href},"*")}catch{}};
+let steps=[{url:location.href,state:history.state,doc}],at=0;
+const keep=(going)=>{try{sessionStorage.setItem(KEY,JSON.stringify({steps,at,going}))}catch{}};
+try{const was=JSON.parse(sessionStorage.getItem(KEY)),here=was&&was.steps[was.at];
+const sent=here&&!was.going&&here.url!==location.href&&was.left>performance.timeOrigin;
+if(sent)was.steps.splice(++was.at,was.steps.length,{});
+if(here&&(sent||was.going||here.url===location.href)){steps=was.steps;at=was.at;Object.assign(steps[at],{url:location.href,doc});if(!sent&&here.state!=null)put.call(history,here.state,"")}}catch{}
+keep();
+const write=(state,url)=>{put.call(history,state,"",url);return{state,url:location.href,doc}};
+const add=(step,going)=>{Object.assign(steps[at],{x:scrollX,y:scrollY});steps.splice(++at,steps.length,step);keep(going)};
+const follow=(url)=>{if(url===location.href)return location.replace(url);const same=url.includes("#")&&url.split("#")[0]===location.href.split("#")[0];
+if(!same){add({url,state:null},true);return location.replace(url)}
+add({url,state:null,doc});location.replace(url);tell()};
+history.pushState=(state,_,url)=>{add(write(state,url));tell()};
+history.replaceState=(state,_,url)=>{steps[at]=write(state,url);keep();tell()};
+history.go=(by)=>{by=Math.trunc(by)||0;if(!by)return location.reload();setTimeout(()=>{const to=steps[at+by],from=location.href;if(!to)return;
+Object.assign(steps[at],{x:scrollX,y:scrollY});at+=by;if(to.doc!==doc){keep(true);return location.replace(to.url)}
+write(to.state,to.url);keep();dispatchEvent(new PopStateEvent("popstate",{state:to.state}));
+if(from.split("#")[1]!==to.url.split("#")[1])dispatchEvent(new HashChangeEvent("hashchange",{oldURL:from,newURL:to.url}));
+scrollTo({left:to.x||0,top:to.y||0,behavior:"instant"})})};
+history.back=()=>history.go(-1);history.forward=()=>history.go(1);
+const ours=(url)=>{try{return new URL(url).origin===location.origin}catch{return false}};
+if(window.navigation)navigation.addEventListener("navigate",(e)=>{if(e.navigationType!=="push"||!e.cancelable||e.formData||e.downloadRequest!=null||!ours(e.destination.url))return;
+e.preventDefault();const{url}=e.destination;setTimeout(()=>follow(url))}),navigation.addEventListener("navigatesuccess",()=>{steps[at].url=location.href;keep();tell()});
+else addEventListener("click",(e)=>{const a=e.composedPath().find((el)=>el instanceof HTMLAnchorElement||el instanceof HTMLAreaElement);
+if(!a||!a.href||e.defaultPrevented||e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||a.hasAttribute("download")||!/^(_self)?$/i.test(a.target)||!ours(a.href))return;e.preventDefault();follow(a.href)});
+addEventListener("pagehide",()=>{try{sessionStorage.setItem(KEY,JSON.stringify({...JSON.parse(sessionStorage.getItem(KEY)),left:Date.now()}))}catch{}});
+addEventListener("load",tell);addEventListener("popstate",tell);addEventListener("hashchange",tell);
+addEventListener("message",(e)=>{if(e.source===parent&&e.data&&e.data.type==="vocorum/site-history")history.go(e.data.go)})
+})()</script>`
 
 export function injectNav(html: Buffer): Buffer {
   const text = html.toString('utf8')

@@ -53,12 +53,13 @@ import { dispatch, send } from './prompt.ts'
 import { deletePrompt, editPrompt, unanswered } from './queue-edit.ts'
 import { cacheVoiceSource, fanOutToPeers } from './mirror.ts'
 import { loadPeerBindings, missingSession } from './peer-bindings.ts'
-import { REMOTE_PROMPT_FILE, REMOTE_RESULT_PREFIX, REMOTE_SEND_PREFIX } from './remote-send.ts'
+import { REMOTE_PROMPT_FILE, REMOTE_RESULT_PREFIX, REMOTE_SEND_PREFIX, smallPictureOf } from './remote-send.ts'
 import { echoPayloads, formatEcho } from './queue.ts'
 import { parseTextMessage, type Route } from './routes.ts'
 import { btwOfReply, primaryAgents, startCoordinator, startSession } from './sessions.ts'
-import { isVoiceAttachment, notePcm, parseVoiceMessage, transcribe, voiceFailureText, voiceMediaType, VoiceNoteIncompleteError, wavOf, type AttachmentLike } from './voice.ts'
+import { isVoiceAttachment, notePcm, parseVoiceMessage, transcribe, voiceFailureText, voiceMediaType, VoiceNoteIncompleteError, wavOf, type AttachmentLike, type TranscriptionProject } from './voice.ts'
 import { MARKS_MS, placeMarks, readVoiceMarks } from './voice-marks.ts'
+import { spelledByHub } from './voice-names.ts'
 import { attachmentName, type VoiceNote } from './voice-note.ts'
 import { createDeliveries, withDelivery, type Capture, type Obligation } from './delivery.ts'
 import { obligationReceipt, type Receipt } from './obligation.ts'
@@ -119,9 +120,11 @@ async function saveAttachments({
   dataDir,
   messageId,
   attachments,
+  hub,
 }: {
   dataDir: string
   messageId: string
+  hub: boolean
   attachments: readonly Attachment[]
 }): Promise<AttachmentError | PromptFile[]> {
   if (attachments.length === 0) return []
@@ -130,24 +133,40 @@ async function saveAttachments({
     .mkdir(directory, { recursive: true })
     .catch((e) => new AttachmentError({ file: directory, cause: e }))
   if (created instanceof Error) return created
-  const saved: PromptFile[] = []
-  for (const [index, attachment] of attachments.entries()) {
-    const source = { id: attachment.id, ...(attachment.contentType && { contentType: attachment.contentType }) }
-    const bytes = await downloadWithRetry(attachment.url)
-    if (bytes instanceof Error) {
-      logger.warn(`attachment ${attachment.name} of message ${messageId} not downloaded`, bytes)
-      saved.push({ uri: '', name: attachment.name, source, missing: true })
-      continue
-    }
-    // Index prefix: two attachments may share a name.
-    const file = path.join(directory, `${index}-${path.basename(attachment.name) || 'attachment'}`)
-    const written = await fs.promises
-      .writeFile(file, bytes)
-      .catch((e) => new AttachmentError({ file: attachment.name, cause: e }))
-    if (written instanceof Error) return written
-    saved.push({ uri: pathToFileURL(file).href, name: attachment.name, source })
+  let large = Promise.resolve<unknown>(null)
+  const saved = await Promise.all(attachments.map((attachment, index) => {
+    const save = () => saveAttachment({ attachment, messageId, hub, file: path.join(directory, `${index}-${path.basename(attachment.name) || 'attachment'}`) })
+    return attachment.size > LARGE_BYTES ? (large = large.then(save)) as ReturnType<typeof save> : save()
+  }))
+  return saved.find((file) => file instanceof Error) ?? (saved as PromptFile[])
+}
+
+const LARGE_BYTES = 20 * 1024 * 1024
+
+async function saveAttachment({ attachment, messageId, hub, file }: { attachment: Attachment; messageId: string; hub: boolean; file: string }): Promise<AttachmentError | PromptFile> {
+  const source = { id: attachment.id, ...(attachment.contentType && { contentType: attachment.contentType }) }
+  const [bytes, small] = await Promise.all([downloadWithRetry(attachment.url), hub && isPicture(attachment) ? smallPicture(attachment.url) : null])
+  if (bytes instanceof Error) {
+    logger.warn(`attachment ${attachment.name} of message ${messageId} not downloaded`, bytes)
+    return { uri: '', name: attachment.name, source, missing: true }
   }
-  return saved
+  const beside = smallPictureOf(file)
+  const written = await Promise.all([fs.promises.writeFile(file, bytes), small && fs.promises.writeFile(beside, small)])
+    .catch((e) => new AttachmentError({ file: attachment.name, cause: e }))
+  if (written instanceof Error) return written
+  return { uri: pathToFileURL(file).href, name: attachment.name, source, ...(small && { small: pathToFileURL(beside).href }) }
+}
+
+const SMALL_PICTURE_MS = 3_000
+const isPicture = (attachment: Attachment) => /^image\/(png|jpe?g|webp)\b/.test(attachment.contentType ?? '')
+async function smallPicture(url: string): Promise<Buffer | null> {
+  const address = new URL(url)
+  address.searchParams.set('agent', '1')
+  const done = new AbortController()
+  const response = await fetch(address, { signal: AbortSignal.any([done.signal, AbortSignal.timeout(SMALL_PICTURE_MS)]) }).catch(() => null)
+  if (response?.ok && response.headers.get('x-vocorum-copy') === 'agent') return response.arrayBuffer().then(Buffer.from, () => null)
+  done.abort()
+  return null
 }
 
 class AttachmentError extends errore.createTaggedError({
@@ -162,11 +181,13 @@ async function remotePromptText(url: string) {
   return response.text().catch((cause) => new AttachmentError({ file: REMOTE_PROMPT_FILE, cause }))
 }
 
+const NOT_TRUSTED = /^(CERT_|ERR_TLS_CERT_|UNABLE_TO_(GET_ISSUER_CERT|VERIFY_LEAF_SIGNATURE)|(DEPTH_ZERO_)?SELF_SIGNED_CERT)/
+const notTrusted = (e: unknown): boolean => e instanceof Error && (NOT_TRUSTED.test(String((e as { code?: unknown }).code ?? '')) || notTrusted(e.cause))
 const RETRY_SCALE = Number(process.env['KIMAKI_DOWNLOAD_RETRY_SCALE'] ?? 1)
 export async function downloadWithRetry(url: string, { delays = [2_000, 5_000, 12_000].map((ms) => ms * RETRY_SCALE), get = download }: { delays?: readonly number[]; get?: (url: string) => Promise<AttachmentError | Buffer> } = {}): Promise<AttachmentError | Buffer> {
   let result = await get(url)
   for (const delay of delays) {
-    if (!(result instanceof Error) || /\(HTTP 4\d\d\)/.test(result.message)) return result
+    if (!(result instanceof Error) || /\(HTTP 4\d\d\)/.test(result.message) || notTrusted(result)) return result
     logger.log(`attachment download failed (${result.message}), trying again in ${delay / 1000}s`)
     await sleep(delay)
     result = await get(url)
@@ -198,9 +219,11 @@ function attachmentLike(attachment: Attachment): AttachmentLike {
 // Voice: transcribe first. The transcription picks the route (spec 9.4).
 async function voiceRoute(
   bot: Bot,
-  { message, attachment, directory, inSession, onRetry }: { message: Message; attachment: Attachment; directory: string; inSession: boolean; onRetry: (text: string) => void },
+  { message, attachment, projectDirectory, sessionId, onRetry }: { message: Message; attachment: Attachment; projectDirectory: string; sessionId: string | undefined; onRetry: (text: string) => void },
 ): Promise<Error | { route: Route; voiceNote: VoiceNote; heard: string }> {
+  const begun = Date.now()
   let audio = await downloadWithRetry(attachment.url)
+  const fetched = Date.now() - begun
   if (audio instanceof Error) return /\(HTTP 4(04|10)\)/.test(audio.message) ? new VoiceNoteIncompleteError({ state: 'incomplete', cause: audio }) : audio
   const whole = (bytes: Buffer) => bytes.length > 0 && !(attachment.size > 0 && bytes.length < attachment.size)
   if (!whole(audio)) {
@@ -209,18 +232,23 @@ async function voiceRoute(
     if (!(again instanceof Error)) audio = again
     if (!whole(audio)) return new VoiceNoteIncompleteError({ state: audio.length === 0 ? 'empty' : 'incomplete' })
   }
-  const agents = await primaryAgents(bot, directory)
-  if (agents instanceof Error) return agents
+  let known: ReturnType<TranscriptionProject> | undefined
+  const project: TranscriptionProject = () => (known ??= (async () => {
+    const directory = sessionId ? await workingDirectory(bot, { sessionId, projectDirectory }) : projectDirectory
+    if (directory instanceof Error) return directory
+    const agents = await primaryAgents(bot, directory)
+    if (agents instanceof Error) return agents
+    // The ID is what switchAgent and session.create take.
+    return { directory, agents: agents.map((agent) => ({ name: agent.id, description: agent.description ?? '' })) }
+  })())
   const contentType = voiceMediaType(attachment)
   const asked = {
     db: bot.db,
     token: bot.token,
     opencodeDbFile: bot.opencodeDbFile,
     baseUrls: bot.transcriptionBaseUrls,
-    directory,
-    // The ID is what switchAgent and session.create take.
-    agents: agents.map((agent) => ({ name: agent.id, description: agent.description ?? '' })),
-    inSession,
+    project,
+    inSession: Boolean(sessionId),
   }
   const result = await transcribe({
     ...asked,
@@ -229,8 +257,9 @@ async function voiceRoute(
     onRetry: ({ delayMs, attempt }) => onRetry(`transcription failed, retrying in ${delayMs / 1000}s (attempt ${attempt})`),
   })
   if (result instanceof Error) return result
-  logger.log(`voice message ${message.id} -> ${result.route}${result.agent ? ` (${result.agent})` : ''}`)
-  const heard = await markedWords(bot, { message, note: attachment, text: result.transcription, audio, contentType, hear: (part) => transcribe({ ...asked, audio: part, mediaType: 'audio/wav', only: result.by ?? '' }) })
+  logger.log(`voice message ${message.id} -> ${result.route}${result.agent ? ` (${result.agent})` : ''}, fetched in ${fetched} ms, words after ${Date.now() - begun}`)
+  const placed = await markedWords(bot, { message, note: attachment, text: result.transcription, audio, contentType, hear: (part) => transcribe({ ...asked, audio: part, mediaType: 'audio/wav', only: result.by ?? '' }) })
+  const heard = await spelledByHub(bot, { messageId: message.id, text: placed })
   const text = [message.content.trim(), heard].filter(Boolean).join('\n')
   const voiceNote: VoiceNote = {
     transcript: text,
@@ -342,7 +371,7 @@ async function handleRemoteEnvelope(bot: Bot, { message, channelId, threadId, cu
   const cut = cutOff ? new ConfigError({ reason: 'Kimaki stopped here while it was starting this, so it may have begun. Look there before you send it again.' }) : null
   const input = cut ?? (prompt instanceof Error ? prompt : parseInput(sendInput, { ...value.options, ...target, prompt }))
   const attachments = [...message.attachments.values()].filter((attachment) => attachment !== promptAttachment)
-  const saved = await saveAttachments({ dataDir: bot.dataDir, messageId: message.id, attachments })
+  const saved = await saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId: message.id, attachments })
   const lost = saved instanceof Error ? null : saved.find((file) => file.missing)
   const files = lost ? new AttachmentError({ file: lost.name }) : saved
   const result = input instanceof Error ? input : files instanceof Error ? files : await send(bot, { ...input, files }, { localOnly: true, shownIn: message.id })
@@ -447,11 +476,10 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
     else await reportError(error)
   }
   const target = repliedTo(bot, message)
-  const files = await saveAttachments({
-    dataDir: bot.dataDir,
-    messageId: message.id,
-    attachments: attachments.filter((attachment) => attachment !== voice),
-  })
+  const [files, spoken] = await Promise.all([
+    saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId: message.id, attachments: attachments.filter((attachment) => attachment !== voice) }),
+    voice && status ? voiceRoute(bot, { message, attachment: voice, projectDirectory: project.directory, sessionId, onRetry: (text) => void status.retrying(text) }) : null,
+  ])
   if (files instanceof Error) return routeError(files)
   const missing = files.filter((file) => file.missing).map((file) => file.name)
   if (missing.length > 0) {
@@ -459,11 +487,6 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
     if (!voice && !message.content.trim() && missing.length === files.length) return receipt(sessionId ?? null,'No attachments could be downloaded.')
   }
   if (conversation && !voice && (await routePostReply(bot, message, files))) return receipt(sessionId ?? null,'This reply was handled as a post, not a prompt for this thread.')
-  const directory = sessionId && voice ? await workingDirectory(bot, { sessionId, projectDirectory: project.directory }) : project.directory
-  if (directory instanceof Error) return routeError(directory)
-  const spoken = voice && status
-    ? await voiceRoute(bot, { message, attachment: voice, directory, inSession: Boolean(sessionId), onRetry: (text) => void status.retrying(text) })
-    : null
   if (spoken instanceof Error) return routeError(spoken)
   const parsed = spoken?.route ?? parseTextMessage({ content: message.content }) ?? (files.length > 0 ? { kind: 'steer' as const, text: '' } : null)
   const delivery = conversation ? captured.delivery : undefined
@@ -481,8 +504,8 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
     // A long transcript continues in more messages after the reply.
     for (const [index, payload] of echoPayloads(formatEcho({ username: author.username, text: spoken.heard }), bot.textLimit).entries()) {
       const options = { ...payload, allowedMentions: { parse: [] }, flags: ('flags' in payload ? payload.flags : 0) | SILENT_MESSAGE_FLAGS }
-      if (index === 0) await message.reply(options)
-      else if (channel.isSendable()) await channel.send(options)
+      const sent = index === 0 ? message.reply(options) : channel.isSendable() ? channel.send(options) : null
+      void sent?.catch((error: Error) => logger.warn(`words of voice message ${message.id} not posted`, error))
     }
   }
 
@@ -671,7 +694,7 @@ export function createIngress() {
           before: old.content,
           voice: full.attachments.find((attachment) => isVoiceAttachment(attachmentLike(attachment))),
           waited: [old.content, full.content].some((content) => content && parseTextMessage({ content })?.kind === 'queue') || deliveries.of(full.id) === 'queue',
-          save: (attachments) => saveAttachments({ dataDir: bot.dataDir, messageId: full.id, attachments }),
+          save: (attachments) => saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId: full.id, attachments }),
         })
       } })
     })

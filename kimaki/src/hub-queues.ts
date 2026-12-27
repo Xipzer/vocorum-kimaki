@@ -193,6 +193,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     timers.set(threadId, setTimeout(() => void flush(threadId), wait).unref())
   }
 
+  let saidProjects: string | undefined
   async function readSleeps() {
     if (!bot) return
     const thread = Object.fromEntries(Object.entries(bot.store.getState().roots).map(([t, s]) => [s, t]))
@@ -223,16 +224,22 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     hubSender(bot).submit('hello', { latest: true, most: ALIVE_MOST, send: handshake })
   }
 
-  async function channelChats() {
+  async function channelsSaid() {
     const rows = await bot!.db.query.channel_directories.findMany({ where: { channel_type: 'text' } }).catch(() => null)
-    return rows?.map((row) => row.channel_id).filter((id) => isCoordinatorChannel(bot!, id))
+    const projects = rows?.map((row) => row.channel_id).sort()
+    return projects && { projects, chats: projects.filter((id) => isCoordinatorChannel(bot!, id)) }
+  }
+
+  async function projectsChanged() {
+    const now = (await channelsSaid())?.projects.join()
+    if (on && now !== undefined && saidProjects !== undefined && now !== saidProjects) hello()
   }
 
   async function handshake() {
     const node = await nodeForHello()
-    const chats = await channelChats()
-    if (!chats) return false
-    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...extraFeatures()] , ...(node && { node }), chats })
+    const channels = await channelsSaid()
+    if (!channels) return false
+    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...extraFeatures()] , ...(node && { node }), ...channels })
     if (!response || transient(response.status)) return false
     if (!response.ok) {
       if (response.status !== 404) return false
@@ -243,6 +250,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     }
     const answer = await response.json().catch(() => null) as { features?: unknown; activityEpoch?:unknown; mentionLinks?:unknown } | null
     if (!answer) return false
+    saidProjects = channels.projects.join()
     bot?.mentions?.update(answer.mentionLinks)
     activity?.start(Array.isArray(answer.features) && answer.features.includes('activity-v1') && answer.activityEpoch, Array.isArray(answer.features) && answer.features.includes(BACKGROUND_FEATURE))
     bot!.outbox?.setSendOnce(Array.isArray(answer.features) && answer.features.includes('send-once'))
@@ -422,7 +430,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
         views = state.threads
         for (const [t, v] of Object.entries(state.threads)) if (before[t]?.inbox !== v.inbox) changed(t)
       })
-      const poll = setInterval(() => void (on && readSleeps()), SLEEP_POLL_MS)
+      const poll = setInterval(() => { if (!on) return; void readSleeps(); void projectsChanged() }, SLEEP_POLL_MS)
       poll.unref()
       return () => {
         on = false

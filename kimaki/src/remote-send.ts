@@ -28,6 +28,8 @@ export const REMOTE_TIMEOUT_MS = 20_000
 
 export type RemoteResult = { threadId: string; sessionId: string | null; note?: string; waiting?: { machine: string; messageId: string; note: string } }
 
+export const smallPictureOf = (file: string) => `${file}.small.jpg`
+
 // A PromptFile URI as a local path.
 export function promptFilePath(file: { uri: string }): string {
   return file.uri.startsWith('file:') ? fileURLToPath(file.uri) : file.uri

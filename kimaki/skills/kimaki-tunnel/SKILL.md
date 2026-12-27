@@ -1,11 +1,11 @@
 ---
 name: kimaki-tunnel
-description: Share a local dev server with the user through a public URL. Localhost URLs are useless from Discord. Use when the user should open a localhost app in a browser, test a webhook or OAuth callback against a local server, or preview a dev server from Discord. Runs `kimaki tunnel` in a named background tuistory session. ALWAYS load before starting a dev server the user must open. Only for Kimaki Discord sessions.
+description: Share a local dev server with the user through a public URL. Localhost URLs are useless from Discord. Only when the user asked for a public link, or said yes to one: anyone with the address can open the app. In Vocorum show a local app in the Workspace instead (kimaki_workspace, op site). Runs `kimaki tunnel` in a named background tuistory session. Only for Kimaki Discord sessions.
 ---
 
 # Dev servers with tunnel access
 
-Localhost URLs are useless from Discord. Wrap the dev server in `kimaki tunnel` to get a public `https://<name>.<id>.opentunnel.xyz` URL, and run it in a named background `tuistory` session so you can wait for output, read logs and stop it later. Name the session descriptively (e.g. `projectname-dev`) and reuse it. Run `tuistory --help` first (or `bunx tuistory` when it is not installed). Invoke `kimaki` directly, not via `npx` or `bunx`.
+The app is on the open internet then: ask first, unless the user asked for the link. Wrap the dev server in `kimaki tunnel` to get a public `https://<name>.<id>.opentunnel.xyz` URL, and run it in a named background `tuistory` session so you can wait for output, read logs and stop it later. Name the session descriptively (e.g. `projectname-dev`) and reuse it. Run `tuistory --help` first (or `bunx tuistory` when it is not installed). Invoke `kimaki` directly, not via `npx` or `bunx`.
 
 - **Validate on localhost.** The agent runs on the same machine as the server, so playwriter, curl and tests must use the `Local:` URL. It is much faster. The tunnel URL is only for the user.
 - Use random names by default. Pass `-t <name>` only for services that are safe to be publicly discoverable.

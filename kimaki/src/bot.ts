@@ -50,7 +50,7 @@ const logger = createLogger('BOT')
 
 export type Author = { id: string; username: string }
 
-export type PromptFile = { uri: string; name: string; source?: { id: string; contentType?: string }; missing?: true }
+export type PromptFile = { uri: string; name: string; small?: string; source?: { id: string; contentType?: string }; missing?: true }
 
 // Prompt cache warmup windows (plugin/coordinator.ts): a keep-alive every
 // intervalMs while a coordinator's channel is busy (at most maxMs after its

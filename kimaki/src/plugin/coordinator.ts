@@ -1,37 +1,12 @@
-// Coordinator sessions in the OpenCode process: their role instructions and the
-// user's KIMAKI.md files (below), and the prompt cache warmup of Kimaki sessions.
-//
-// Warmup works like OpenCode's `warming` (core/src/plugin/warming.ts): a
-// `session.generate` keep-alive reads the cached prompt prefix, which keeps the
-// provider cache alive, and stores nothing in the session. It runs while a
-// coordinator's channel is busy, so the <session-finished> note of a worker
-// reads a warm cache, and while a session sleeps (`kimaki sleep` of at most 45
-// minutes), so its wake does:
-//
-//   model request ─▶ intervalMs later: sleeping, or coordinator ─▶ keep-alive, again intervalMs later
-//                                      channel busy (at most maxMs
-//                                      after the last real request)?
-//                                     └─▶ OpenCode's own `warming` still on ─▶ wait for its end
-//                                     └─▶ no ─▶ end
-//   end, session idle, big context ─▶ compact while the cache still holds
-//
-// Big: 100k tokens for a coordinator, 500k for any other session. The next prompt
-// then writes a summary to the cache instead of the whole history.
-//
-// Only the bot knows the threads of a channel, the sleeps, run state and the
-// OpenCode config: it answers `session.warmup` on its lock port. The warmup is also in plugin storage, so a
-// plugin reload (every Kimaki build or upgrade) continues it. Root Kimaki
-// sessions only, never subagents or TUI sessions.
-// TODO: let the coordinator compact worker sessions too (they keep their full history now).
-
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Plugin } from '@opencode/plugin'
 import type { SessionContext } from '@opencode/plugin/promise/session'
 import dedent from 'string-dedent'
 
+import type { CacheWindows } from './cache-hour.ts'
 import { readNotes, type Note } from './prompt-notes.ts'
-import { SESSION_MARK } from '../edition.ts'
+import { SESSION_MARK, SHOWING_CHANGES } from '../edition.ts'
 
 // The whole answer of a coordinator turn with nothing for the user. The reducer drops it.
 export const IDLE_REPLY = 'IDLE'
@@ -67,12 +42,7 @@ export function splitReplies(text: string): ReplyPart[] {
   return parts.filter((part) => part.text)
 }
 
-// OpenCode's warming defaults: a keep-alive every 4 minutes stays under Anthropic's
-// 5-minute cache TTL. Same prompt, so OpenCode's own warming, when on, ignores ours.
-const WARM_INTERVAL_MS = 4 * 60_000
 const WARM_PROMPT = 'This is a keep-alive request. Do not perform any work or use tools. Reply with exactly: OK'
-// A stuck worker must not keep the coordinator warm forever.
-const WARM_MAX_MS = 90 * 60_000
 // A small history is cheap to keep: compacting it only loses detail. Tokens, not a
 // share of the window: a coordinator at 190k never reached 20% of a 1M window.
 // A coordinator lives for weeks, so it compacts earlier.
@@ -86,9 +56,8 @@ const BUSY_TIMEOUT_MS = 5_000
 const STORAGE_PREFIX = 'warm/'
 
 type Timer = ReturnType<typeof setTimeout>
-type Windows = { intervalMs: number; maxMs: number; coordinator: boolean }
-// last: the latest model request, keep-alives included. active: the latest real one.
-type Warmup = { directory: string; last: number; active: number }
+type Windows = { own: Partial<CacheWindows>; coordinator: boolean }
+type Warmup = CacheWindows & { directory: string; last: number; active: number }
 
 function markerValue(session: RoleSession, key: string): unknown {
   const kimaki = session.metadata?.[SESSION_MARK]
@@ -100,26 +69,23 @@ function markerValue(session: RoleSession, key: string): unknown {
 function readWindows(session: RoleSession): Windows | null {
   if (session.parentID || !markerString(session, 'threadId') || isBtw(session)) return null
   const warmup = markerValue(session, 'warmup')
-  const read = (key: string, fallback: number) => {
+  const own: Partial<CacheWindows> = {}
+  for (const key of ['intervalMs', 'maxMs', 'sleepMs'] as const) {
     const value: unknown = warmup && typeof warmup === 'object' ? Reflect.get(warmup, key) : null
-    return typeof value === 'number' && value > 0 ? value : fallback
+    if (typeof value === 'number' && value > 0) own[key] = value
   }
-  return { intervalMs: read('intervalMs', WARM_INTERVAL_MS), maxMs: read('maxMs', WARM_MAX_MS), coordinator: !!coordinatorChannel(session) }
+  return { own, coordinator: !!coordinatorChannel(session) }
 }
 
 function readWarmup(value: unknown): Warmup | null {
   if (!value || typeof value !== 'object') return null
-  const directory: unknown = Reflect.get(value, 'directory')
-  const last: unknown = Reflect.get(value, 'last')
-  const active: unknown = Reflect.get(value, 'active')
-  return typeof directory === 'string' && typeof last === 'number' && typeof active === 'number' ? { directory, last, active } : null
+  const { directory, last, active, intervalMs, maxMs, sleepMs } = value as Record<string, unknown>
+  if (typeof directory !== 'string' || typeof last !== 'number' || typeof active !== 'number') return null
+  if (typeof intervalMs !== 'number' || typeof maxMs !== 'number' || typeof sleepMs !== 'number') return null
+  return { directory, last, active, intervalMs, maxMs, sleepMs }
 }
 
-// busy: a coordinator or a thread of its channel runs. sleeping: a sleep of at most
-// 45 minutes waits for its wake. running: the session's own run or a worker note in transit. warmingMs: how long
-// OpenCode's own `warming` keeps it warm after a real request, null when off.
-// From the bot (lock-routes.ts); null when it does not answer (bot stopped): that ends the warmup.
-type WarmupState = { busy: boolean; sleeping: boolean; running: boolean; warmingMs: number | null }
+type WarmupState = { busy: boolean; sleepMs: number | null; running: boolean; warmingMs: number | null }
 
 async function warmupState({ session, directory }: { session: RoleSession; directory: string }): Promise<WarmupState | null> {
   const dataDir = markerString(session, 'dataDir')
@@ -135,17 +101,18 @@ async function warmupState({ session, directory }: { session: RoleSession; direc
   }).catch(() => null)
   if (!response?.ok) return null
   const body: unknown = await response.json().catch(() => null)
-  if (!body || typeof body !== 'object') return null
+  if (!body || typeof body !== 'object' || Reflect.get(body, 'off') === true) return null
   const warmingMs: unknown = Reflect.get(body, 'warmingMs')
+  const sleepMs: unknown = Reflect.get(body, 'sleepMs')
   return {
     busy: Reflect.get(body, 'busy') === true,
-    sleeping: Reflect.get(body, 'sleeping') === true,
+    sleepMs: typeof sleepMs === 'number' ? sleepMs : null,
     running: Reflect.get(body, 'running') === true,
     warmingMs: typeof warmingMs === 'number' && warmingMs > 0 ? warmingMs : null,
   }
 }
 
-export async function registerWarmup(ctx: Plugin.Context): Promise<() => void> {
+export async function registerWarmup(ctx: Plugin.Context, windowsOf: (model: { providerID: string; id: string }) => CacheWindows): Promise<() => void> {
   // The marker never changes after create: one session.get per session, also for TUI ones.
   const known = new Map<string, Promise<Windows | null>>()
   const warmups = new Map<string, Warmup>()
@@ -176,61 +143,61 @@ export async function registerWarmup(ctx: Plugin.Context): Promise<() => void> {
   }
 
   // Next check: intervalMs after the latest request, while the cache still holds.
-  function arm({ sessionID, found, at }: { sessionID: string; found: Windows; at?: number }) {
+  function arm({ sessionID, coordinator, at }: { sessionID: string; coordinator: boolean; at?: number }) {
     const warmup = warmups.get(sessionID)
     if (!warmup) return
     clearTimeout(timers.get(sessionID))
     const timer = setTimeout(() => {
       timers.delete(sessionID)
       // Plugins stay silent: a failed keep-alive or compaction only loses that one.
-      void tick(sessionID, warmup, found).catch(() => undefined)
-    }, Math.max(0, (at ?? warmup.last + found.intervalMs) - Date.now()))
+      void tick(sessionID, warmup, coordinator).catch(() => undefined)
+    }, Math.max(0, (at ?? warmup.last + warmup.intervalMs) - Date.now()))
     timer.unref?.()
     timers.set(sessionID, timer)
   }
 
-  async function tick(sessionID: string, warmup: Warmup, found: Windows) {
+  async function tick(sessionID: string, warmup: Warmup, coordinator: boolean) {
     const session = await ctx.session.get({ sessionID }).catch(() => null)
     const state = session ? await warmupState({ session, directory: warmup.directory }) : null
-    // The bot bounds sleeps (45 minutes); the plugin bounds busy channels, against stuck workers.
-    const warm = !!state && (state.sleeping || (state.busy && Date.now() < warmup.active + found.maxMs))
+    const sleeping = !!state && state.sleepMs !== null && state.sleepMs <= warmup.sleepMs
+    const warm = sleeping || (!!state?.busy && Date.now() < warmup.active + warmup.maxMs)
     // A model request during the checks moved the warmup.
     if (warmups.get(sessionID) !== warmup) return
     if (warm) {
       // Before the request, so a failing keep-alive waits a whole interval.
       save(sessionID, { ...warmup, last: Date.now() })
-      arm({ sessionID, found })
+      arm({ sessionID, coordinator })
       await ctx.session.generate({ sessionID, prompt: WARM_PROMPT })
       return
     }
     // A running session (a long tool call or answer, a question) is not idle: check again soon,
     // so a run that ends without another request still compacts.
-    if (state?.running && Date.now() < warmup.last + found.maxMs) {
-      arm({ sessionID, found, at: Date.now() + Math.min(found.intervalMs, RUNNING_RECHECK_MS) })
+    if (state?.running && Date.now() < warmup.last + warmup.maxMs) {
+      arm({ sessionID, coordinator, at: Date.now() + Math.min(warmup.intervalMs, RUNNING_RECHECK_MS) })
       return
     }
     // OpenCode's own warming keeps the cache until then. Its keep-alives move `last` and the check.
     const warmingEnd = state?.warmingMs ? warmup.active + state.warmingMs : 0
     if (Date.now() < warmingEnd) {
-      arm({ sessionID, found, at: warmingEnd })
+      arm({ sessionID, coordinator, at: warmingEnd })
       return
     }
     warmups.delete(sessionID)
     await ctx.storage.remove(STORAGE_PREFIX + sessionID).catch(() => undefined)
     // Unknown state (bot stopped) or a run past the cap: never compact blindly.
     if (!state || state.running) return
-    if (await worthCompacting({ sessionID, coordinator: found.coordinator })) await ctx.session.compact({ sessionID, delivery: 'queue' })
+    if (await worthCompacting({ sessionID, coordinator })) await ctx.session.compact({ sessionID, delivery: 'queue' })
   }
 
-  async function touch(sessionID: string, real: boolean) {
+  async function touch({ sessionID, model, real }: { sessionID: string; model: { providerID: string; id: string }; real: boolean }) {
     const found = await windows(sessionID)
     if (!found) return
     const current = warmups.get(sessionID)
     // Keep-alives (also OpenCode's own warming) only move a running warmup.
     if (!real && !current) return
     const now = Date.now()
-    save(sessionID, { directory: ctx.location.directory, last: now, active: real || !current ? now : current.active })
-    arm({ sessionID, found })
+    save(sessionID, { ...windowsOf(model), ...found.own, directory: ctx.location.directory, last: now, active: real || !current ? now : current.active })
+    arm({ sessionID, coordinator: found.coordinator })
   }
 
   // Warmups of the plugin before a reload. Storage is shared by all locations: each takes its own.
@@ -238,19 +205,23 @@ export async function registerWarmup(ctx: Plugin.Context): Promise<() => void> {
   await Promise.all((stored?.entries ?? []).map(async ({ key, value }) => {
     const sessionID = key.slice(STORAGE_PREFIX.length)
     const warmup = readWarmup(value)
-    if (!sessionID || warmup?.directory !== ctx.location.directory) return
+    if (!warmup) {
+      await ctx.storage.remove(key).catch(() => undefined)
+      return
+    }
+    if (!sessionID || warmup.directory !== ctx.location.directory) return
     const found = await windows(sessionID)
-    if (!found || Date.now() > warmup.last + found.intervalMs + STALE_MS) {
+    if (!found || Date.now() > warmup.last + warmup.intervalMs + STALE_MS) {
       await ctx.storage.remove(key).catch(() => undefined)
       return
     }
     warmups.set(sessionID, warmup)
-    arm({ sessionID, found })
+    arm({ sessionID, coordinator: found.coordinator })
   }))
 
   // Turns of the session start or move the warmup; compaction requests do not.
-  await ctx.session.hook('context', (event) => touch(event.sessionID, true))
-  await ctx.session.hook('generate', (event) => touch(event.sessionID, false))
+  await ctx.session.hook('context', ({ sessionID, model }) => touch({ sessionID, model, real: true }))
+  await ctx.session.hook('generate', ({ sessionID, model }) => touch({ sessionID, model, real: false }))
 
   // Storage keeps the warmups for the next plugin instance.
   return () => {
@@ -382,8 +353,20 @@ export function createReminders(ctx: Plugin.Context) {
   }
 }
 
-// The coordinator of a coordinator channel.
-function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: string; channelId: string; dataDir: string }): string {
+const CHANGES = SHOWING_CHANGES === null
+  ? {
+      report: "Every report of changed files or commits has critique diff URLs, one per commit (`bunx critique --commit <hash> --web 'title'`). When the worker's answer has changes or commit hashes without URLs, make them yourself before you reply.",
+      review: 'read each critique diff as a patch (`curl -s <critique url>.patch`, for example `curl -s https://critique.work/v/<id>.patch`), and the changed files when the patch is not enough.',
+      worker: "In your final message, list your critique diff URLs. When you commit, give one critique URL per commit (`bunx critique --commit <hash> --web 'title'`), not only the hashes.",
+    }
+  : {
+      report: 'Every report of changed files or commits says in plain words what changed.',
+      review: 'read the diff in the folder it worked in (`git show <hash>`, `git diff`), and the changed files when the diff is not enough.',
+      worker: 'In your final message, say in plain words what you changed and where. When you commit, give the hashes too.',
+    }
+const diffUrl = (id: string) => (SHOWING_CHANGES === null ? ` https://critique.work/v/${id}` : '')
+
+export function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: string; channelId: string; dataDir: string }): string {
   return dedent`
     ## coordinator: you coordinate this channel
 
@@ -425,7 +408,7 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
     **Keep each reply short**: a few plain sentences about one request.
 
     - Link a worker as \`<#thread_id>\` once: in the report of its outcome, and when you send it a follow-up that is still running. No other thread links, session URLs or session IDs, unless the user asks.
-    - Every report of changed files or commits has critique diff URLs, one per commit (\`bunx critique --commit <hash> --web 'title'\`). When the worker's answer has changes or commit hashes without URLs, make them yourself before you reply.
+    - ${CHANGES.report}
     - Files a worker uploads (screenshots, images) show in its thread; the thread link points the user to them. Never upload them again and never ask a worker for their URLs.
 
     ### 3. starting a worker
@@ -478,7 +461,7 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
 
     **Start a new worker instead** when the old one is:
 
-    - **cold and long**: over 400k tokens of context and its last run ended more than 10 minutes ago. Compare the \`ended\` time of its \`<session-finished>\` note (or the header of \`kimaki session read <id>\`) with the \`[sent at ...]\` time of the latest user message. Its prompt cache has expired, so a follow-up would write the whole context again.
+    - **cold and long**: over 400k tokens of context and its last run ended more than an hour ago. Compare the \`ended\` time of its \`<session-finished>\` note (or the header of \`kimaki session read <id>\`) with the \`[sent at ...]\` time of the latest user message. Its prompt cache has expired, so a follow-up would write the whole context again.
     - **almost full**: its \`context\` is close to its limit (for example \`850k / 1M tokens\`). It would compact soon and lose details.
 
     Put the old thread's Discord URL in the new prompt, so it reads that session with \`kimaki session read <url>\`.
@@ -506,7 +489,7 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
 
     **Reporting a result** (a waking note, or an answer within \`--wait\`):
 
-    1. Review the real change, not only the worker's claims: read each critique diff as a patch (\`curl -s <critique url>.patch\`, for example \`curl -s https://critique.work/v/<id>.patch\`), and the changed files when the patch is not enough.
+    1. Review the real change, not only the worker's claims: ${CHANGES.review}
     2. Check the result against the goal. When the goal is not reached, start the next step yourself.
     3. Tell the user the outcome in a few plain sentences, as a reply to their request, with the thread link once. The user sees nothing else about it.
 
@@ -537,23 +520,23 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
     user (1492): and add a logout test meanwhile
     you: [kimaki send --thread 1501 --prompt '... fork' --wait 5, fork thread 1503 starts, still running after 5s]
     you: IDLE
-    [<session-finished> of the first run of 1501 wakes you; you read its critique patch]
+    [<session-finished> of the first run of 1501 wakes you; you read its ${SHOWING_CHANGES === null ? 'critique patch' : 'diff'}]
     you:
     <reply-to message-id="1490"/>
 
-    Fixed in <#1501>: the test now waits for the session cookie before it clicks. https://critique.work/v/a1b2c3
+    Fixed in <#1501>: the test now waits for the session cookie before it clicks.${diffUrl('a1b2c3')}
 
     [<session-finished> of the fork wakes you]
     you:
     <reply-to message-id="1492"/>
 
-    Added in <#1503>. https://critique.work/v/7f8e9d
+    Added in <#1503>.${diffUrl('7f8e9d')}
 
     [<session-finished> of the queued run of 1501 wakes you]
     you:
     <reply-to message-id="1491"/>
 
-    It is now the LOGIN_TIMEOUT_MS env var, 10s by default, in <#1501>. https://critique.work/v/d4e5f6
+    It is now the LOGIN_TIMEOUT_MS env var, 10s by default, in <#1501>.${diffUrl('d4e5f6')}
 
     user (1493): ask it if it ran the full test suite
     you: [kimaki send --thread 1501 --prompt '...' --wait 5, answered in 3s]
@@ -586,7 +569,7 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
     you:
     <reply-to message-id="1500"/>
 
-    The index on invoices.user_id is added in <#1502>. https://critique.work/v/0a9b8c
+    The index on invoices.user_id is added in <#1502>.${diffUrl('0a9b8c')}
 
     user (1510): bump zod in the website
     user (1511): and fix the typo in the README title
@@ -594,11 +577,11 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
     you:
     <reply-to message-id="1510"/>
 
-    zod is on 4.2 in <#1512>, the build passes. https://critique.work/v/b7c8d9
+    zod is on 4.2 in <#1512>, the build passes.${diffUrl('b7c8d9')}
 
     <reply-to message-id="1511"/>
 
-    Fixed in <#1513>. https://critique.work/v/e1f2a3
+    Fixed in <#1513>.${diffUrl('e1f2a3')}
 
     user (1520): review how MCP mode compares to the CLI, should it have more tools?
     you: [kimaki send --channel ... --name 'Review MCP tools' --user '...' --wait 5, thread 1504 starts, still running after 5s]
@@ -633,12 +616,12 @@ function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: stri
 
 // A thread of a coordinator channel. A fork or btw carries the coordinator's history: it must not take its role.
 // The channel ID always resolves to the current coordinator, also after /reset-coordinator.
-function workerSection(channelId: string): string {
+export function workerSection(channelId: string): string {
   return dedent`
     ## worker of a coordinator
 
     This channel has a coordinator session. You are a worker, not the coordinator, even if your history shows its context: do only your own task.
     For high level project context (goals, decisions, what other threads did), read it: \`kimaki session read ${channelId} --all\`. Project memory: \`rg -n '^#+ ' MEMORY.md\`, then read only the sections you need.
-    In your final message, list your critique diff URLs. When you commit, give one critique URL per commit (\`bunx critique --commit <hash> --web 'title'\`), not only the hashes.
+    ${CHANGES.worker}
   `
 }

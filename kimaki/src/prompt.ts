@@ -16,6 +16,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { notByAgents } from './lent-list.ts'
 import { reservedBoardFile } from './board-document.ts'
 import crypto from 'node:crypto'
@@ -57,6 +58,7 @@ import { syncJobInstructions } from './jobs.ts'
 import { whenIdle } from './when-idle.ts'
 import { allMessages } from './session-events.ts'
 import { linkRemote, linkSessions, recordPromptLinks, sourceLine } from './session-links.ts'
+import { syncShowingChanges } from './showing-changes.ts'
 import { attribute, harmless } from './thread-chat.ts'
 import { mayWrite, sendByHub } from './thread-questions.ts'
 import {
@@ -210,11 +212,11 @@ export async function splitPromptFiles(files: readonly PromptFile[], keepSource 
       continue
     }
     const local = promptFilePath(file)
-    const stat = await fs.promises.stat(local).catch(() => null)
+    const stat = await fs.promises.stat(file.small ? fileURLToPath(file.small) : local).catch(() => null)
     const size = stat?.size ?? 0
     const tooBig = size > OPENCODE_MAX_ATTACHMENT_BYTES || PATH_ONLY_EXTENSIONS.has(path.extname(file.name).toLowerCase()) || carried + size > OPENCODE_MAX_PROMPT_BYTES
     if (!tooBig) {
-      attached.push({ uri: file.uri, name: file.name })
+      attached.push({ uri: file.small ?? file.uri, name: file.name })
       sizes.push(size)
       carried += size
     }
@@ -624,6 +626,7 @@ export async function dispatch(
     await syncPostInstructions(bot, sessionId)
     await Promise.race([syncSecretInstructions(bot, { sessionId, threadId: conversation.id }), sleep(2_000)])
     await syncJobInstructions(bot, sessionId)
+    await syncShowingChanges(bot, sessionId)
   })
   // A person wrote in a worker thread: its coordinator learns about it now, without waking (the run's end wakes it).
   if (!sender && !btw && conversation.isThread() && route.kind !== 'new-session') {
@@ -731,7 +734,7 @@ export async function redo(bot: Bot, { threadId }: { threadId: string }) {
 
 // --- `kimaki send` and remote sends.
 
-const LONG_MESSAGE = 1_000
+const LONG_MESSAGE = 700
 
 // The target channel belongs to another machine: post an envelope there and
 // wait for that machine's bot to answer with the result (remote-send.ts).
@@ -878,7 +881,7 @@ export async function send(
     const gone = <T extends object>(result: T, here?: { prompt: string; sessionId: string; wake: number | null }) => {
       const passed = agents && bot.features.wayBack.passed(bot, { ...agents, ...here, quiet: input.fyi === true, waits: input.wait !== undefined && Reflect.get(result, 'sessionId') !== null })
       if (passed?.answers && here) void handOver(bot, { threadId: agents!.to, after: 0 }).then((handed) => { if (handed instanceof Error) logger.warn(`an answer waits in thread ${agents!.to}`, handed) })
-      const own = Reflect.get(result, 'note'), note = [typeof own === 'string' ? own : passed && passed.asks && 'Its answer comes here as a message by itself: go on, or end your turn.', agents && !back && agents.text.length > LONG_MESSAGE && `${agents.text.length.toLocaleString('en')} characters: next time say what you need, name files and threads instead of retelling them.`].filter(Boolean).join(' ')
+      const own = Reflect.get(result, 'note'), note = [typeof own === 'string' ? own : passed && passed.asks && 'Its answer comes here as a message by itself: go on, or end your turn.', agents && !back && agents.text.length > LONG_MESSAGE && `${agents.text.length.toLocaleString('en')} characters, and all of them stay in its context: next time about 500, the rest in a file.`].filter(Boolean).join(' ')
       return input.senderSessionId && note ? { ...result, note } : result
     }
     const thread = await fetchConversation(bot, threadId)

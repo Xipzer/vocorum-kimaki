@@ -81,7 +81,7 @@ import { createSleepLock } from './sleeps.ts'
 import { linksAfterCompaction, sourceLine } from './session-links.ts'
 import { createBotStore } from './store.ts'
 import type { TranscriptionBaseUrls } from './voice.ts'
-import { createVoiceCalls, type RealtimeBaseUrls } from './voice-call.ts'
+import { createVoiceCalls, ensureVoiceChannels, type RealtimeBaseUrls } from './voice-call.ts'
 
 const logger = createLogger('MAIN')
 // The close handshake takes ~120ms to Discord and to gateway-proxy.
@@ -350,7 +350,10 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     mentions,
     features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, coordinatorNotes, ingress, boards, items: createWorkspaceItems(), queueMerge: createQueueMerge(), jobs: createJobs(), asks, askers, siteRelay: createSiteRelay(), remoteWaits: createRemoteWaits(), threadQuestions, wayBack, lent, machineStatus: createMachineStatus(), queues: createHubQueues({ hubUrl: privateGateway }), live: createHubLive({ hubUrl: privateGateway }) },
   }
-  catalogChanged = () => void firstPlan(bot)
+  catalogChanged = () => {
+    void firstPlan(bot)
+    if (bot.hubGateway) void ensureVoiceChannels(bot, { machine: bot.machine }).then((made) => made instanceof Error && logger.warn('cannot create the Kimaki voice channel', made))
+  }
   loginResume = createLoginResume(bot)
   cleanup.defer(() => loginResume?.stop())
   compacted = (event) => { linksAfterCompaction(bot, event); asksAfterCompaction(bot, event) }

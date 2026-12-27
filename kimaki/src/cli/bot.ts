@@ -5,7 +5,6 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import dedent from 'string-dedent'
@@ -219,6 +218,7 @@ export function registerStartCommand(cli: Goke) {
         ? [node, distCli]
         : [node, ...process.execArgv, process.argv[1] ?? 'kimaki']
 
+      const peerDataDirs = String(options.peerDataDir ?? '').split(',').map((dir) => dir.trim()).filter(Boolean)
       const bot = await startBot({
         kimakiArgv,
         dataDir,
@@ -226,9 +226,9 @@ export function registerStartCommand(cli: Goke) {
         appId: credentials.appId,
         machine,
         discordRestUrl: restApiUrl(credentials),
-        hubIconDataDirs: [dataDir, path.join(os.homedir(), '.kimaki')],
-        ...(options.peerDataDir && {
-          peerDataDirs: String(options.peerDataDir).split(',').map((dir) => dir.trim()).filter(Boolean),
+        hubIconDataDirs: [dataDir, ...peerDataDirs],
+        ...(peerDataDirs.length > 0 && {
+          peerDataDirs,
           home: restApiUrl(credentials) && hubBaseUrl({ restUrl: restApiUrl(credentials), token: credentials.token }) ? 'Vocorum' : 'Discord',
         }),
         lock,

@@ -9,6 +9,7 @@ import { autostartBot } from '../autostart.ts'
 import { readBuiltinSkills } from '../builtin-skills.ts'
 import { fileEditTool, recordToolEdits } from '../file-edit-log.ts'
 import { askNotes } from './asks.ts'
+import { registerCacheHour } from './cache-hour.ts'
 import { createReminders, registerWarmup } from './coordinator.ts'
 import { createStoredMetadata } from './message-metadata.ts'
 import { registerLent } from './lent.ts'
@@ -29,6 +30,7 @@ const TAKES = 'Only with background: true. How long it will run, such as 40s, 8m
 const BRANCH_PREFIX = '[current git branch is '
 // Prompt metadata key: when OpenCode admitted the prompt (epoch ms).
 const SENT_KEY = 'sentAt'
+const handed = (metadata: unknown) => Reflect.get(Object(Reflect.get(Object(metadata), 'sender')), 'kind') === 'agent' && Reflect.get(Object(Reflect.get(Object(metadata), 'discord')), 'added') === true
 
 export default Plugin.define({
   id: PLUGIN_NAME,
@@ -117,7 +119,7 @@ export default Plugin.define({
         // a copy from another module instance may fail its instanceof checks.
         Array.prototype.unshift.call(message.content, ...(notes[index] ?? []).map((text) => ({ type: 'text', text })))
         const sentAt = metadata?.[SENT_KEY]
-        for (const text of [typeof sentAt === 'number' ? `[sent at ${localTimestamp(sentAt)}]` : null, turnContext(metadata)]) {
+        for (const text of [typeof sentAt === 'number' && !handed(metadata) ? `[sent at ${localTimestamp(sentAt)}]` : null, turnContext(metadata)]) {
           if (text) Array.prototype.push.call(message.content, { type: 'text', text })
         }
       }
@@ -180,7 +182,7 @@ export default Plugin.define({
         Object.assign(event.env, pending.env)
       })
     }
-    const stopWarmup = await registerWarmup(ctx)
+    const stopWarmup = await registerWarmup(ctx, await registerCacheHour(ctx))
     // File edits feed `kimaki session editors` (v1-compatible JSONL index).
     await ctx.tool.hook('execute.after', async (event) => {
       if (event.status !== 'completed' || !fileEditTool(event.tool)) return

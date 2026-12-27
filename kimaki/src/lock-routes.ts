@@ -36,7 +36,7 @@ import { createLogger } from './logger.ts'
 import { mirrorDiscordMessage } from './discord-follow.ts'
 import { linkRemote, linkSessions, listLinks, resolveLinkTarget, unlinkSessions } from './session-links.ts'
 import { channelForDirectory, channelForSession, fork, resume, sessionCwd } from './sessions.ts'
-import { createSleep, sleepsWarm } from './sleeps.ts'
+import { createSleep, sleepLength } from './sleeps.ts'
 import { btwOf, conversationTyping, isBusy, sameQuestion, turnTexted, workersTyping } from './thread-reducer.ts'
 import { whenIdle } from './when-idle.ts'
 import { worktreeName } from './worktrees.ts'
@@ -472,19 +472,20 @@ export const lockRoutes = {
     // directory: the plugin's location, whose config OpenCode's own warming reads.
     input: z.object({ sessionId: text('sessionId'), directory: z.string().optional() }),
     run: async (bot, { sessionId, directory }, signal) => {
-      const [sleeping, warmingMs] = await Promise.all([sleepsWarm(bot, sessionId), directory ? openCodeWarmingMs(bot, directory) : null])
-      if (sleeping instanceof Error) return sleeping
+      if (process.env['KIMAKI_KEEP_WARM'] === '0') return { off: true }
+      const [sleepMs, warmingMs] = await Promise.all([sleepLength(bot, sessionId), directory ? openCodeWarmingMs(bot, directory) : null])
+      if (sleepMs instanceof Error) return sleepMs
       const { sessionThreads, roots } = bot.store.getState()
       const channelId = sessionThreads[sessionId]
       const finishing = !!channelId && roots[channelId] === sessionId && bot.features.coordinatorNotes.isFinishing(channelId)
       const busy = finishing || coordinatorBusy(bot, sessionId)
       const running = finishing || sessionRunning(bot, sessionId)
-      if (running) return { busy, sleeping, running, warmingMs }
+      if (running) return { busy, sleepMs, running, warmingMs }
       // After the note is handed off, OpenCode reports the wake as active before the
       // bot gets execution.started. Check after reading `finishing` to cover that gap.
       const active = await oc(bot, 'session.active', (client) => client.session.active({ signal }))
       if (active instanceof Error) return active
-      return { busy, sleeping, running: Object.hasOwn(active, sessionId), warmingMs }
+      return { busy, sleepMs, running: Object.hasOwn(active, sessionId), warmingMs }
     },
   }),
   restart: route({

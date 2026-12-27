@@ -10,6 +10,9 @@
 
 import os from 'node:os'
 import { defineConfig } from 'vitest/config'
+import { ownTmp } from './src/test/run-tmp.ts'
+
+ownTmp()
 
 const workers = Number(process.env['KIMAKI_TEST_WORKERS']) || Number(process.env['VITEST_MAX_WORKERS']) || Math.max(2, Math.floor(os.availableParallelism() / 4))
 

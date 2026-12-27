@@ -725,6 +725,8 @@ async function transcribers({ db, token, opencodeDbFile }: { db: KimakiDb; token
   ]
 }
 
+export type TranscriptionProject = () => Promise<Error | { directory: string; agents: ReadonlyArray<{ name: string; description: string }> }>
+
 // Each transcriber in order until one succeeds. A provider failure or content filter
 // refusal moves on to the next; an empty transcription is final.
 export async function transcribe({
@@ -734,8 +736,7 @@ export async function transcribe({
   baseUrls = {},
   audio,
   mediaType,
-  directory,
-  agents,
+  project,
   inSession,
   only,
   onRetry,
@@ -749,22 +750,21 @@ export async function transcribe({
   audio: Buffer
   // Canonical type from voiceMediaType().
   mediaType: string
-  directory: string
-  agents: ReadonlyArray<{ name: string; description: string }>
+  project: TranscriptionProject
   inSession: boolean
   only?: string
   // Before each wait between rounds; `attempt` is the number of the coming round.
   onRetry?: (retry: { delayMs: number; attempt: number }) => void
-}): Promise<DbError | NoTranscriptionKeyError | NoAudioError | TranscriptionFailure | TranscriptionResult> {
+}): Promise<Error | TranscriptionResult> {
   if (mediaType === 'audio/webm' && !audio.subarray(0, 4).equals(WEBM_MAGIC)) return new NoAudioError({ bytes: String(audio.length) })
   const all = await transcribers({ db, token, opencodeDbFile })
   if (all instanceof Error) return all
   const nameOf = (entry: Transcriber) => `${entry.kind}:${all.indexOf(entry)}`
   const list = only === undefined ? all : all.filter((entry) => nameOf(entry) === only)
-  const tool = buildTranscriptionTool({ agentNames: agents.map((agent) => agent.name), inSession })
-  const prompt = list.some((entry) => entry.kind === 'openai' || entry.kind === 'gemini')
-    ? transcriptionPrompt({ fileTree: await projectFileTree(directory), agents })
-    : ''
+  const place = list.some((entry) => entry.kind === 'openai' || entry.kind === 'gemini') ? await project() : { directory: null, agents: [] }
+  if (place instanceof Error) return place
+  const tool = buildTranscriptionTool({ agentNames: place.agents.map((agent) => agent.name), inSession })
+  const prompt = place.directory === null ? '' : transcriptionPrompt({ fileTree: await projectFileTree(place.directory), agents: place.agents })
   const timeoutMs = transcriptionTimeoutMs(list)
   const signal = AbortSignal.timeout(timeoutMs)
   const run = (entry: Transcriber) => {

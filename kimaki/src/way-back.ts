@@ -21,7 +21,7 @@ const SETTLES_MS = 3_000
 const MOST_TURNS = 12
 const ROUNDS_MS = 60 * MINUTE
 const LONG_TOKENS = 400_000
-const STILL_MS = 10 * MINUTE
+const STILL_MS = 60 * MINUTE
 
 type Owed = { threadId: string; sessionId: string; prompt: string; to: string; at: number; wake?: number; idleSince?: number }
 

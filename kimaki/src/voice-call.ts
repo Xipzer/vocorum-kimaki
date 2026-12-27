@@ -179,8 +179,19 @@ async function globalContext(bot: Bot, { configDir }: { configDir: string }) {
   }
 }
 
-// Creates the voice channel of this machine in every guild with its project channels.
-export async function ensureVoiceChannels(bot: Bot, { machine }: { machine: string }): Promise<Error | string[]> {
+let making: Promise<unknown> = Promise.resolve()
+export function ensureVoiceChannels(bot: Bot, { machine }: { machine: string }): Promise<Error | string[]> {
+  const made = making.then(() => makeVoiceChannels(bot, { machine }))
+  making = made.catch(() => undefined)
+  return made
+}
+
+async function makeVoiceChannels(bot: Bot, { machine }: { machine: string }): Promise<Error | string[]> {
+  if (bot.hubGateway) {
+    const login = await chatGPTCredential({ dbFile: bot.opencodeDbFile, now: 0 })
+    if (login instanceof Error) return login
+    if (!login) return []
+  }
   const projects = await listProjects({ db: bot.db })
   if (projects instanceof Error) return projects
   const guildIds = [...new Set(projects.flatMap((project) => (project.guild_id ? [project.guild_id] : [])))]
@@ -653,6 +664,14 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
       post(bot, { channelId, text: formatError(live.message) })
       speaker.stop()
       hangUp(connection)
+      return
+    }
+    if (closed.signal.aborted) {
+      const gone = new VoiceCallError({ operation: 'join', cause: closed.signal.reason })
+      logger.error(`voice call`, gone)
+      speaker.stop()
+      await live.close()
+      post(bot, { channelId, text: formatError(gone.message) })
       return
     }
     const call: Call = {

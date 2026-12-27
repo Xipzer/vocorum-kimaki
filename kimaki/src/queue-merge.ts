@@ -8,7 +8,7 @@ import { queuedItems } from './queue.ts'
 
 const logger = createLogger('QUEUE')
 const QUIET_MS = 500
-const AGENTS_WAIT_MS = 10 * 60_000
+const AGENTS_WAIT_MS = 3 * 60_000
 const LOOK_MS = 30_000
 
 export function createQueueMerge({ quietMs = QUIET_MS }: { quietMs?: number } = {}) {

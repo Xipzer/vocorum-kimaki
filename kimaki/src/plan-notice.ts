@@ -1,7 +1,7 @@
 import { oc, type Bot } from './bot.ts'
 
 export const FREE_PROVIDER = 'opencode'
-export const PLAN_NOTICE = 'No AI plan is connected on this machine yet, so a free model with tight limits answers. Connect your AI plan with /login: a good model of it then answers, this question too.'
+export const PLAN_NOTICE = 'No AI plan is connected on this machine yet, so a free model with tight limits answers. Connect your AI plan with `/login`: a good model of it then answers, this question too.'
 
 const told = new Set<string>()
 const without = new Map<string, string>()
@@ -39,6 +39,10 @@ async function look(bot: Pick<Bot, 'opencode'>, channelId: string) {
   const models = await oc(bot, 'model.list', (client) => client.model.list({ location }))
   if (models instanceof Error) return
   const usable = models.data.filter((model) => model.enabled)
+  const config = await oc(bot, 'config.get', (client) => client.config.get({ location }))
+  if (config instanceof Error) return
+  const brought = config.flatMap((entry) => (entry.type === 'document' ? Object.entries(entry.info.providers ?? {}) : [])).filter(([, provider]) => Object.keys(provider.models ?? {}).length > 0)
+  if (brought.some(([id]) => !models.data.some((model) => model.providerID === id))) return
   if (usable.length === 0 || !early.delete(channelId)) return
   if (usable.some((model) => model.providerID !== FREE_PROVIDER && !signedIn.has(model.providerID))) return
   without.set(channelId, one.directory)
