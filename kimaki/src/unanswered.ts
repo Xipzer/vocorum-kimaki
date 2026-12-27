@@ -1,14 +1,16 @@
 import { oc, type Bot } from './bot.ts'
+import { showsRun } from './discord-copy.ts'
 import { createLogger } from './logger.ts'
+import { cameFrom, oursNow } from './run-origin.ts'
 
 const logger = createLogger('UNANSWERED')
 const AFTER_START_MS = 2 * 60_000
 const WINDOW_MS = 24 * 60 * 60_000
 const PARALLEL = 8
 
-export type Unanswered = { threadId: string; sessionId: string; at: number; why: 'no answer' | 'failed' }
+export type Unanswered = { threadId: string; sessionId: string; at: number; why: 'no answer' | 'failed';  away?: true }
 
-export async function unansweredThreads(bot: Pick<Bot, 'store' | 'opencode'>, { since }: { since: number }): Promise<Unanswered[]> {
+export async function unansweredThreads(bot: Pick<Bot, 'store' | 'opencode'> & Partial<Pick<Bot, 'home'>>, { since }: { since: number }): Promise<Unanswered[]> {
   const { roots, threads } = bot.store.getState()
   const rows = Object.entries(roots)
   const found: Unanswered[] = []
@@ -21,8 +23,10 @@ export async function unansweredThreads(bot: Pick<Bot, 'store' | 'opencode'>, { 
       const last = await oc(bot as Bot, 'message.list', (client) => client.message.list({ sessionID: sessionId, order: 'desc', limit: 1 }))
       const message = last instanceof Error ? undefined : last.data[0]
       if (!message || message.time.created < since) return
-      if (message.type === 'user') found.push({ threadId, sessionId, at: message.time.created, why: 'no answer' })
-      else if (view?.failure) found.push({ threadId, sessionId, at: message.time.created, why: 'failed' })
+      const ours = message.type === 'user' ? cameFrom(message.metadata, { threadId, home: bot.home ?? null }) : !view || oursNow(view)
+      const row = { threadId, sessionId, at: message.time.created, ...(!ours && { away: true as const }) }
+      if (message.type === 'user') found.push({ ...row, why: 'no answer' })
+      else if (view?.failure) found.push({ ...row, why: 'failed' })
     }))
   }
   return found.sort((a, b) => a.at - b.at)
@@ -41,7 +45,7 @@ export function startRestartReport(bot: Bot, { afterMs = AFTER_START_MS, threadI
   const startedAt = Date.now()
   const timer = setTimeout(() => {
     void (async () => {
-      const rows = await unansweredThreads(bot, { since: startedAt - WINDOW_MS })
+      const rows = (await unansweredThreads(bot, { since: startedAt - WINDOW_MS })).filter((row) => showsRun(bot, row.threadId, !row.away))
       logger.log(`after the restart: ${rows.length} thread(s) wait for an answer${rows.length ? `: ${rows.map((row) => row.threadId).join(', ')}` : ''}`)
       if (!rows.length || !threadId) return
       const channel = await bot.discord.channels.fetch(threadId).catch(() => null)

@@ -22,6 +22,7 @@ import { createLogger } from './logger.ts'
 import { arrived, send } from './prompt.ts'
 import { recordAnswers } from './briefing-outbox.ts'
 import { choiceKind } from './choice-kinds.ts'
+import { copyOf } from './discord-copy.ts'
 import { choiceNote, closeChoice, freeReceipt, freeReceipts, holdReceipt, keepReceipt, receiptDone, saveChoiceNote, type ChoiceInput } from './mirror-choice.ts'
 
 const logger = createLogger('BRIEFING')
@@ -279,7 +280,7 @@ export function answersKey(answers: unknown): string {
   return JSON.stringify(rows.sort((a, b) => (a[0]! < b[0]! ? -1 : 1)))
 }
 
-choiceKind('briefing', async (bot, { sessionId, id, label }) => {
+choiceKind('briefing', async (bot, { sessionId, id, label, away }) => {
   const [session, item, v, briefing] = JSON.parse(id)
   const thread = sessionId && bot.store.getState().sessionThreads[sessionId]
   const key = `${thread}/${item}`
@@ -291,7 +292,7 @@ choiceKind('briefing', async (bot, { sessionId, id, label }) => {
   const channel = await bot.discord.channels.fetch(thread).catch(() => null)
   if (channel?.isTextBased()) {
     const card = await channel.messages.fetch(entry.message).catch(() => null)
-    const words = text ? `**Answered**\n${clip(text, 900)}` : '**Answered**'
+    const words = text && !(away && copyOf(bot, thread) === 'own') ? `**Answered**\n${clip(text, 900)}` : '**Answered**'
     await channel.messages.edit(entry.message, { ...(card && { content: `${clip(card.content.replace(NOTE, '').trimEnd(), 1990 - words.length)}\n\n${words}` }), components: [], allowedMentions: { parse: [] } }).catch((error) => logger.warn('could not close a Briefing that was sent', error))
   }
   return { chosen: true, label }

@@ -1,6 +1,6 @@
 {
   "name": "kimaki",
-  "version": "1.13.0-vocorum.5",
+  "version": "1.13.0-vocorum.6",
   "description": "Kimaki by Tommy D. Rossi (remorses), with changes for Vocorum",
   "repository": "https://github.com/Xipzer/vocorum-kimaki",
   "type": "module",
@@ -54,6 +54,9 @@
     "ws": "^8.18.0",
     "zod": "^4.4.3",
     "zustand": "^5.0.14"
+  },
+  "optionalDependencies": {
+    "node-pty": "npm:@lydell/node-pty@1.2.0-beta.19"
   },
   "devDependencies": {
     "@opencode/cli": "2.0.29",

@@ -319,7 +319,7 @@ async function renderStep(
       a[1].localeCompare(b[1]),
     )
     if (providers.length === 0) {
-      return replyError(interaction, new ConfigError({ reason: 'No providers with credentials found. Connect one with `opencode auth login`.' }))
+      return replyError(interaction, new ConfigError({ reason: 'No provider is connected yet. Connect one with /login.' }))
     }
     const [now, resets] = await Promise.all([current(bot, wizard.target), resetButtons(bot, { target: wizard.target, hash })])
     if (now instanceof Error) return replyError(interaction, now)

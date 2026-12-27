@@ -3,7 +3,7 @@ import path from 'node:path'
 import { MessageFlags } from 'discord.js'
 
 import { fetchConversation, oc, type Bot } from './bot.ts'
-import { copyAllowed } from './discord-copy.ts'
+import { showsRun } from './discord-copy.ts'
 import { ConfigError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import { hubJson, hubSender, transient } from './hub-sender.ts'
@@ -132,7 +132,7 @@ export function createJobs({ editEveryMs = envNumber('KIMAKI_JOB_EDIT_EVERY_MS',
     const { job } = card
     const content = cardText(job)
     if (content === card.shown) return
-    if (!copyAllowed(b, job.threadId)) return
+    if (!showsRun(b, job.threadId, job.messageId ? true : undefined)) return
     const thread = await fetchConversation(b, job.threadId)
     if (thread instanceof Error) return void logger.warn(`job ${job.id}: thread ${job.threadId}`, thread)
     card.lastEditAt = now()
@@ -323,7 +323,7 @@ export function createJobs({ editEveryMs = envNumber('KIMAKI_JOB_EDIT_EVERY_MS',
       logger.log(`job ${job.id} in thread ${job.threadId} ${input.cancelId ? 'cancelled' : job.state}${wake ? ', waking the session' : ''}`)
       if (wake) {
         const line = job.state === 'done' ? `finished in ${duration(endedAt - job.startedAt)}` : `failed after ${duration(endedAt - job.startedAt)}${job.reason ? `: ${job.reason}` : ''}`
-        const woken = await send(b, { threadId: job.threadId, prompt: `Your job "${job.label}" (${job.id}) ${line}. Carry on from there.\nqueue` }, { username: 'job' })
+        const woken = await send(b, { threadId: job.threadId, prompt: `Your job "${job.label}" (${job.id}) ${line}. Carry on from there.\nqueue`, script: true }, { username: 'job' })
         if (woken instanceof Error) logger.warn(`job ${job.id}: wake failed`, woken)
       }
       return { id: job.id, state: job.state }

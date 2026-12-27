@@ -3,7 +3,7 @@ import { actionsWith, saveAction } from './delivery-store.ts'
 import { ConfigError } from './errors.ts'
 import { lastRunMessages } from './last-run.ts'
 import { createLogger } from './logger.ts'
-import { storedParts } from './merged-prompt.ts'
+import { byItself, storedParts } from './merged-prompt.ts'
 import { promptIdForMessage, send } from './prompt.ts'
 import { listLinks } from './session-links.ts'
 import { shownThere } from './thread-questions.ts'
@@ -128,7 +128,7 @@ export function createWayBack() {
       const messages = await lastRunMessages(b, entry.sessionId, mine)
       if (messages instanceof Error || owed.get(id) !== entry) return
       const at = messages.findIndex(mine), later = messages.slice(at + 1)
-      const byPerson = later.some((message) => message.type === 'user' && !message.metadata?.['sender']) || (at >= 0 && parts(messages[at]!).some((part) => !part.agent))
+      const byPerson = later.some((message) => message.type === 'user' && !message.metadata?.['sender']) || (at >= 0 && parts(messages[at]!).some((part) => !byItself(part)))
       const last = later.findLast((message) => message.type === 'assistant')
       const text = finalAnswer(later)
       const why = at < 0 ? 'your message was taken out of its queue' : byPerson ? 'the user stepped in there, and it went on with what he said' : !last || (last.type === 'assistant' && last.error) ? 'its run was stopped or failed' : text ? null : 'its run ended without a word'

@@ -20,7 +20,7 @@ export async function registerWorkspace(ctx: Plugin.Context) {
     description: [
       'Put a page or a document beside this thread for the person to open in the Vocorum Workspace.',
       'op put publishes `file` under a stable `id` (1-32 of a-z 0-9 -): a new file under the same id is its next version, and an unchanged file is not sent again.',
-      'A page is one self-contained .html file (inline script and style, data inlined; it runs with no network and no access to the app): use it for a dashboard, table, chart, form or mockup instead of a long table in chat. The one thing it may load is the hub kit, by path only: /kit/v1/kit.css and /kit/v1/kit.js, never with a host.',
+      'A page is one self-contained .html file (inline script and style, data inlined; it runs with no network and no access to the app): use it for a dashboard, table, chart, form or mockup instead of a long table in chat. The one thing it may load is the hub kit, by path only: /kit/v3/kit.css and /kit/v3/kit.js, never with a host.',
       'A document is .md .txt .csv .json .pdf .png .jpg .gif .webp, or audio or video.',
       'A Briefing (the briefing skill: where things stand plus every decision wanted from the person, answered in place and sent once) is that skill\'s JSON: publish the .json with op put (kind briefing, or any .json that is one) instead of running briefing.py; pictures may name local image files by path. The answers come back as one turn.',
       'The file must be inside the session folder or the temp folder. A file or title that holds what looks like a secret is refused whole: remove the secret and publish again.',
@@ -58,8 +58,9 @@ export async function registerWorkspace(ctx: Plugin.Context) {
       if (!res?.ok || !body || typeof body.id !== 'string') return { content: typeof body?.error === 'string' ? body.error : 'Not confirmed. Retry the same call.' }
       const { v, closed, unchanged, shown, bound } = body
       const link = typeof (body as { url?: unknown }).url === 'string' ? ` Link: ${(body as { url: string }).url}` : ''
+      const note = typeof (body as { note?: unknown }).note === 'string' ? ` ${(body as { note: string }).note}` : ''
       const asked = `${shown ? ' The person was asked to look.' : ''}${bound && !closed ? ' It is bound: each save of the file is published by itself.' : ''}`
-      return { content: closed ? `Item ${String(args['id'])} closed.` : unchanged || (shown && args['file'] === undefined) ? `Item ${String(args['id'])} is unchanged at v${v}; nothing was sent.${asked}` : `Item ${String(args['id'])} v${v} published.${asked}${link}` }
+      return { content: closed ? `Item ${String(args['id'])} closed.` : unchanged || (shown && args['file'] === undefined) ? `Item ${String(args['id'])} is unchanged at v${v}; nothing was sent.${asked}` : `Item ${String(args['id'])} v${v} published.${asked}${link}${note}` }
     },
   }))
 }

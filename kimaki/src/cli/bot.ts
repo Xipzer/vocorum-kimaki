@@ -89,7 +89,7 @@ export function registerStartCommand(cli: Goke) {
     .option('--gateway', 'Use the shared Kimaki bot, no Discord app needed')
     .option('--gateway-callback-url <url>', 'Redirect here after the gateway install (appends ?guild_id=<id>)')
     .option('--install-url', 'Print the install URL and exit (non-interactive onboarding)')
-    .option('--peer-data-dir <dir>', 'Fork: data dir of another Kimaki on this machine serving the same sessions on another chat (Discord and a Vocorum hub); comma-separated for several')
+    .option('--peer-data-dir <dir>', 'Fork: data dir of another Kimaki on this machine serving the same sessions on another chat (Discord and a Vocorum hub); comma-separated for several; with the copy off, Discord still answers what is written there')
     .option('--machine-name <name>', 'Name in this machine\'s category "Kimaki <name>" (default: hostname)')
     .option('--restart-onboarding', 'Choose credentials again')
     .option('--default-channel <id>', 'Existing text channel the default project answers in (no channel or category of its own is made)')
@@ -264,7 +264,7 @@ export function registerStartCommand(cli: Goke) {
       }
       if (onboarded) process.stderr.write(`Onboarding: https://discord.com/channels/${onboarded.guildId}/${onboarded.threadId}\n`)
       const voiceChannels = await ensureVoiceChannels(bot, { machine })
-      if (voiceChannels instanceof Error) logger.warn('cannot create the Kimaki voice channel', voiceChannels)
+      if (voiceChannels instanceof Error) logger[bot.hubGateway ? 'info' : 'warn']('cannot create the Kimaki voice channel', voiceChannels)
       // --no-autostart removes the script on every start, so the opt-out sticks while
       // launchd or systemd passes the flag. Only the default port: the plugin checks
       // that one. Runtime flags only; credentials, onboarding and --voice are saved in SQLite.

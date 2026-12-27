@@ -4,7 +4,7 @@ import { kinds } from './choice-kinds.ts'
 import { fanOutToPeers } from './mirror.ts'
 import { action, actionsWith, closeJournal, journal, saveAction } from './delivery-store.ts'
 
-export type ChoiceInput = { kind: string; id: string; label: string; sessionId?: string; user?: string; paths?: string[] }
+export type ChoiceInput = { kind: string; id: string; label: string; sessionId?: string; user?: string; paths?: string[]; away?: true }
 export type Claim = { chosen: boolean; label: string }
 
 export async function claimHere(bot: Bot, input: ChoiceInput): Promise<Claim> {
@@ -49,6 +49,10 @@ export const saveChoiceNote = (bot: Bot, input: Pick<ChoiceInput, 'kind' | 'id'>
 
 export function freeReceipt(bot: Bot, input: ChoiceInput) {
   shared(bot, input, (owner, key) => journal(owner).prepare('DELETE FROM actions WHERE id=? AND value=?').run(key, JSON.stringify(held(bot))))
+}
+
+export function undoChoice(bot: Bot, input: ChoiceInput) {
+  shared(bot, input, (owner, key) => journal(owner).prepare('DELETE FROM actions WHERE id=? AND value=?').run(key, JSON.stringify(input.label)))
 }
 
 export function freeCutShort(bot: Bot, but: readonly ChoiceInput[] = []) {

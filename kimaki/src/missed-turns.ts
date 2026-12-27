@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 
 import { oc, type Bot } from './bot.ts'
+import { copyOf, runsShown } from './discord-copy.ts'
 import { createLogger } from './logger.ts'
 import { sessionEventsFile } from './session-events.ts'
 import type { SessionMessageInfo } from '@opencode/client'
@@ -50,7 +51,7 @@ export function openRun(file: string, root: string): { startedAt: number; folded
   return run && Date.now() - run.startedAt < MAX_AGE_MS ? run : null
 }
 
-export async function catchUpEndedRuns(bot: Pick<Bot, 'store' | 'opencode' | 'eventLoop' | 'dataDir'>): Promise<void> {
+export async function catchUpEndedRuns(bot: Pick<Bot, 'store' | 'opencode' | 'eventLoop' | 'dataDir' | 'discord' | 'hubGateway' | 'home'>): Promise<void> {
   const { roots } = bot.store.getState()
   const open = Object.entries(roots).flatMap(([threadId, root]) => {
     const run = openRun(sessionEventsFile({ dataDir: bot.dataDir, threadId }), root)
@@ -71,8 +72,10 @@ export async function catchUpEndedRuns(bot: Pick<Bot, 'store' | 'opencode' | 'ev
       logger.warn(`thread ${threadId}: messages of a run that ended while the bot was down not read: ${list.message}`)
       continue
     }
-    const missed = [...list.data].reverse().flatMap((message): SessionMessageInfo[] => {
-      if (message.type !== 'assistant' || message.time.created < run.startedAt) return []
+    const messages = [...list.data].reverse()
+    const ours = copyOf(bot, threadId) === 'own' ? await runsShown(bot, { sessionId: root, threadId, messages }) : null
+    const missed = messages.flatMap((message, index): SessionMessageInfo[] => {
+      if (message.type !== 'assistant' || message.time.created < run.startedAt || (ours && !ours[index])) return []
       const content = message.content.filter((part) => part.type === 'text' && part.text.trim() && !run.folded.has(`${message.id} ${key(part.text)}`))
       return content.length ? [{ ...message, content } as SessionMessageInfo] : []
     })

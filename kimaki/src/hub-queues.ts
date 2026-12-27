@@ -1,5 +1,3 @@
-import path from 'node:path'
-import { createClient } from '@libsql/client'
 import { Events, Routes, type ButtonInteraction } from 'discord.js'
 import type { V2Event } from '@opencode/client'
 
@@ -8,10 +6,12 @@ import type { InteractionRoutes } from './interaction-context.ts'
 import { LENT_FEATURE } from './lent-models.ts'
 import { createLogger } from './logger.ts'
 import { cancelQueuedPrompt } from './prompt.ts'
+import { STILL } from './queue-lines.ts'
 import { changeQueue, resubmission } from './queue-plan.ts'
 import { discordMessageId, waitingItems, type PendingInput } from './queue.ts'
 import { oc } from './bot.ts'
 import { syncCopies } from './discord-copy.ts'
+import { accountFeatures } from './account-usage.ts'
 import { extraFeatures } from './extras.ts'
 import { ALIVE_MOST, hubJson, hubSender, transient } from './hub-sender.ts'
 import { activityProducer } from './hub-activity.ts'
@@ -19,10 +19,12 @@ import { PLAN_FEATURE } from './first-plan.ts'
 import { ASKS_FEATURE } from './hub-asks.ts'
 import { BACKGROUND_FEATURE } from './thread-background.ts'
 import { machineNode, nodeForHello } from './machine-node.ts'
-import { fanOutToPeers } from './mirror.ts'
+import { fanOutToPeers, replacing } from './mirror.ts'
 import { hubSaidSecretAsks, SECRET_ASK_FEATURE } from './secret-asks.ts'
+import { terminalFeatures } from './terminal.ts'
 import { READS_THREADS_FEATURE } from './thread-reading.ts'
 import { MAY_FEATURE, QUESTIONS_FEATURE } from './thread-questions.ts'
+import { readPeerDb } from './peer-db.ts'
 
 const logger = createLogger('QUEUES')
 
@@ -199,11 +201,9 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     const thread = Object.fromEntries(Object.entries(bot.store.getState().roots).map(([t, s]) => [s, t]))
     const next = new Map<string, Sleep>()
     for (const dir of [bot.dataDir, ...bot.peerDataDirs]) {
-      const client = createClient({ url: `file:${path.join(dir, 'kimaki.db')}` })
-      const read = await client.execute("SELECT session_id, wake_at, reason FROM session_sleeps WHERE status = 'planned'").catch((error: Error) => error)
-      client.close()
+      const read = await readPeerDb(dir, "SELECT session_id, wake_at, reason FROM session_sleeps WHERE status = 'planned'")
       if (read instanceof Error) continue
-      for (const row of read.rows) {
+      for (const row of read ?? []) {
         const t = thread[String(row['session_id'])]
         const sleep = sleepOf(row)
         if (t && sleep) next.set(t, sleep)
@@ -239,7 +239,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     const node = await nodeForHello()
     const channels = await channelsSaid()
     if (!channels) return false
-    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...extraFeatures()] , ...(node && { node }), ...channels })
+    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...accountFeatures(), ...terminalFeatures(), ...extraFeatures()] , ...(node && { node }), ...channels })
     if (!response || transient(response.status)) return false
     if (!response.ok) {
       if (response.status !== 404) return false
@@ -341,10 +341,12 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
   async function moveFirst(b: Bot, threadId: string, id: string) {
     const sessionId = rootSession(b, threadId)
     if (sessionId instanceof Error) return sessionId
-    const result = await changeQueue(b, sessionId, (waiting) => {
+    const result = await changeQueue<never>(b, sessionId, async (waiting) => {
       const queued = waiting.filter((item) => item.delivery === 'queue')
       if (queued.findIndex((item) => itemIdOf(item.id) === id) <= 0) return null
-      return { replacements: queued.filter((item) => itemIdOf(item.id) !== id).map((item) => ({ old: item.id, next: resubmission(item) })) }
+      const behind = queued.filter((item) => itemIdOf(item.id) !== id)
+      await replacing(b, { threadId, inboxIDs: behind.map((item) => item.id), status: STILL })
+      return { replacements: behind.map((item) => ({ old: item.id, next: resubmission(item) })) }
     })
     if (result instanceof Error) return result
   }

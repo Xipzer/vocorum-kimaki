@@ -67,7 +67,7 @@ import { forgetTaken, takeRelay, takenBefore } from './remote-wait.ts'
 import { isPost, routePostReply } from './post-relay.ts'
 import type { Replied } from './replied.ts'
 import { repliedTo } from './thread-reading.ts'
-import { copyAllowed } from './discord-copy.ts'
+import { copyOf } from './discord-copy.ts'
 
 const logger = createLogger('INGRESS')
 const DOWNLOAD_TIMEOUT_MS = 60_000
@@ -434,7 +434,7 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
     logger.log(`ignoring ${message.author.username}: no Kimaki permission`)
     return receipt(null,'You do not have permission to use this agent.')
   }
-  if (!copyAllowed(bot, thread?.id ?? channelId)) {
+  if (copyOf(bot, thread?.id ?? channelId) === 'none') {
     receipt(null,'The Discord copy is turned off. Continue in Vocorum.')
     await message.reply({ content: asSubtext('This conversation continues in Vocorum only: its Discord copy is turned off.'), allowedMentions: { repliedUser: false }, flags: SILENT_MESSAGE_FLAGS }).catch(() => undefined)
     return
@@ -621,7 +621,7 @@ export function createIngress() {
       const result = await task()
       if (!(result instanceof Error)) return
       logger.warn(`change of a message in ${channelId} failed`, result)
-      bot.effects.run(channelId, [{ type: 'send', text: formatError(`${failed}: ${result.message}`), notify: true }])
+      bot.effects.run(channelId, [{ type: 'send', text: formatError(`${failed}: ${result.message}`), notify: true }], new Set())
     } })
   }
 

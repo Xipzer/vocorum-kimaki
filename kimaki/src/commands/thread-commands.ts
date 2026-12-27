@@ -31,6 +31,7 @@ import {
   type SessionTarget,
 } from '../interaction-context.ts'
 import { shellQuote } from '../lock-server.ts'
+import { onPath } from '../on-path.ts'
 import { abort, clearQueue, dispatch, redo, undo } from '../prompt.ts'
 import { formatCleared } from '../queue.ts'
 import type { Route } from '../routes.ts'
@@ -99,9 +100,9 @@ async function abortCommand(bot: Bot, interaction: ChatInputCommandInteraction, 
   await interaction.deferReply()
   const result = await abort(bot, { threadId: conversation.id })
   if (result instanceof Error) return replyError(interaction, result)
-  const count = result.cleared.length
+  const count = result.cleared.length + (result.unseen ?? 0)
   const note = count > 0 ? `, cleared ${count} queued message${count > 1 ? 's' : ''}` : ''
-  await interaction.editReply({ content: formatCleared({ status: `Request **aborted**${note}`, texts: result.cleared }), allowedMentions: { parse: [] } })
+  await interaction.editReply({ content: formatCleared({ status: `Request **aborted**${note}`, texts: result.cleared, unseen: result.unseen }), allowedMentions: { parse: [] } })
 }
 
 // Also with coordinator mode off: the channel keeps its binding until a reset.
@@ -176,9 +177,9 @@ async function clearQueueCommand(bot: Bot, interaction: ChatInputCommandInteract
   await interaction.deferReply()
   const result = await clearQueue(bot, { threadId: conversation.id, position: interaction.options.getInteger('position') })
   if (result instanceof Error) return replyError(interaction, result)
-  const count = result.cleared.length
+  const count = result.cleared.length + (result.unseen ?? 0)
   const status = count === 0 ? 'No queued messages' : `Cleared ${count} queued message${count > 1 ? 's' : ''}`
-  await interaction.editReply({ content: formatCleared({ status, texts: result.cleared }), allowedMentions: { parse: [] } })
+  await interaction.editReply({ content: formatCleared({ status, texts: result.cleared, unseen: result.unseen }), allowedMentions: { parse: [] } })
 }
 
 async function mergeQueueCommand(bot: Bot, interaction: ChatInputCommandInteraction, { conversation }: SessionTarget) {
@@ -354,7 +355,7 @@ async function diffCommand(bot: Bot, interaction: ChatInputCommandInteraction) {
     (e: NodeJS.ErrnoException & { stdout?: string }) => e,
   )
   if (upload instanceof Error && upload.code === 'ENOENT') {
-    return replyError(interaction, new ConfigError({ reason: 'critique is not installed. Install it with: npm i -g critique' }))
+    return replyError(interaction, new ConfigError({ reason: 'This computer has no critique, the program that makes such a page. Ask your agent what it changed: it tells you here, and nothing is uploaded.' }))
   }
   const output = upload instanceof Error ? (upload.stdout ?? '') : upload.stdout
   const result = parseCritiqueOutput(output)
@@ -432,7 +433,8 @@ export const threadRoutes: InteractionRoutes = {
       run: inThread(redoCommand),
     },
     diff: {
-      definition: new SlashCommandBuilder().setName('diff').setDescription('Show the git diff as a shareable URL'),
+      definition: new SlashCommandBuilder().setName('diff').setDescription('Upload the git diff to critique.work, a public address, and show the link'),
+      offered: () => onPath('critique'),
       run: diffCommand,
     },
     'context-usage': {

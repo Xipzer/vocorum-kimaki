@@ -21,6 +21,8 @@ import dedent from 'string-dedent'
 
 import { API } from '@discordjs/core/http-only'
 
+import { agentShell } from './agent-shell.ts'
+import { OPENCODE_MISSING } from './edition.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeMissingError, type OpenCodeV1Error, type OpenCodeVersionError } from './errors.ts'
 import { NOTIFY_MESSAGE_FLAGS } from './format-parts.ts'
 import { createLogger } from './logger.ts'
@@ -98,6 +100,8 @@ export async function ensureOpencode({
   if (process.stdin.isTTY) {
     const confirmed = await clack.confirm({ message: `Kimaki requires OpenCode 2. Install it now with \`${OPENCODE_INSTALL_COMMAND}\`?` })
     if (clack.isCancel(confirmed) || !confirmed) return missing
+  } else if (OPENCODE_MISSING !== null) {
+    return new ConfigError({ reason: OPENCODE_MISSING })
   } else {
     logger.log(`OpenCode 2 not found, installing: ${OPENCODE_INSTALL_COMMAND}`)
   }
@@ -131,7 +135,7 @@ export function startCaffeinate(): void {
   child.unref()
 }
 
-export function onboardingPrompt(): string {
+export function onboardingPrompt(platform?: NodeJS.Platform): string {
   return dedent`
     This is the Kimaki onboarding thread. Kimaki maps Discord channels to project folders on this computer:
     a message in a project channel starts a coding session in that folder.
@@ -141,7 +145,7 @@ export function onboardingPrompt(): string {
     1. Greet the user in one short sentence and ask if they want channels for their projects. Suggest
        searching for git repositories on this computer.
     2. If they agree, search. Only list folders that exist, most recently changed first, at most 15:
-       \`find ~/Documents ~/Projects ~/projects ~/code ~/dev ~/src ~/repos ~/GitHub ~/github -maxdepth 3 -name .git -prune 2>/dev/null\`
+       \`${agentShell(platform).repositories(['Documents', 'Projects', 'projects', 'code', 'dev', 'src', 'repos', 'GitHub', 'github'].map((name) => `~/${name}`))}\`
        Skip folders that already have a channel: \`kimaki project list\`
     3. Show the folders as a numbered list and ask the user to reply with the numbers to add.
     4. Add each chosen folder with its absolute path: \`kimaki project add <absolute-directory>\`

@@ -10,8 +10,9 @@ import {
 } from 'discord.js'
 
 import { oc, workingDirectory, type Bot, type PromptFile } from '../bot.ts'
+import { copyOf, runsShown, titleShown, untitled } from '../discord-copy.ts'
 import { ConfigError, DiscordError } from '../errors.ts'
-import { asSubtext, selectRow, truncate } from '../format-parts.ts'
+import { asSubtext, selectRow, shortDate, truncate } from '../format-parts.ts'
 import { authorOf, replyError, resolveProjectTarget, resolveTarget, respondChoices, type InteractionRoutes } from '../interaction-context.ts'
 import { fork, resume, startSession } from '../sessions.ts'
 import { modelChoices, pickedModel } from './preference-commands.ts'
@@ -25,10 +26,6 @@ const MAX_OPTIONS = 25
 // One line, at most `max` characters.
 function flat(text: string, max: number): string {
   return truncate(text.replace(/\s+/g, ' ').trim(), max)
-}
-
-function shortDate(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 16).replace('T', ' ')
 }
 
 // "a.ts, src/b.ts" -> files inside the project, as prompt attachments.
@@ -147,6 +144,7 @@ async function forkMenu(bot: Bot, interaction: ChatInputCommandInteraction) {
     await interaction.editReply({ content: 'No user messages found in this session' })
     return
   }
+  const said = copyOf(bot, interaction.channelId) === 'own' ? (await runsShown(bot, { sessionId, threadId: null, messages: [...users].reverse() })).reverse() : null
   await interaction.editReply({
     content:
       '**Fork Session**\nSelect the user message to fork from. The forked session continues as if you had not sent that message:',
@@ -154,8 +152,8 @@ async function forkMenu(bot: Bot, interaction: ChatInputCommandInteraction) {
       selectRow({
         customId: `${FORK_PREFIX}${sessionId}`,
         placeholder: 'Select a message to fork from',
-        options: users.map((message) => ({
-          label: flat(stripTurnContext(message.text) || '(attachment)', 100),
+        options: users.map((message, index) => ({
+          label: said?.[index] === false ? `A message in Vocorum, ${shortDate(message.time.created).slice(11)}` : flat(stripTurnContext(message.text) || '(attachment)', 100),
           value: message.id,
           description: shortDate(message.time.created),
         })),
@@ -175,14 +173,15 @@ async function forkSubagentMenu(bot: Bot, interaction: ChatInputCommandInteracti
     await interaction.editReply({ content: 'No subagent sessions found in this thread' })
     return
   }
+  const shown = await Promise.all(children.data.map((child) => titleShown(bot, interaction.channelId, child)))
   await interaction.editReply({
     content: '**Fork Subagent Session**\nSelect a subagent session to fork into a new thread:',
     components: [
       selectRow({
         customId: `${FORK_SUBAGENT_PREFIX}${sessionId}`,
         placeholder: 'Select a subagent session to fork',
-        options: children.data.map((child) => ({
-          label: flat(`${child.agent ?? 'subagent'} · ${child.title ?? 'No description'}`, 100),
+        options: children.data.map((child, index) => ({
+          label: flat(`${child.agent ?? 'subagent'} · ${shown[index] ? child.title ?? 'No description' : untitled(child.time.created)}`, 100),
           value: child.id,
           description: shortDate(child.time.created),
         })),
@@ -241,11 +240,13 @@ async function sessionAutocomplete(bot: Bot, interaction: AutocompleteInteractio
         return !(resolved instanceof Error)
       }),
     )
+    const listed = sessions.data.filter((_, index) => inProject[index]).slice(0, MAX_OPTIONS)
+    const shown = await Promise.all(listed.map((session) => titleShown(bot, target.channelId, session)))
     return respondChoices(
       interaction,
-      sessions.data.filter((_, index) => inProject[index]).slice(0, MAX_OPTIONS).map((session) => {
+      listed.map((session, index) => {
         const suffix = ` (${shortDate(session.time.updated)})`
-        return { name: `${flat(session.title ?? 'Untitled', 100 - suffix.length)}${suffix}`, value: session.id }
+        return { name: shown[index] ? `${flat(session.title ?? 'Untitled', 100 - suffix.length)}${suffix}` : untitled(session.time.updated), value: session.id }
       }),
     )
   }

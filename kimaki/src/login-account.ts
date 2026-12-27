@@ -10,6 +10,8 @@ function jwtClaims(token: string) {
   return isRecord(claims) ? claims : undefined
 }
 
+export const staysOnLogin = (): boolean => process.env['KIMAKI_NEXT_LOGIN'] === '0'
+
 export function tokenProfile(entry: { access: string; metadata: Record<string, unknown> }): Profile {
   const claims = jwtClaims(entry.access)
   const openaiProfile = isRecord(claims?.['https://api.openai.com/profile']) ? claims['https://api.openai.com/profile'] : {}

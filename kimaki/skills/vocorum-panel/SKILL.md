@@ -49,12 +49,13 @@ A page runs walled off: **no network at all** (no CDN, no `fetch`, no outside im
 - The hub's starter kit is the one thing a page can load. It gives the app's look, tables, buttons, form fields, cards and charts:
 
 ```html
-<link rel="stylesheet" href="/kit/v1/kit.css">
-<script type="module" src="/kit/v1/kit.js"></script>
+<link rel="stylesheet" href="/kit/v3/kit.css">
+<script type="module" src="/kit/v3/kit.js"></script>
 <body class="vk"><main class="vk-page vk-stack">…</main>
 ```
 
-Write the kit's address exactly like that: starting with `/kit/v1/`, never with a host or `https://` in front (the desktop and phone apps load a page through their own address, where only such a path resolves), and never `/kit/latest/`. Chart: `import { vk } from '/kit/v1/kit.js'; vk.chart('#sales', { type: 'bar', labels: ['Mon', 'Tue'], series: [{ name: 'Orders', values: [12, 19] }] })`.
+Write the kit's address exactly like that: starting with `/kit/v3/`, never with a host or `https://` in front (the desktop and phone apps load a page through their own address, where only such a path resolves), and never `/kit/latest/`. Chart: `import { vk } from '/kit/v3/kit.js'; vk.chart('#sales', { type: 'bar', labels: ['Mon', 'Tue'], series: [{ name: 'Orders', values: [12, 19] }] })`.
 
+- The person mostly reads it on a phone, 440 px wide: use the kit's own buttons, fields and tables, and give nothing a fixed width.
 - **A button that asks you something:** `<button class="vk-btn vk-btn-primary" data-vk-action="approve" data-vk-data='{"plan":"b"}'>Approve</button>`. A press reaches this session as that person's turn, `Workspace <id>: approve {"plan":"b"}`. A form with `data-vk-action` sends its fields. Only the newest version of a page can ask, so act on what it sends and publish the page again with the result.
 - `data-vk-message="..."` puts text in the person's message box for them to send; use it for questions, not for decisions.

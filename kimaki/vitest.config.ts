@@ -9,6 +9,7 @@
 // the 10s waitFor clamp so a slow wait fails with its own label.
 
 import os from 'node:os'
+import path from 'node:path'
 import { defineConfig } from 'vitest/config'
 import { ownTmp } from './src/test/run-tmp.ts'
 
@@ -27,6 +28,7 @@ export default defineConfig({
       OPENAI_API_KEY: '',
       GEMINI_API_KEY: '',
       KIMAKI_WHISPER_URL: '',
+      KIMAKI_TERMINAL_SWITCH: path.join(os.tmpdir(), 'terminal-switch', 'terminal.json'),
     },
     pool: 'forks',
     maxWorkers: workers,

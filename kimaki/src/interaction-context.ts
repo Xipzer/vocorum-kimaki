@@ -33,6 +33,7 @@ export type InteractionHandler<I> = (bot: Bot, interaction: I) => Promise<unknow
 export type SlashCommand = {
   // A SlashCommandBuilder (or its JSON) whose name is the table key.
   definition: { toJSON(): RESTPostAPIChatInputApplicationCommandsJSONBody }
+  offered?: () => boolean
   run: InteractionHandler<ChatInputCommandInteraction>
   autocomplete?: InteractionHandler<AutocompleteInteraction>
 }

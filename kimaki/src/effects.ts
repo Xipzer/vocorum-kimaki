@@ -1,18 +1,3 @@
-// Effects executor (spec 27.5): the only Discord writer for session output.
-// The footer reads the git branch here, when it is posted.
-// One FIFO worker per thread keeps Discord order equal to event order, and
-// one typing interval per thread refreshes the indicator every 7s. Never
-// awaited by the event loop.
-//
-// Interactive prompts: `show` remembers the posted message IDs under its key
-// (per thread), `edit` with the same key replaces them and forgets the key.
-// An edit for a key this process never showed (posted before a restart) does nothing.
-//
-// When Discord is slower than the event stream, effects pile up in the
-// queue; consecutive bot lines (footers included) are then merged into one
-// message (≤ 2000 chars) so a burst of tool lines does not hit the 5 msg / 5s
-// channel limit.
-
 import { answerNonce } from './answer-nonce.ts'
 import type { MirroredPrompt } from './queue.ts'
 import { execFile } from 'node:child_process'
@@ -31,10 +16,11 @@ import {
 } from 'discord.js'
 
 import { DISCORD_MEDIA_URL, embedFlags, formatFooter, SILENT_MESSAGE_FLAGS, type ModelRef, type UiMessage } from './format-parts.ts'
+import { shownEffects, type Copy } from './discord-copy.ts'
 import { createThinkingLines } from './thinking-status.ts'
 import { createLogger } from './logger.ts'
-import { echoPayloads, formatEcho } from './queue.ts'
-import { QUEUE_KEY, noLongerQueued, type QueueLines } from './queue-lines.ts'
+import { copiedEcho, echoPayloads, formatEcho, isCaptionlessUpload } from './queue.ts'
+import { QUEUE_KEY, isKept, noLongerQueued, type QueueLines } from './queue-lines.ts'
 import { markdownPayloads, segmentPayloads, type DiscordPayload } from './markdown/components.ts'
 import { DISCORD_TEXT_LIMIT, renderMarkdown } from './markdown/render-markdown.ts'
 import { DiscordError } from './errors.ts'
@@ -224,15 +210,16 @@ export type RecordBtwMessage = (input: { messageId: string; sessionId: string })
 
 export type MirrorPrompt = (threadId: string, prompt: MirroredPrompt) => Promise<boolean>
 
-export function createEffectsRunner({ discord, markViewed, recordBtwMessage, footerDefaults, footerModelLimit, mirrorPrompt, textLimit = DISCORD_TEXT_LIMIT, allowed = () => true, stopRun = async () => undefined, queueLines, sourceOf = () => null }: {
+export function createEffectsRunner({ discord, markViewed, recordBtwMessage, footerDefaults, footerModelLimit, mirrorPrompt, textLimit = DISCORD_TEXT_LIMIT, copyOf = () => 'all', runOurs = () => true, stopRun = async () => undefined, queueLines, sourceOf = () => null }: {
   sourceOf?: (sessionId: string, threadId: string) => string | null
   queueLines?: QueueLines
   stopRun?: (sessionId: string) => Promise<Error | void>
-  allowed?: (threadId: string) => boolean
+  copyOf?: (threadId: string) => Copy
+  runOurs?: (threadId: string) => boolean
  discord: Client; markViewed: MarkViewed; recordBtwMessage: RecordBtwMessage; footerDefaults: FooterDefaults; footerModelLimit: FooterModelLimit; mirrorPrompt?: MirrorPrompt; textLimit?: number }) {
   const workers = new Map<string, ThreadWorker>()
   const silenced = new Set<string>()
-  const echoes = new Map<string, { threadId: string; ids: string[]; label: string }>()
+  const echoes = new Map<string, { threadId: string; ids: string[]; label: string; files: MirroredPrompt['files'] }>()
   // After stop(): no more sends or typing, even from effects already queued.
   const lifecycle = { closed: false }
 
@@ -369,6 +356,14 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
     return refused(done)
   }
 
+  async function endButtons(threadId: string, messageId: string) {
+    const channel = await sendableChannel(threadId)
+    if (!channel || lifecycle.closed) return
+    const message = await channel.messages.fetch(messageId).catch((e: Error) => e)
+    if (message instanceof Error || (message.content && message.components.length === 0)) return
+    await (message.content ? message.edit({ components: [] }) : message.delete()).catch((e: Error) => logger.warn(`ending the buttons of ${messageId} failed`, e))
+  }
+
   async function editAgain(threadId: string, change: { messageId: string; message: UiMessage | null }): Promise<boolean> {
     for (const wait of EDIT_RETRY_WAITS_MS) {
       await sleep(wait, undefined, { ref: false })
@@ -430,9 +425,14 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
     }
     if (effect.type === 'edit') {
       if (effect.once && !thread.prompts.get(effect.once)?.length) return
-      const line = effect.key.startsWith(QUEUE_KEY)
+      const line = isKept(effect.key)
       const ids = thread.prompts.get(effect.key) ?? (line ? queueLines?.of(threadId).get(effect.key) : undefined) ?? []
       thread.prompts.delete(effect.key)
+      if (effect.ends && !effect.remove) {
+        for (const id of ids) if (id) await endButtons(threadId, id)
+        if (line) queueLines?.forget(threadId, effect.key)
+        return
+      }
       const fallback = (textLimit > DISCORD_TEXT_LIMIT && effect.hubFallback) || effect.fallback
       if (ids.length === 0 && fallback) {
         for (const payload of echoPayloads(fallback, textLimit)) await post({ threadId, options: payload, notify: false, mentions: false, from: effect.from })
@@ -461,7 +461,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
       return
     }
     if (effect.type === 'queue-now') {
-      const left = [...(queueLines?.of(threadId) ?? [])].filter(([key]) => !effect.keys.includes(key) && !thread.prompts.has(key))
+      const left = [...(queueLines?.of(threadId) ?? [])].filter(([key]) => key.startsWith(QUEUE_KEY) && !effect.keys.includes(key) && !thread.prompts.has(key))
       const channel = left.length > 0 ? await sendableChannel(threadId) : null
       if (lifecycle.closed || !channel) return
       for (const [key, ids] of left) {
@@ -500,7 +500,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
       }
       if (!ids.some(Boolean)) ids.length = 0
       thread.prompts.set(effect.key, ids)
-      if (ids.length > 0 && effect.key.startsWith(QUEUE_KEY)) queueLines?.keep(threadId, effect.key, ids)
+      if (ids.length > 0 && isKept(effect.key)) queueLines?.keep(threadId, effect.key, ids)
       await refreshTyping(threadId)
       return
     }
@@ -546,14 +546,14 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
           await keepBtw(effect.mirror.messageId, effect.btw)
           continue
         }
-        if (!effect.text) continue
+        if (!effect.text || (mirrorPrompt && isCaptionlessUpload(effect.mirror))) continue
         const ids: string[] = []
         for (const payload of echoPayloads(effect.text, textLimit)) {
           const id = await post({ threadId, options: payload, notify: false, mentions: false, from: effect.from })
           if (id) ids.push(id)
           await keepBtw(id, effect.btw)
         }
-        echoes.set(effect.mirror.messageId, { threadId, ids, label: effect.mirror.label })
+        echoes.set(effect.mirror.messageId, { threadId, ids, label: effect.mirror.label, files: effect.mirror.files })
         if (echoes.size > 500) echoes.delete(echoes.keys().next().value!)
         await refreshTyping(threadId)
         continue
@@ -592,17 +592,20 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
     thread.running = false
   }
 
-  function run(threadId: string, effects: Effect[]): void {
+  function run(threadId: string, effects: Effect[], away?: ReadonlySet<Effect>): void {
     if (effects.length === 0) return
     if (lifecycle.closed) return drop(effects)
-    if (!allowed(threadId)) {
-      if (!silenced.has(threadId)) logger.log(`thread ${threadId}: the Discord copy is off, nothing is posted there`)
+    const copy = copyOf(threadId)
+    const shown = shownEffects(copy, effects, away ?? new Set(copy === 'own' && !runOurs(threadId) ? effects : []))
+    drop(effects.filter((effect) => !shown.includes(effect)))
+    if (copy !== 'none') silenced.delete(threadId)
+    else if (!silenced.has(threadId)) {
+      logger.log(`thread ${threadId}: the Discord copy is off, nothing is posted there`)
       silenced.add(threadId)
-      return drop(effects)
     }
-    silenced.delete(threadId)
+    if (shown.length === 0) return
     const thread = worker(threadId)
-    thread.queue.push(...effects)
+    thread.queue.push(...shown)
     if (!thread.running) thread.drained = drain(threadId)
   }
 
@@ -612,6 +615,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
     async editEcho(messageId: string, text: string | null): Promise<boolean> {
       const echo = echoes.get(messageId)
       if (!echo) return false
+      if (text !== null && copyOf(echo.threadId) !== 'all') return true
       const channel = await sendableChannel(echo.threadId)
       if (!channel || lifecycle.closed) return false
       const [first, ...rest] = echo.ids
@@ -620,7 +624,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
         echoes.delete(messageId)
         return true
       }
-      const payload = echoPayloads(formatEcho({ username: echo.label, text }), textLimit)[0]
+      const payload = echoPayloads(copiedEcho({ ...echo, text }) ?? formatEcho({ username: echo.label, text }), textLimit)[0]
       await channel.messages.edit(first, { content: payload && 'content' in payload ? payload.content : '' }).catch((e: Error) => logger.warn(`edit echo ${first}`, e))
       for (const id of rest) await channel.messages.delete(id).catch(() => undefined)
       echo.ids = [first]

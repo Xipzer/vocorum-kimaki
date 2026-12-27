@@ -13,8 +13,9 @@ import { sameQuestion, shellCallShown, type AgentButton, type AgentPrompt, type 
 import { action, actionsWith, saveAction, closeJournal } from './delivery-store.ts'
 import { pressedLate } from './late-press.ts'
 import { choiceKind } from './choice-kinds.ts'
-import { takeChoice, type Claim } from './mirror-choice.ts'
+import { takeChoice, undoChoice, type Claim } from './mirror-choice.ts'
 import { askPeers, fanOutToPeers } from './mirror.ts'
+import { ASK_KEY, createQueueLines } from './queue-lines.ts'
 
 export function parseButton(value: string): ConfigError | AgentButton {
   const match = value.match(/:(white|blue|green|red)$/)
@@ -274,8 +275,13 @@ async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
   const key=`buttons:${threadId}:${id}`
   const live=shownPrompt(bot, { id, threadId })
   const stored=action<AgentPrompt | 'answered'>(bot,key)
-  const answered=()=>{const label=action<string>(bot,`${key}:label`);return label?`clicked "${label}"`:'Answered'}
-  if (stored==='answered') return pressedLate(interaction,answered())
+  const late=()=>{
+    const label=action<string>(bot,`${key}:label`)
+    const line=label===undefined?'Answered':closedLine(label)
+    if(label==='') return pressedLate(interaction,`${line}: the agent took this question back`,{drop:`-# ${line}`})
+    return pressedLate(interaction,line)
+  }
+  if (stored==='answered') return late()
   const prompt=live ?? stored
   if (interaction.customId.startsWith('action_button:')) {
     const component=interaction.component
@@ -287,14 +293,18 @@ async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
       return interaction.reply({content:'This button is not attached to its original session.',flags:MessageFlags.Ephemeral})
     }
     await interaction.deferUpdate()
+    const lines=createQueueLines(bot), old=!live && threadId===interaction.channelId
+    if(old) lines.forget(threadId,`${ASK_KEY}${id}`)
     const taken=await takeChoice(bot,{kind:'buttons',sessionId,id,label})
-    if(!taken.chosen) return pressedLate(interaction,answered())
+    if(!taken.chosen) return late()
     const result=await send(bot,{threadId,...(btw && {sessionId:btw}),prompt:`User clicked: ${label}`,user:[interaction.user.id]},{shownIn:interaction.message.id,clicked:true,buttons:id})
     if(result instanceof Error){
       saveAction(bot,key,prompt)
+      undoChoice(bot,{kind:'buttons',sessionId,id,label})
+      if(old) lines.keep(threadId,`${ASK_KEY}${id}`,[interaction.message.id])
       return interaction.followUp({content:result.message,flags:MessageFlags.Ephemeral})
     }
-    if(!live || threadId!==interaction.channelId) await interaction.message.edit({content:`-# clicked "${label}"`,components:[],allowedMentions:{parse:[]}}).catch(()=>undefined)
+    if(!live || threadId!==interaction.channelId) await interaction.message.edit({content:`-# ${closedLine(label)}`,components:[],allowedMentions:{parse:[]}}).catch(()=>undefined)
     return
   }
   if (!prompt) return pressedLate(interaction, 'Closed: the agent no longer waits for files')
@@ -308,7 +318,18 @@ async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
   }
 }
 
-export function claimButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, { sessionId, id, label }: { sessionId: string; id: string; label: string }): { chosen: boolean; label: string; copies?: string[] } {
+const closedLine = (label: string) => (label ? `clicked "${label}"` : 'no longer needed')
+
+function openIn(bot: Pick<Bot, 'store' | 'dataDir'>, threadId: string): Set<string> {
+  const held = `${HELD}${threadId}:`
+  return new Set([
+    ...(bot.store.getState().threads[threadId]?.agentUi ?? []).map((prompt) => prompt.id),
+    ...actionsWith(bot, held).map(({ id }) => id.slice(held.length)),
+    ...[...createQueueLines(bot).of(threadId).keys()].flatMap((key) => (key.startsWith(ASK_KEY) ? [key.slice(ASK_KEY.length)] : [])),
+  ])
+}
+
+export function claimButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, { sessionId, id, label, away }: { sessionId: string; id: string; label: string; away?: true }): { chosen: boolean; label: string; copies?: string[] } {
   const threadId = bot.store.getState().sessionThreads[sessionId]
   if (!threadId) return { chosen: true, label }
   const key = `buttons:${threadId}:${id}`
@@ -316,16 +337,31 @@ export function claimButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, 
   const shown = bot.store.getState().threads[threadId]?.agentUi ?? []
   const asked = actionsWith<AgentPrompt | string>(bot, `buttons:${threadId}:`).flatMap(({ value }) => (value && typeof value === 'object' && value.buttons ? [value] : []))
   const open = sameQuestion(shown, id).filter((copy) => copy !== id)
+  const stands = openIn(bot, threadId)
   for (const copy of new Set([id, ...sameQuestion(shown, id), ...sameQuestion(asked, id)])) {
     saveAction(bot, `buttons:${threadId}:${copy}`, 'answered')
     saveAction(bot, `buttons:${threadId}:${copy}:label`, label)
-    if (shown.some((prompt) => prompt.id === copy)) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id: copy, result: `clicked "${label}"` })
+    if (stands.has(copy)) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id: copy, result: closedLine(label), ...(away && { away }) })
   }
   return { chosen: true, label, copies: open }
 }
 
-choiceKind('buttons', (bot, { sessionId, id, label }) => {
-  const { copies = [], ...claim } = claimButtons(bot, { sessionId: sessionId ?? '', id, label })
+export async function takeBackButtons(bot: Bot, { sessionId, mirrored }: { sessionId: string; mirrored?: boolean }): Promise<ConfigError | number> {
+  const threadId = bot.store.getState().sessionThreads[sessionId]
+  if (!threadId) return new ConfigError({ reason: 'This session has no local Discord thread' })
+  const own = [...openIn(bot, threadId)].filter((id) => {
+    const prompt = action<AgentPrompt | 'answered'>(bot, `buttons:${threadId}:${id}`)
+    return typeof prompt === 'object' && prompt.sessionId === sessionId
+  })
+  const taken = await Promise.all(own.map((id) => takeChoice(bot, { kind: 'buttons', sessionId, id, label: '' })))
+  const here = taken.filter(({ chosen }) => chosen).length
+  if (mirrored) return here
+  const there = await askPeers<{ takenBack?: number }>(bot, 'buttons', { sessionId, buttons: [], takeBack: true, mirrored: true })
+  return here + (there?.takenBack ?? 0)
+}
+
+choiceKind('buttons', (bot, { sessionId, id, label, away }) => {
+  const { copies = [], ...claim } = claimButtons(bot, { sessionId: sessionId ?? '', id, label, ...(away && { away }) })
   for (const copy of copies) fanOutToPeers(bot, 'choice.claim', { kind: 'buttons', sessionId, id: copy, label })
   return claim
 })

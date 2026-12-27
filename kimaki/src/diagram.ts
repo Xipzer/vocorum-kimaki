@@ -219,7 +219,7 @@ export function withColorClasses(source: string, theme: DiagramTheme = 'light'):
 
 export function renderDiagram(source: string, { theme = 'light' }: { theme?: DiagramTheme } = {}): DiagramError | Buffer {
   const { vars } = THEMES[theme]
-  const colored = withColorClasses(source, theme)
+  const colored = withColorClasses(source.replace(/^\uFEFF/, ''), theme)
   const renders = errore.try(
     () => SQUARE_CANDIDATES.map((layout) => render(colored, { fontFamily: 'Geist', fontFamilyMono: 'Geist Mono', padding: PADDING, responsive: false, links: false, images: false, ...layout })),
     (error) => new DiagramError({ reason: error instanceof Error ? error.message : String(error) }),

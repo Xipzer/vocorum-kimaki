@@ -24,6 +24,7 @@ import dedent from 'string-dedent'
 
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError } from './errors.ts'
+import { TRANSCRIBES } from './edition.ts'
 import { createLogger } from './logger.ts'
 import * as schema from './schema.ts'
 
@@ -48,6 +49,13 @@ export function gatewayUrlsFromEnv(): GatewayUrls {
       .replace(/^wss:/, 'https:')
       .replace(/^ws:/, 'http:'),
   }
+}
+
+export function transcriptionUrl(credentials: Credentials): string | null {
+  const given = process.env['KIMAKI_WEBSITE_URL'] || TRANSCRIBES
+  if (given) return given
+  const hub = credentials.baseUrl
+  return hub && !/(^|\.)kimaki\.dev$/.test(new URL(hub).hostname) ? hub : null
 }
 
 export type BotMode = 'self_hosted' | 'gateway'

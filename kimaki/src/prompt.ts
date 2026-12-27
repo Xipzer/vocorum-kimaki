@@ -45,10 +45,13 @@ import { noteThreadPrompt } from './coordinator.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import { formatError, NOTIFY_MESSAGE_FLAGS } from './format-parts.ts'
 import { createLogger } from './logger.ts'
-import { NO_CAPTION, OPENCODE_MAX_PROMPT_BYTES, mergeGroups, promptParts } from './merged-prompt.ts'
+import { NO_CAPTION, OPENCODE_MAX_PROMPT_BYTES, byItself, mergeGroups, promptParts } from './merged-prompt.ts'
 import type { SendInput } from './lock-routes.ts'
 import { discordMessageId, formatEcho, FYI, waitingItems, wasAdded } from './queue.ts'
-import { MERGED, NEWS } from './queue-lines.ts'
+import { MERGED, NEWS, STILL, readAt } from './queue-lines.ts'
+import { copyOf, showsRun } from './discord-copy.ts'
+import { replacing } from './mirror.ts'
+import { cameFrom } from './run-origin.ts'
 import { noAnswerError, parseRemoteResult, remoteEnvelope, promptFilePath, REMOTE_TIMEOUT_MS, type RemoteResult } from './remote-send.ts'
 import { sendOverHub, standingOf } from './remote-wait.ts'
 import { parseTextMessage, stripQueueSuffix, type Route } from './routes.ts'
@@ -101,6 +104,7 @@ export type Sender = {
   kind?: 'agent' | 'routine' | 'terminal' | 'wake' | 'click'
   fromThread?: string
   fromThreadId?: string
+  script?: true
   question?: string
   source?: { thread: string; machine?: string }
 }
@@ -256,8 +260,9 @@ export async function stopRun(bot: Bot, { sessionId, threadId }: { sessionId: st
   if (interrupted instanceof Error) return interrupted
   const waited = await oc(bot, 'session.wait', (client) => client.session.wait({ sessionID: sessionId }))
   if (waited instanceof Error) return waited
-  const again = await bot.features.queues.whileMoving(threadId, () => changeQueue(bot, sessionId, (waiting) => {
+  const again = await bot.features.queues.whileMoving(threadId, () => changeQueue<never>(bot, sessionId, async (waiting) => {
     const queued = waiting.filter((item) => item.delivery === 'queue')
+    await replacing(bot, { threadId, inboxIDs: queued.map((item) => item.id), status: STILL })
     return queued.length > 0 ? { replacements: queued.map((item) => ({ old: item.id, next: resubmission(item) })) } : null
   }))
   if (again instanceof Error) return again
@@ -309,7 +314,11 @@ export async function steer(
 
 function add(bot: Bot, input: Parameters<typeof steer>[1]) {
   if (retrying(bot, input.threadId)) return steer(bot, input)
+  if (joinsUnseen(bot, input.threadId)) return prompt(bot, { ...input, delivery: 'queue' })
   return prompt(bot, { ...input, delivery: 'steer', added: working(bot, input.threadId) })
+}
+function joinsUnseen(bot: Bot, threadId: string): boolean {
+  return working(bot, threadId) && !showsRun(bot, threadId)
 }
 function retrying(bot: Bot, threadId: string): boolean {
   return Boolean(bot.store.getState().threads[threadId]?.waiting)
@@ -323,17 +332,15 @@ export async function mergeQueue(bot: Bot, { threadId }: { threadId: string }): 
   const sessionId = rootSession(bot, threadId)
   if (sessionId instanceof Error) return sessionId
   let merging = new Set<string>()
-  const ids = await bot.features.queues.whileMoving(threadId, () => changeQueue(bot, sessionId, (waiting) => {
+  const ids = await bot.features.queues.whileMoving(threadId, () => changeQueue<never>(bot, sessionId, async (waiting) => {
     const groups = mergeGroups(waiting.filter((item) => item.delivery === 'queue' && !item.payload.skills?.length))
     const first = groups.findIndex((group) => group.length > 1)
     if (first < 0) return null
     const merge = groups.slice(first).map((sources, index) => ({ sources, ...(sources.length > 1 && { id: `msg_merged_${Date.now()}${index || ''}` }) }))
     for (const { id: into, sources } of merge) {
       const inboxIDs = sources.map((item) => item.id)
-      bot.eventLoop.dispatch(threadId, { type: 'kimaki.queue.replacing', inboxIDs, status: into ? MERGED : 'Still queued, see below' })
-      if (!into) continue
-      merging = new Set([...merging, ...inboxIDs])
-      bot.features.queues.merging(inboxIDs, { threadId, into })
+      if (into) merging = new Set([...merging, ...inboxIDs])
+      await replacing(bot, { threadId, inboxIDs, status: into ? MERGED : STILL, ...(into && { merged: { ids: inboxIDs, into } }) })
     }
     return { replacements: merge.flatMap(({ sources }) => sources.map((item) => ({ old: item.id }))), merge }
   }))
@@ -347,21 +354,22 @@ export async function handOver(bot: Bot, { threadId, after }: { threadId: string
   if (!view || !isBusy(view) || view.waiting || !sessionId || bot.features.threadQuestions.answering(threadId)) return { handed: 0 }
   if (sessionId instanceof Error) return sessionId
   let handed = 0
-  const done = await bot.features.queues.whileMoving(threadId, () => changeQueue(bot, sessionId, (waiting) => {
+  const done = await bot.features.queues.whileMoving(threadId, () => changeQueue<never>(bot, sessionId, async (waiting) => {
     const queued = waiting.filter((item) => item.delivery === 'queue')
     const parts = new Map(queued.map((item) => [item, item.payload.skills?.length ? [] : promptParts(item)]))
-    const agents = queued.filter((item) => parts.get(item)!.some((part) => part.agent))
-    const mixed = agents.filter((item) => parts.get(item)!.some((part) => !part.agent))
-    const sent = agents.flatMap((item) => parts.get(item)!.filter((part) => part.agent))
+    const agents = queued.filter((item) => parts.get(item)!.some(byItself))
+    const mixed = agents.filter((item) => parts.get(item)!.some((part) => !byItself(part)))
+    const sent = agents.flatMap((item) => parts.get(item)!.filter(byItself))
     if (!sent.some((part) => Date.now() - part.at >= after)) return null
     handed = sent.length
     const now = Date.now(), into = agents.length === 1 && !agents[0]!.payload.metadata?.['merged'] ? undefined : `msg_merged_${now}`
     const again = mixed.length ? queued.slice(queued.indexOf(mixed[0]!)).filter((item) => !agents.includes(item) || mixed.includes(item)) : []
     const gone = queued.filter((item) => agents.includes(item) || again.includes(item)).map((item) => item.id)
-    bot.eventLoop.dispatch(threadId, { type: 'kimaki.queue.replacing', inboxIDs: agents.map((item) => item.id), status: into ? MERGED : '' })
-    if (into) bot.features.queues.merging(agents.filter((item) => !mixed.includes(item)).map((item) => item.id), { threadId, into })
+    await replacing(bot, { threadId, inboxIDs: again.filter((item) => !agents.includes(item)).map((item) => item.id), status: STILL })
+    const stands = mixed.length === 0
+    await replacing(bot, { threadId, inboxIDs: agents.map((item) => item.id), status: stands ? readAt(now) : MERGED, ...(into && { merged: { ids: agents.filter((item) => !mixed.includes(item)).map((item) => item.id), into } }) })
     return { replacements: gone.map((old) => ({ old })), merge: [
-      { ...(into && { id: into }), sources: agents, only: 'agents' as const },
+      { ...(into && { id: into }), sources: agents, only: 'agents' as const, stands },
       ...again.map((item, index) => (mixed.includes(item) ? { id: `msg_merged_${now}${index + 1}`, sources: [item], only: 'others' as const } : { sources: [item] })),
     ] }
   }))
@@ -379,7 +387,7 @@ export async function cancelQueuedPrompt(bot: Bot, { threadId, inboxID }: { thre
 export async function clearQueue(
   bot: Bot,
   { threadId, position }: { threadId: string; position?: number | null },
-): Promise<OpenCodeUnavailableError | OpenCodeError | { cleared: string[] }> {
+): Promise<OpenCodeUnavailableError | OpenCodeError | { cleared: string[]; unseen?: number }> {
   const sessionId = rootSession(bot, threadId)
   if (sessionId instanceof Error) return sessionId
   return queueTurn(bot, sessionId, async () => {
@@ -387,14 +395,17 @@ export async function clearQueue(
     if (inbox instanceof Error) return inbox
     // Read before cancelling: the view has the text as the thread showed it (a queued command by its typed name).
     const view = bot.store.getState().threads[threadId]
-    const shown = new Map(view ? waitingItems(view).map((item) => [item.inboxID, item.text]) : [])
+    const shown = new Map(view ? waitingItems(view).map((item) => [item.inboxID, item]) : [])
     const items = inbox.flatMap((item) => (item.type === 'user' ? [item] : []))
     const targets = position ? items.filter((item) => item.delivery === 'queue').slice(position - 1, position) : items.filter((item) => item.delivery === 'queue' || shown.has(item.id) || wasAdded(item.payload.metadata))
     for (const item of targets) {
       const result = await oc(bot, 'session.inbox.cancel', (client) => client.session.inbox.cancel({ sessionID: sessionId, inboxID: item.id }))
       if (result instanceof Error) return result
     }
-    return { cleared: targets.map((item) => shown.get(item.id) ?? stripTurnContext(item.payload.text)) }
+    const ours = ({ id, payload }: (typeof targets)[number]) => cameFrom(payload.metadata, { threadId: null, home: bot.home ?? null }) || (shown.has(id) && !shown.get(id)!.away)
+    const said = copyOf(bot, threadId) === 'all' ? targets : targets.filter(ours)
+    const unseen = targets.length - said.length
+    return { cleared: said.map((item) => shown.get(item.id)?.text ?? stripTurnContext(item.payload.text)), ...(unseen > 0 && { unseen }) }
   })
 }
 
@@ -424,13 +435,15 @@ export async function abort(bot: Bot, { threadId }: { threadId: string }) {
 export function shell(bot: Bot, { threadId, sessionId, command }: { threadId: string; sessionId: string; command: string }) {
   const client = bot.opencode.endpoint?.client
   if (!client) return new OpenCodeUnavailableError({ reason: 'not connected' })
+  bot.eventLoop.dispatch(threadId, { type: 'kimaki.shell', command })
   void client.session
     .shell({ sessionID: sessionId, command })
     .catch((cause) => new OpenCodeError({ operation: 'session.shell', cause }))
     .then((result) => {
       if (!(result instanceof Error)) return
       logger.error(`shell in ${threadId} failed`, result)
-      bot.effects.run(threadId, [{ type: 'send', text: formatError(result.message), notify: true }])
+      bot.eventLoop.dispatch(threadId, { type: 'kimaki.shell', command, failed: true })
+      bot.effects.run(threadId, [{ type: 'send', text: formatError(result.message), notify: true }], new Set())
     })
 }
 
@@ -472,8 +485,9 @@ async function command(
     if (route.add) return add(bot, { ...input, text: typed })
     return steer(bot, { ...input, text: typed })
   }
-  const adding = route.add && !retrying(bot, input.threadId)
-  if (!route.queue && !adding) {
+  const waits = route.queue || (route.add && joinsUnseen(bot, input.threadId))
+  const adding = route.add && !waits && !retrying(bot, input.threadId)
+  if (!waits && !adding) {
     const cancelled = await cancelPendingUi(bot, { threadId: input.threadId, sessionId: input.sessionId })
     if (cancelled instanceof Error) return cancelled
     const interrupted = await interrupt(bot, input.sessionId)
@@ -489,7 +503,7 @@ async function command(
       name: route.name,
       text: block ? `${route.arguments}\n\n${block}`.trim() : route.arguments,
       files: attached,
-      delivery: route.queue ? 'queue' : 'steer',
+      delivery: waits ? 'queue' : 'steer',
     }),
   )
   if (result instanceof Error) {
@@ -810,7 +824,7 @@ async function followUpModel(
 export function layDown(bot: Bot, { sessionId, text, from, sender, echo }: { sessionId: string; text: string; from?: string; sender?: string; echo?: string }) {
   return oc(bot, 'session.synthetic', (client) => client.session.synthetic({
     sessionID: sessionId, text: `<relay>News${from ? ` from the agent of thread "${attribute(from)}"` : ''}, no answer needed:\n\n${harmless(text)}</relay>`,
-    description: 'News of another agent', metadata: { source: FYI, ...(echo && { echo }), ...(sender && { from: sender }) }, resume: false,
+    description: 'News of another agent', metadata: { source: FYI, ...(echo && { echo }), ...(sender && { from: sender }), ...(bot.home && { home: bot.home }) }, resume: false,
   }))
 }
 
@@ -846,7 +860,7 @@ export async function send(
   const fromThread = fromChannel && 'name' in fromChannel && typeof fromChannel.name === 'string' ? fromChannel.name : undefined
   const sender: Sender | undefined = person ? undefined : {
     ...(input.senderSessionId && { sessionId: input.senderSessionId }), ...(input.wait !== undefined && { waitUntil: Date.now() + input.wait * 1000 }), ...(clicked && { clicked: true as const }), ...(buttons && { buttons }),
-    kind, ...(kind === 'agent' && fromThread && { fromThread }), ...(kind === 'agent' && input.senderSessionId && fromThreadId && { fromThreadId }),
+    kind, ...(kind === 'terminal' && input.script && { script: true as const }), ...(kind === 'agent' && fromThread && { fromThread }), ...(kind === 'agent' && input.senderSessionId && fromThreadId && { fromThreadId }),
     ...(kind === 'agent' && !input.senderSessionId && input.sourceThreadId && { source: { thread: input.sourceThreadId, ...(input.sourceMachine && { machine: input.sourceMachine }) } }),
   }
   const route: Route | null = input.fyi ? { kind: 'steer', text: stripQueueSuffix(input.prompt.trim()).text } : parseTextMessage({ content: input.prompt })

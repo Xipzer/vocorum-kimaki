@@ -15,7 +15,7 @@ import { Duration, Option, Schema } from 'effect'
 import { z } from 'zod'
 
 import { notByAgents } from './lent-list.ts'
-import { parseButton } from './agent-ui.ts'
+import { parseButton, takeBackButtons } from './agent-ui.ts'
 import { claimHere } from './mirror-choice.ts'
 import { fetchConversation, isCoordinatorChannel, modelFlags, oc, parseModel, projectOf, type Bot, type ModelChoice } from './bot.ts'
 import { credential, loginCli } from './commands/login-commands.ts'
@@ -26,12 +26,13 @@ import { ConfigError, DbError, DiscordError, FilesystemError, OpenCodeUnavailabl
 import { firstTitles, putThreadMeta, sendFirstTitles } from './hub-threads.ts'
 import { hubRoles, listAgents, saveRole } from './agents-directory.ts'
 import { callBot, RESTART_EXIT_CODE } from './lock-server.ts'
-import { abort, cancelQueuedPrompt, clearQueue, interrupt, send, shell, upload } from './prompt.ts'
+import { promptParts } from './merged-prompt.ts'
+import { abort, cancelQueuedPrompt, clearQueue, handOver, interrupt, send, shell, upload } from './prompt.ts'
 import { createTask, deleteTask, editTask, runTaskNow } from './scheduler.ts'
 import * as schema from './schema.ts'
 import { hubTakesQuestions, mayWrite, shownThere } from './thread-questions.ts'
 import { findThreads, pointedNote, readThread } from './thread-reading.ts'
-import { fanOutToPeers, followPeerPrompt, mirrorChannel, sendToPeers, tellPeers } from './mirror.ts'
+import { fanOutToPeers, followPeerPrompt, markReplaced, mirrorChannel, sendToPeers, tellPeers } from './mirror.ts'
 import { createLogger } from './logger.ts'
 import { mirrorDiscordMessage } from './discord-follow.ts'
 import { linkRemote, linkSessions, listLinks, resolveLinkTarget, unlinkSessions } from './session-links.ts'
@@ -47,8 +48,8 @@ import { mirrorPresences } from './discord-presence.ts'
 import { askSecrets, showAsked } from './secret-asks.ts'
 import { HUB_SECRET_NAME } from './secret-name.ts'
 import { hubAsksForSecrets, secretAccess, SECRET_NAME, staleSecretNames, useSecrets } from './secrets.ts'
-import { applyCopySettings, knownCopies, parseCopySettings, readCopySettings, sendCopies } from './discord-copy.ts'
-import { apostrophes } from './apostrophes.ts'
+import { applyCopySettings, copyOf, knownCopies, parseCopySettings, readCopySettings, runOurs, sendCopies } from './discord-copy.ts'
+import { asWritten } from './apostrophes.ts'
 import { ASK_STATES, isPrivate } from './asks.ts'
 import { forget } from './thread-gone.ts'
 import { JOB_ID, type RunReply } from './jobs.ts'
@@ -86,7 +87,7 @@ const text = (key: string) => {
   return z.string({ error: message }).refine((value) => value.trim() !== '', { error: message })
 }
 
-const words = (key: string) => text(key).transform(apostrophes)
+const words = (key: string) => text(key).transform(asWritten)
 
 // Typed as string for the CLI, which passes user text through; the bot checks the value.
 const oneOf = <const T extends readonly [string, ...string[]]>(values: T, error: string) =>
@@ -119,6 +120,7 @@ const sendFields = {
   wait: z.number({ error: 'wait must be a number of seconds' }).positive({ error: 'wait must be a positive number of seconds' }).optional(),
   // OPENCODE_SESSION_ID of the shell that ran `kimaki send`: a coordinator wakes when the runs it prompted end.
   senderSessionId: text('senderSessionId').optional(),
+  script: z.boolean({ error: 'script must be boolean' }).optional(),
   interrupt: z.boolean({ error: 'interrupt must be boolean' }).optional(),
   fyi: z.boolean({ error: 'fyi must be boolean' }).optional(),
   sourceSessionId: text('sourceSessionId').optional(),
@@ -241,6 +243,25 @@ function localSession(bot: Bot, input: { sessionId?: string; threadId?: string }
   if (!bot.opencode.endpoint) return new OpenCodeUnavailableError({ reason: 'not connected' })
   const btw = input.sessionId && btws[input.sessionId] === threadId ? input.sessionId : null
   return { threadId, sessionId, btw }
+}
+
+async function archiveThread(bot: Bot, threadId: string) {
+  const thread = await fetchConversation(bot, threadId)
+  if (thread instanceof Error) return thread
+  if (!thread.isThread()) return new ConfigError({ reason: 'A coordinator channel cannot be archived' })
+  const archive = () => thread.setArchived(true).catch((cause) => new DiscordError({ operation: 'archive thread', cause }))
+  if (conversationTyping({ threads: bot.store.getState().threads, threadId })) {
+    void whenIdle(bot, threadId, async () => {
+      await sleep(0)
+      await bot.effects.posted(threadId)
+      const archived = await archive()
+      if (archived instanceof Error) createLogger('CLI').warn(`archive ${threadId} after its run`, archived)
+    })
+    return { archived: 'when its run ends' }
+  }
+  const archived = await archive()
+  if (archived instanceof Error) return archived
+  return { archived: true }
 }
 
 // A prompt for the session the target names: a btw continues as a btw, else the thread's root.
@@ -525,7 +546,7 @@ export const lockRoutes = {
   'task.edit': route({
     input: z.object({
       id: routineId,
-      prompt: z.string({ error: 'prompt must be a string' }).trim().transform(apostrophes).optional(),
+      prompt: z.string({ error: 'prompt must be a string' }).trim().transform(asWritten).optional(),
       sendAt: z.string({ error: 'sendAt must be a string' }).trim().optional(),
       agent: z.string({ error: 'agent must be a string' }).trim().optional(),
       model: z.string({ error: 'model must be a string' }).trim().optional(),
@@ -554,14 +575,17 @@ export const lockRoutes = {
     input: z.object({
       ...agentUiFields,
       buttons: z.array(buttonSpec, { error: 'Use 1 to 3 --button flags' })
-        .min(1, { error: 'Use 1 to 3 --button flags' })
         .max(3, { error: 'Use 1 to 3 --button flags' }),
+      takeBack: z.boolean().optional(),
       mirrored: z.boolean().optional(),
       id: z.string().regex(/^[0-9a-f]{16}$/, { error: 'id must be a prompt id' }).optional(),
-    }, { error: 'Expected agent UI input' }),
-    run: async (bot, { buttons, threadId, mirrored, id: given, ...input }, signal) => {
+    }, { error: 'Expected agent UI input' }).refine((input) => input.takeBack || input.buttons.length > 0, { error: 'Use 1 to 3 --button flags' }),
+    run: async (bot, { buttons, takeBack, threadId, mirrored, id: given, ...input }, signal) => {
       const sessionId = sessionOf(bot, { ...input, threadId })
       if (sessionId instanceof Error) return sessionId
+      const takenBack = takeBack ? await takeBackButtons(bot, { sessionId, mirrored }) : 0
+      if (takenBack instanceof Error) return takenBack
+      if (buttons.length === 0) return { takenBack }
       const id = given ?? crypto.randomBytes(8).toString('hex')
       const peers = mirrored ? Promise.resolve([]) : tellPeers(bot, 'buttons', { sessionId, id, buttons: buttons.map((b) => `${b.label}:${b.color}`), mirrored: true }, 15_000)
       const thread = bot.store.getState().sessionThreads[sessionId]
@@ -569,7 +593,7 @@ export const lockRoutes = {
       if (elsewhere) {
         const missed = await peers
         if (missed.length > 0) return new ConfigError({ reason: `The thread was deleted in this chat, and the other chat did not take the buttons: ${missed.join('; ')}. Ask in your text instead.` })
-        return { texted: turnTexted(elsewhere), held: Boolean(elsewhere.turn) }
+        return { texted: turnTexted(elsewhere), held: Boolean(elsewhere.turn), ...(takeBack && { takenBack }) }
       }
       const open = Object.values(bot.store.getState().threads).flatMap((view) => view.agentUi)
       const again = sameQuestion([...open, { id, sessionId, buttons }], id).length > 1
@@ -577,7 +601,7 @@ export const lockRoutes = {
       if (shown instanceof Error) return shown
       const missed = await peers
       const view = thread ? bot.store.getState().threads[thread] : undefined
-      return { texted: turnTexted(view), held: Boolean(view?.turn), ...(again && { again }), ...(missed.length > 0 && { mirror: missed.join('; ') }) }
+      return { texted: turnTexted(view), held: Boolean(view?.turn), ...(takeBack && { takenBack }), ...(again && { again }), ...(missed.length > 0 && { mirror: missed.join('; ') }) }
     },
   }),
   post: route({
@@ -776,7 +800,7 @@ export const lockRoutes = {
     },
   }),
   'ask.set': route({
-    input: sessionInput({ n: z.number().int(), state: oneOf(ASK_STATES, `The state is one of: ${ASK_STATES.join(', ')}`), note: z.string().trim().max(500).transform(apostrophes).optional() }),
+    input: sessionInput({ n: z.number().int(), state: oneOf(ASK_STATES, `The state is one of: ${ASK_STATES.join(', ')}`), note: z.string().trim().max(500).transform(asWritten).optional() }),
     run: async (bot, { n, state, note, ...target }) => {
       const sessionId = sessionOf(bot, target)
       return sessionId instanceof Error ? sessionId : bot.features.asks.set({ sessionId, n, state, note })
@@ -801,8 +825,8 @@ export const lockRoutes = {
     },
   }),
   'choice.claim': route({
-    input: z.object({ kind: text('kind'), id: text('id'), label: text('label'), sessionId: z.string().optional(), user: z.string().optional(), paths: z.array(z.string()).min(1).max(10).optional() }),
-    run: async (bot, input) => claimHere(bot, input),
+    input: z.object({ kind: text('kind'), id: text('id'), label: z.string({ error: 'label must be a string' }), sessionId: z.string().optional(), user: z.string().optional(), paths: z.array(z.string()).min(1).max(10).optional() }),
+    run: async (bot, input) => claimHere(bot, { ...input, away: true }),
   }),
   'post.claim': route({
     input: z.object({ postId: text('postId'), label: text('label'), user: text('user') }),
@@ -841,6 +865,14 @@ export const lockRoutes = {
     run: async (bot, input) => {
       bot.features.asks.changed(input.messageId, input.text)
       return followPeerPrompt(bot, input)
+    },
+  }),
+  'queue.replacing': route({
+    input: z.object({ sessionId: text('sessionId'), inboxIDs: z.array(z.string()), status: z.string(), merged: z.object({ ids: z.array(z.string()), into: z.string() }).optional() }),
+    run: async (bot, { sessionId, ...change }) => {
+      const threadId = bot.store.getState().sessionThreads[sessionId]
+      if (threadId) markReplaced(bot, { threadId, ...change })
+      return { marked: threadId !== undefined }
     },
   }),
   // Labels of buttons each session showed and the user did not click yet (`kimaki session wait`).
@@ -1045,6 +1077,7 @@ export const lockRoutes = {
       if (thread instanceof Error) return thread
       // A coordinator channel keeps its project name.
       if (!thread.isThread()) return { title }
+      if (copyOf(bot, thread.id) === 'own' && !runOurs(bot, thread.id)) return { title }
       const updated = await thread.setName(title.slice(0, 100)).catch((cause) => new DiscordError({ operation: 'rename thread', cause }))
       if (updated instanceof Error) return updated
       return { title }
@@ -1087,22 +1120,16 @@ export const lockRoutes = {
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
-      const thread = await fetchConversation(bot, target.threadId)
-      if (thread instanceof Error) return thread
-      if (!thread.isThread()) return new ConfigError({ reason: 'A coordinator channel cannot be archived' })
-      const archive = () => thread.setArchived(true).catch((cause) => new DiscordError({ operation: 'archive thread', cause }))
-      if (conversationTyping({ threads: bot.store.getState().threads, threadId: target.threadId })) {
-        void whenIdle(bot, target.threadId, async () => {
-          await sleep(0)
-          await bot.effects.posted(target.threadId)
-          const archived = await archive()
-          if (archived instanceof Error) createLogger('CLI').warn(`archive ${target.threadId} after its run`, archived)
-        })
-        return { archived: 'when its run ends' }
-      }
-      const archived = await archive()
-      if (archived instanceof Error) return archived
-      return { archived: true }
+      const answer = await archiveThread(bot, target.threadId)
+      if (!(answer instanceof Error)) fanOutToPeers(bot, 'session.archived', { sessionId: target.sessionId })
+      return answer
+    },
+  }),
+  'session.archived': route({
+    input: z.object({ sessionId: text('sessionId') }),
+    run: async (bot, { sessionId }) => {
+      const threadId = bot.store.getState().sessionThreads[sessionId]
+      return threadId ? archiveThread(bot, threadId) : { archived: false }
     },
   }),
   // Followers of a thread still in it (`kimaki session wait` output, coordinator.ts).
@@ -1214,6 +1241,18 @@ export const lockRoutes = {
       const removed = await cancelQueuedPrompt(bot, { threadId: target.threadId, inboxID: input.inboxId })
       if (removed instanceof Error) return removed
       return { removed: true }
+    },
+  }),
+  'queue.read': route({
+    input: sessionInput({}),
+    run: async (bot, input) => {
+      const target = localSession(bot, input)
+      if (target instanceof Error) return target
+      const result = await handOver(bot, { threadId: target.threadId, after: 0 })
+      if (result instanceof Error) return result
+      const inbox = await oc(bot, 'session.inbox.list', (client) => client.session.inbox.list({ sessionID: target.sessionId }))
+      if (inbox instanceof Error) return inbox
+      return { ...result, waiting: inbox.flatMap((item) => (item.type === 'user' && item.delivery === 'queue' ? promptParts(item) : [])).length }
     },
   }),
   'queue.merge': route({

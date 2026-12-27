@@ -24,7 +24,7 @@ import { createIngress } from './ingress.ts'
 import { runLockRoute } from './lock-routes.ts'
 import { installShim, type LockServer } from './lock-server.ts'
 import { hubBaseUrl, syncHubIcons } from './hub-icons.ts'
-import { adoptPeerSession, mirrorPrompt, syncPeerChannels, watchHubStatus, watchPeerRoutines, watchRenames } from './mirror.ts'
+import { adoptPeerSession, mirrorPrompt, syncPeerChannels, watchHubStatus, watchRoutines, watchRenames } from './mirror.ts'
 import { watchDiscordMessages } from './discord-follow.ts'
 import { addPresenceIntent, dropPresenceIntent, watchPresences } from './discord-presence.ts'
 import type { ThreadEvent } from './thread-reducer.ts'
@@ -66,10 +66,13 @@ import { answerThreadSteps } from './thread-steps.ts'
 import { createMachineStatus } from './machine-status.ts'
 import { createHubQueues } from './hub-queues.ts'
 import { createHubLive } from './hub-live.ts'
-import { startExtras } from './extras.ts'
+import { startAccountUsage } from './account-usage.ts'
+import { besideLogins } from './extras.ts'
+import { createTerminal } from './terminal.ts'
+import { startLoginKeepalive } from './login-keepalive.ts'
 import { installDnsCache } from './dns-cache.ts'
 import { maskBody, maskOutgoingFetch } from './secret-mask.ts'
-import { copyAllowed, pullCopySettings, startCopySettings } from './discord-copy.ts'
+import { copyOf, pullCopySettings, runOurs, type Copy, startCopySettings } from './discord-copy.ts'
 import { startHubProjects } from './hub-projects.ts'
 import { startSecretAsks } from './secret-asks.ts'
 import { startRestartReport } from './unanswered.ts'
@@ -81,7 +84,7 @@ import { createSleepLock } from './sleeps.ts'
 import { linksAfterCompaction, sourceLine } from './session-links.ts'
 import { createBotStore } from './store.ts'
 import type { TranscriptionBaseUrls } from './voice.ts'
-import { createVoiceCalls, ensureVoiceChannels, type RealtimeBaseUrls } from './voice-call.ts'
+import { createVoiceCalls, watchVoiceChannels, type RealtimeBaseUrls } from './voice-call.ts'
 
 const logger = createLogger('MAIN')
 // The close handshake takes ~120ms to Discord and to gateway-proxy.
@@ -230,12 +233,13 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const recorder = createEventRecorder({ dataDir: options.dataDir, workspace })
   cleanup.defer(() => recorder.close())
   const hubUrl = (options.peerDataDirs?.length ?? 0) > 0 ? privateGateway : null
-  const copyGate = { allowed: (_threadId: string) => true }
+  const copyGate: { copyOf: (threadId: string) => Copy } = { copyOf: () => 'all' }
   const queueLines = createQueueLines(options)
   const effects = createEffectsRunner({
     discord,
     queueLines,
-    allowed: (threadId) => copyGate.allowed(threadId),
+    copyOf: (threadId) => copyGate.copyOf(threadId),
+    runOurs: (threadId) => runOurs({ store }, threadId),
     stopRun: async (sessionId) => {
       const result = await oc({ opencode }, 'session.interrupt', (client) => client.session.interrupt({ sessionID: sessionId, resume: false }))
       if (result instanceof Error) return result
@@ -268,6 +272,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   }
   const coordinatorNotes = createCoordinatorNotes()
   const onRunEnded = (run: RunEnded) => {
+    if (copyGate.copyOf(run.threadId) === 'own' && !runOurs({ store }, run.threadId)) return
     voiceCalls.runEnded(run)
     coordinatorNotes.runEnded(run)
   }
@@ -288,6 +293,8 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const eventLoop = createEventLoop({
     store, db, discord, effects, recorder, analytics: options.analytics, onRunEnded, onTranscriptDue,
     home: options.home ?? null,
+    besideHub: !privateGateway && (options.peerDataDirs?.length ?? 0) > 0,
+    ownOnly: (threadId) => copyGate.copyOf(threadId) === 'own',
     observe: (view, event) => { asks.observe(view, event); askers.observe(view, event); threadQuestions.observe(view, event); wayBack.observe(view, event); compacted(event) },
     waitedBefore: queueLines.threads,
     catalogChanged: () => catalogChanged(),
@@ -350,9 +357,11 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     mentions,
     features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, coordinatorNotes, ingress, boards, items: createWorkspaceItems(), queueMerge: createQueueMerge(), jobs: createJobs(), asks, askers, siteRelay: createSiteRelay(), remoteWaits: createRemoteWaits(), threadQuestions, wayBack, lent, machineStatus: createMachineStatus(), queues: createHubQueues({ hubUrl: privateGateway }), live: createHubLive({ hubUrl: privateGateway }) },
   }
+  const voiceChannels = bot.hubGateway ? watchVoiceChannels(bot) : null
+  cleanup.defer(() => voiceChannels?.stop())
   catalogChanged = () => {
     void firstPlan(bot)
-    if (bot.hubGateway) void ensureVoiceChannels(bot, { machine: bot.machine }).then((made) => made instanceof Error && logger.warn('cannot create the Kimaki voice channel', made))
+    voiceChannels?.look()
   }
   loginResume = createLoginResume(bot)
   cleanup.defer(() => loginResume?.stop())
@@ -369,12 +378,14 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   lock.handle((route, input, signal) => runLockRoute(bot, { route: route.slice('/kimaki/'.length), input, signal }))
   // Before login: gateway-proxy replays missed messages right after READY.
   ingress.register(bot)
-  for (const stop of startExtras(bot)) cleanup.defer(async () => stop())
+  for (const stop of [startLoginKeepalive(bot), startAccountUsage(bot, { beside: besideLogins(bot) })]) cleanup.defer(async () => stop())
+  const stopTerminal = createTerminal().start(bot, { onSwitch: () => bot.features.queues.rehello() })
+  cleanup.defer(async () => stopTerminal())
   const stopRenames = watchRenames(bot)
   const stopFollow = watchDiscordMessages(bot)
   cleanup.defer(async () => stopFollow())
   cleanup.defer(watchPresences(bot))
-  copyGate.allowed = (threadId) => copyAllowed(bot, threadId)
+  copyGate.copyOf = (threadId) => copyOf(bot, threadId)
   cleanup.defer(startCopySettings(bot))
   void pullCopySettings(bot)
   cleanup.defer(async () => stopRenames())
@@ -451,7 +462,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   cleanup.defer(answerAsks(bot))
   cleanup.defer(startRestartReport(bot))
   void catchUpEndedRuns(bot).catch((error: Error) => logger.warn('missed runs not caught up', error)).finally(() => bot.features.agentUi.resumeHeld())
-  const stopRoutines = watchPeerRoutines(bot)
+  const stopRoutines = watchRoutines(bot)
   cleanup.defer(stopRoutines)
   const stopStatus = watchHubStatus(bot)
   cleanup.defer(stopStatus)

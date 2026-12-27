@@ -188,9 +188,9 @@ export function ensureVoiceChannels(bot: Bot, { machine }: { machine: string }):
 
 async function makeVoiceChannels(bot: Bot, { machine }: { machine: string }): Promise<Error | string[]> {
   if (bot.hubGateway) {
-    const login = await chatGPTCredential({ dbFile: bot.opencodeDbFile, now: 0 })
-    if (login instanceof Error) return login
-    if (!login) return []
+    const settings = await voiceCallSettings(bot)
+    if (settings instanceof NoChatGPTError) return []
+    if (settings instanceof Error) return settings
   }
   const projects = await listProjects({ db: bot.db })
   if (projects instanceof Error) return projects
@@ -198,12 +198,38 @@ async function makeVoiceChannels(bot: Bot, { machine }: { machine: string }): Pr
   const api = new API(bot.discord.rest)
   const channelIds: string[] = []
   for (const guildId of guildIds) {
-    const voice = await addVoiceChannel({ api, db: bot.db, guildId, dataDir: bot.dataDir, machine })
+    const voice = await addVoiceChannel({ api, db: bot.db, guildId, dataDir: bot.dataDir, machine, ...(bot.hubUrl && { peerDataDirs: bot.peerDataDirs }) })
     if (voice instanceof Error) return voice
     if (voice.created) logger.info(`created voice channel ${voice.channelId} in guild ${guildId}`)
     channelIds.push(voice.channelId)
   }
   return channelIds
+}
+
+export function watchVoiceChannels(bot: Bot, { everyMs = 60_000 }: { everyMs?: number } = {}): { look: () => void; stop: () => void } {
+  let failed: string | null = null
+  const look = () => {
+    void ensureVoiceChannels(bot, { machine: bot.machine }).then((made) => {
+      if (!(made instanceof Error)) {
+        failed = null
+        if (made.length > 0) clearInterval(timer)
+        return
+      }
+      if (failed === null) logger.info(`the Kimaki voice channel waits: ${made.message}`)
+      else if (failed !== `${made.message} again`) logger.warn('cannot create the Kimaki voice channel', made)
+      failed = failed === null ? made.message : `${made.message} again`
+    })
+  }
+  const timer = setInterval(look, everyMs)
+  timer.unref()
+  look()
+  return { look, stop: () => clearInterval(timer) }
+}
+
+function notStarted(error: Error): string {
+  return error instanceof NoChatGPTError
+    ? 'I cannot talk here yet: a call needs a ChatGPT subscription. Type `/login` in a project channel, choose OpenAI and then "Codex browser (legacy)", and join again.'
+    : 'The call could not start. Leave and join again; if it stays like this, ask me in a project channel to find out why.'
 }
 
 // --- audio
@@ -360,7 +386,7 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
 
   // Bot lines in the text chat of the voice channel, through the same FIFO as session output.
   function post(bot: Bot, { channelId, text, markdown = false }: { channelId: string; text: string; markdown?: boolean }) {
-    bot.effects.run(channelId, [markdown ? { type: 'markdown', text, blankLineBefore: false, replyTo: null } : { type: 'send', text }])
+    bot.effects.run(channelId, [markdown ? { type: 'markdown', text, blankLineBefore: false, replyTo: null } : { type: 'send', text }], new Set())
   }
 
   // Errors during a call go to the log and to the text chat of the voice channel.
@@ -600,7 +626,7 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
     const settings = await voiceCallSettings(bot)
     if (settings instanceof Error) {
       logger.warn(`voice call not started`, settings)
-      post(bot, { channelId, text: formatError(settings.message) })
+      post(bot, { channelId, text: notStarted(settings) })
       return
     }
     const connection = joinVoiceChannel({ guildId: guild.id, channelId, adapterCreator: guild.voiceAdapterCreator, selfDeaf: false, selfMute: false })
@@ -612,7 +638,7 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
     if (ready instanceof Error) {
       hangUp(connection)
       logger.error(`voice call`, ready)
-      post(bot, { channelId, text: formatError(ready.message) })
+      post(bot, { channelId, text: notStarted(ready) })
       return
     }
     const [projects, context] = await Promise.all([listProjects({ db: bot.db }), globalContext(bot, { configDir: opencodeConfigDir })])
@@ -661,7 +687,7 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
     })
     if (live instanceof Error) {
       logger.error(`voice call`, live)
-      post(bot, { channelId, text: formatError(live.message) })
+      post(bot, { channelId, text: notStarted(live) })
       speaker.stop()
       hangUp(connection)
       return
@@ -671,7 +697,7 @@ export function createVoiceCalls({ opencodeConfigDir }: { opencodeConfigDir: str
       logger.error(`voice call`, gone)
       speaker.stop()
       await live.close()
-      post(bot, { channelId, text: formatError(gone.message) })
+      post(bot, { channelId, text: notStarted(gone) })
       return
     }
     const call: Call = {

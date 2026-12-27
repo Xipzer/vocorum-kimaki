@@ -33,6 +33,7 @@
 //
 // Discord allows 100 commands per guild; skills are cut first.
 
+import * as errore from 'errore'
 import { isBuiltinSkill } from './builtin-skills.ts'
 import { keepForeignCommands, preservePatterns } from './foreign-commands.ts'
 import {
@@ -63,7 +64,7 @@ import { applyAgent, createPreferenceRoutes, variantChoices, variantModel } from
 import { sessionRoutes } from './commands/session-commands.ts'
 import { SKIPPED_COMMANDS, threadRoutes } from './commands/thread-commands.ts'
 import { worktreeRoutes } from './commands/worktree-commands.ts'
-import { ConfigError, DiscordError, OpenCodeError } from './errors.ts'
+import { ConfigError, DiscordError } from './errors.ts'
 import { asSubtext } from './format-parts.ts'
 import { interactionCanUseKimaki, voiceRetryRoutes } from './ingress.ts'
 import { queueActionRoutes } from './hub-queues.ts'
@@ -187,6 +188,12 @@ export type Catalog = {
   skills: ReadonlyArray<{ id: string; description?: string }>
 }
 
+const LOADS_FOR_MS = 30_000
+class CatalogLoadingError extends errore.createTaggedError({
+  name: 'CatalogLoadingError',
+  message: 'OpenCode has not loaded $directory yet: no primary agent',
+}) {}
+
 async function readCatalog(bot: Pick<Bot, 'opencode'>, directory: string): Promise<Error | Catalog> {
   // Waits for plugin activation, so a cold location returns its full catalog.
   const ready = await catalogReady(bot, directory)
@@ -204,7 +211,7 @@ async function readCatalog(bot: Pick<Bot, 'opencode'>, directory: string): Promi
   // cold read can still be empty after catalogReady. Registering it would delete every shortcut, and
   // creating them again burns Discord's 200 creates per day per guild. A loaded location always has a primary agent.
   if (!agents.data.some((agent) => agent.mode !== 'subagent' && !agent.hidden)) {
-    return new OpenCodeError({ operation: `catalog read of ${directory} (not loaded yet: no primary agent)` })
+    return new CatalogLoadingError({ directory })
   }
   return { agents: agents.data, commands: commands.data, skills: skills.data.filter((skill) => !isBuiltinSkill(skill.id)) }
 }
@@ -476,7 +483,7 @@ export function registerSlashCommands(
   const missingSince = new Map<string, Map<string, number>>()
 
   // Compares with the live guild commands and writes only the differences.
-  async function registerGuild(guild: Guild, built: ReturnType<typeof buildCommands>): Promise<void> {
+  async function registerGuild(guild: Guild, built: ReturnType<typeof buildCommands> & { fixedCount: number }): Promise<void> {
     const commands = discord.application?.commands
     if (!commands) return
     const live = await commands
@@ -489,7 +496,7 @@ export function registerSlashCommands(
     const liveCommands = [...live.values()]
     const foreign = keepForeignCommands({
       built: built.commands,
-      fixedCount: registry.definitions.length,
+      fixedCount: built.fixedCount,
       live: liveCommands,
       preserve: preservePatterns(process.env['KIMAKI_PRESERVE_COMMANDS']),
     })
@@ -611,6 +618,17 @@ export function registerSlashCommands(
   // pass, so an older catalog read never overwrites a newer one.
   const passes: { active: Promise<void> | null; dirty: boolean; closed: boolean } = { active: null, dirty: false, closed: false }
   const retry: { timer: ReturnType<typeof setTimeout> | null; at: number } = { timer: null, at: 0 }
+  const loading: { since: number | null; warned: boolean } = { since: null, warned: false }
+  function notLoaded(error: CatalogLoadingError) {
+    if (loading.since === null) {
+      Object.assign(loading, { since: Date.now(), warned: false })
+      logger.info('global catalog', error)
+      return retryLater(LOADS_FOR_MS)
+    }
+    if (loading.warned || Date.now() - loading.since < LOADS_FOR_MS) return
+    loading.warned = true
+    logger.warn('global catalog', error)
+  }
   function retryLater(delay: number) {
     if (passes.closed || (retry.timer && retry.at <= Date.now() + delay)) return
     if (retry.timer) clearTimeout(retry.timer)
@@ -633,10 +651,13 @@ export function registerSlashCommands(
           if (passes.closed) return
           if (read instanceof Error) {
             // An event that arrived during the read still gets its pass; else the next event or reconnect retries.
-            logger.warn('global catalog', read)
+            if (read instanceof CatalogLoadingError) notLoaded(read)
+            else logger.warn('global catalog', read)
             continue
           }
-          const built = buildCommands({ fixed: registry.definitions, catalog: read })
+          loading.since = null
+          const fixed = registry.definitions.filter((definition) => registry.commands.get(definition.name)?.offered?.() ?? true)
+          const built = { ...buildCommands({ fixed, catalog: read }), fixedCount: fixed.length }
           if (built.dropped > 0) {
             logger.log(`${built.dropped} catalog shortcuts do not fit in Discord's 100 commands; all entries remain available through /agent, /command and /skill`)
           }

@@ -36,6 +36,7 @@ import type { InteractionRoutes } from './interaction-context.ts'
 import { createLogger } from './logger.ts'
 import type { SendInput } from './lock-routes.ts'
 import { namedModel } from './commands/preference-commands.ts'
+import { plansChanged } from './plans-changed.ts'
 import { send } from './prompt.ts'
 import { PRE_RUN_HEAD } from './queue.ts'
 import { mayWrite } from './thread-questions.ts'
@@ -442,6 +443,7 @@ async function runTask(bot: Bot, { id, dueAt }: { id: number; dueAt: Date | null
   const outcome = await execute(bot, row, stopping.get(bot)?.signal ?? new AbortController().signal)
   if (outcome === 'stopped') return { kind: 'skipped', reason: `Kimaki stopped during its pre-run. ${row.next_run_at.getTime() <= time ? 'It runs again after the start.' : 'Run it again after the start.'}` }
   const finished = await finish(bot, { row, nextRunAt: nextRunOf({ row, now: time }), outcome })
+  plansChanged(bot)
   if (finished instanceof Error) return finished
   return outcome
 }
@@ -534,6 +536,7 @@ export async function createTask(bot: Bot, { send: input, options }: { send: Sen
     project_directory: project.directory,
   }).returning({ id: schema.scheduled_tasks.id }).catch((cause) => new DbError({ operation: 'insert routine', cause }))
   if (inserted instanceof Error) return inserted
+  plansChanged(bot)
   const routineId = inserted[0]!.id
   logger.log(`scheduled routine ${routineId} (${when.kind}) for ${new Date(nextRunAt).toISOString()}`)
   return { routineId, schedule: when.kind === 'cron' ? when.cronExpr : 'once', nextRunAt: new Date(nextRunAt).toISOString() }
@@ -586,6 +589,7 @@ export async function editTask(bot: Bot, edit: TaskEdit) {
     .catch((cause) => new DbError({ operation: 'update routine', cause }))
   if (saved instanceof Error) return saved
   if (saved.length === 0) return new ConfigError({ reason: `Routine ${edit.id} started running meanwhile; edit it again later` })
+  plansChanged(bot)
   return { routineId: edit.id, updated: Object.entries(edit).filter(([key, value]) => key !== 'id' && value !== undefined).map(([key]) => key) }
 }
 
@@ -595,6 +599,7 @@ export async function deleteTask(bot: Bot, id: number) {
     .catch((cause) => new DbError({ operation: 'delete routine', cause }))
   if (removed instanceof Error) return removed
   if (removed.length === 0) return new ConfigError({ reason: `Routine ${id} not found. List routines with: kimaki routine list` })
+  plansChanged(bot)
   return { routineId: id, deleted: true }
 }
 
@@ -619,8 +624,8 @@ async function renderTasks(bot: Bot, { notice, guildId }: { notice: string | nul
   const shown = tasks.slice(0, MAX_TASK_ROWS)
   const header = [
     notice,
-    tasks.length === 0 ? 'No routines. Create one with `kimaki send --send-at`.' : `**Routines** (${tasks.length})`,
-    tasks.length > shown.length ? `Showing ${shown.length} of ${tasks.length}. Use \`kimaki routine list\` for all.` : null,
+    tasks.length === 0 ? 'No routines. Ask me for one, in your own words.' : `**Routines** (${tasks.length})`,
+    tasks.length > shown.length ? `Showing ${shown.length} of ${tasks.length}. Ask me for the rest.` : null,
   ].filter((line) => line !== null).join('\n')
   const rows = shown.flatMap((task): APIMessageTopLevelComponent[] => {
     const next = Math.floor(Date.parse(task.nextRunAt) / 1_000)

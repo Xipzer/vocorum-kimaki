@@ -81,7 +81,7 @@ export async function carryOn(bot: Bot, { sessionId, failure, waiting, by, model
     if (switched instanceof Error) return new ConfigError({ reason: `Could not switch to ${model}: ${switched.message}`, cause: switched })
   }
   const mark: ResumeMark = { attempt: failure.attempt, by, ...(model && { model }) }
-  const sent = await oc(bot, 'session.synthetic', (client) => client.session.synthetic({ sessionID: sessionId, text: resumeNote(failure), description: 'Resume after a failed run', metadata: { kimakiResume: mark }, delivery: 'steer', resume: true }))
+  const sent = await oc(bot, 'session.synthetic', (client) => client.session.synthetic({ sessionID: sessionId, text: resumeNote(failure), description: 'Resume after a failed run', metadata: { kimakiResume: mark, ...(bot.home && { home: bot.home }) }, delivery: 'steer', resume: true }))
   if (sent instanceof Error) return new ConfigError({ reason: `Could not resume: ${sent.message}`, cause: sent })
   logger.log(`session ${sessionId} resumed by ${by} after ${failure.cause} failure${model ? ` on ${model}` : ''}`)
 }

@@ -5,6 +5,7 @@ import { asSubtext } from './format-parts.ts'
 import { createLogger } from './logger.ts'
 import { mergedPrompt, NO_CAPTION, promptParts, record, storedParts, type PromptPart } from './merged-prompt.ts'
 import { splitPromptFiles } from './prompt.ts'
+import { replacing } from './mirror.ts'
 import { changeQueue, resubmission, type Source, type Submission } from './queue-plan.ts'
 import { wasAdded } from './queue.ts'
 import { parseTextMessage, stripQueueSuffix } from './routes.ts'
@@ -73,7 +74,7 @@ async function change(bot: Bot, { threadId, messageId, revise, started }: { thre
       const change = { messageId, metadata: item.payload.metadata, part, next }
       const again = rewritten(item, change)
       const late = next || storedParts(item.payload.metadata) ? correction(sessionId, change) : null
-      bot.eventLoop.dispatch(threadId, { type: 'kimaki.queue.replacing', inboxIDs: [item.id], status: next ? 'Edited' : again ? 'One message deleted' : 'Removed from queue' })
+      await replacing(bot, { threadId, inboxIDs: [item.id], status: next ? 'Edited' : again ? 'One message deleted' : 'Removed from queue' })
       begun = true
       return { replacements: [{ old: item.id, ...(again && { next: again }), ...(late && { late }) }] }
     }

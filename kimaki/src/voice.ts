@@ -17,7 +17,7 @@ import {
   type ModalSubmitInteraction,
 } from 'discord.js'
 
-import { credentialsFromRow, gatewayUrlsFromEnv } from './credentials.ts'
+import { credentialsFromRow, transcriptionUrl } from './credentials.ts'
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError } from './errors.ts'
 import { createLogger } from './logger.ts'
@@ -505,21 +505,20 @@ async function withRetries({ signal, attempt }: { signal: AbortSignal; attempt: 
   }
 }
 
-// Free Whisper through kimaki.dev, authenticated with the gateway client
-// credentials (website POST /api/transcribe). No routing: always steer.
-async function transcribeViaGateway({ audio, mediaType, clientId, clientSecret, signal }: {
+async function transcribeViaGateway({ url, audio, mediaType, clientId, clientSecret, signal }: {
+  url: string
   audio: Buffer
   mediaType: string
   clientId: string
   clientSecret: string
   signal: AbortSignal
 }): Promise<TranscriptionFailure | TranscriptionResult> {
-  const response = await fetch(new URL('/api/transcribe', gatewayUrlsFromEnv().website), {
+  const response = await fetch(new URL('/api/transcribe', url), {
     method: 'POST',
     headers: { authorization: `Bearer ${clientId}:${clientSecret}`, 'content-type': mediaType },
     body: new Uint8Array(audio),
     signal,
-  }).catch((cause) => new TranscriptionError({ reason: 'kimaki.dev transcription not reachable', cause }))
+  }).catch((cause) => new TranscriptionError({ reason: `transcription at ${new URL(url).host} not reachable`, cause }))
   if (response instanceof Error) return response
   const body = await response.text().catch(() => '')
   if (!response.ok) return new TranscriptionApiError({ status: String(response.status), body: body.slice(0, 300) })
@@ -554,6 +553,8 @@ function chatGPTAccountId(accessToken: string): string | null {
 // no dictation, no GPT-Live, no Codex backend.
 const CODEX_METHODS = new Set(['chatgpt-browser', 'chatgpt-headless'])
 
+const expiredTold = new Set<number>()
+
 // The active (else newest) unexpired Codex OAuth credential. null when OpenCode has none.
 export async function chatGPTCredential({ dbFile, now = Date.now() }: { dbFile: string; now?: number }): Promise<TranscriptionError | ChatGPTCredential | null> {
   if (!fs.existsSync(dbFile)) return null
@@ -572,7 +573,8 @@ export async function chatGPTCredential({ dbFile, now = Date.now() }: { dbFile: 
     if (!isRecord(value) || value['type'] !== 'oauth' || typeof value['access'] !== 'string') continue
     if (typeof value['methodID'] !== 'string' || !CODEX_METHODS.has(value['methodID'])) continue
     if (typeof value['expires'] === 'number' && value['expires'] <= now + 60_000) {
-      logger.log('OpenCode Codex token expired, skipping it until OpenCode refreshes it')
+      if (!expiredTold.has(value['expires'])) logger.log('OpenCode Codex token expired, skipping it until OpenCode refreshes it')
+      expiredTold.add(value['expires'])
       continue
     }
     return { accessToken: value['access'], accountId: chatGPTAccountId(value['access']) }
@@ -695,7 +697,7 @@ export function audioKeyCandidates(stored: { openai_api_key: string | null; gemi
 type Transcriber =
   | { kind: 'openai' | 'gemini'; apiKey: string }
   | { kind: 'chatgpt'; credential: ChatGPTCredential }
-  | { kind: 'gateway'; clientId: string; clientSecret: string }
+  | { kind: 'gateway'; url: string; clientId: string; clientSecret: string }
   | { kind: 'local-whisper'; whisper: LocalWhisper }
 
 // Best first: OpenAI key (routing tool call), ChatGPT subscription and Gemini key, then hosted Whisper.
@@ -716,12 +718,13 @@ async function transcribers({ db, token, opencodeDbFile }: { db: KimakiDb; token
   const openai = keys.find((key) => key.provider === 'openai')
   const gemini = keys.find((key) => key.provider === 'gemini')
   const credentials = row ? credentialsFromRow(row) : null
-  const [clientId, clientSecret] = credentials?.mode === 'gateway' ? credentials.token.split(':') : []
+  const url = credentials?.mode === 'gateway' ? transcriptionUrl(credentials) : null
+  const [clientId, clientSecret] = url && credentials ? credentials.token.split(':') : []
   return [
     ...(openai ? [{ kind: 'openai' as const, apiKey: openai.apiKey }] : []),
     ...(credential && !(credential instanceof Error) ? [{ kind: 'chatgpt' as const, credential }] : []),
     ...(gemini ? [{ kind: 'gemini' as const, apiKey: gemini.apiKey }] : []),
-    ...(clientId && clientSecret ? [{ kind: 'gateway' as const, clientId, clientSecret }] : []),
+    ...(url && clientId && clientSecret ? [{ kind: 'gateway' as const, url, clientId, clientSecret }] : []),
   ]
 }
 

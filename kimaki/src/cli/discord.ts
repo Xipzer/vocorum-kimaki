@@ -36,17 +36,26 @@ function buttonsShown({ texted, held, again, mirror }: { texted: boolean; held?:
 
   `
 }
+
+function buttonsTakenBack(count: number) {
+  if (count === 0) return 'No question with buttons is open in this session: nothing to take back.'
+  return `${count === 1 ? 'The open question is' : `The ${count} open questions are`} taken back: the buttons are gone and the thread no longer waits for the user.`
+}
+
 // buttons, upload-request
 export function registerAgentUiCommands(cli: Goke) {
   cli.command('buttons', 'Show 1-3 action buttons. Explain them in your text')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('-s, --session <id>', SESSION_HELP)
     .option('-b, --button <spec>', wrapJsonSchema<string[]>({ type: 'array', items: { type: 'string' }, description: "Repeatable: Label[:white|blue|green|red]" }))
+    .option('--take-back', 'Take back the open questions of this session: their buttons go. With --button, the new ones take their place')
     .action(async (options) => {
-      const input = { ...targetOrEnv(options.session), buttons: options.button ?? [], ...agentShell() }
+      const input = { ...targetOrEnv(options.session), buttons: options.button ?? [], ...(options.takeBack && { takeBack: true }), ...agentShell() }
       const result = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'buttons', input })
       if (result instanceof Error) fail(result)
-      process.stdout.write(`${buttonsShown({ texted: result.data.texted, held: result.data.held, ...(result.data.again && { again: true }), ...(result.data.mirror && { mirror: result.data.mirror }) })}\n`)
+      const { data } = result
+      if (data.takenBack !== undefined) process.stdout.write(`${buttonsTakenBack(data.takenBack)}\n`)
+      if ('texted' in data) process.stdout.write(`${buttonsShown({ texted: data.texted, held: data.held, ...(data.again && { again: true }), ...(data.mirror && { mirror: data.mirror }) })}\n`)
     })
 
   cli.command('post', 'Post in another thread without starting a run there; clicks and replies come back to your thread')

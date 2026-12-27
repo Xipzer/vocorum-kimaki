@@ -33,6 +33,7 @@ import {
   withMarker,
 } from './bot.ts'
 import { noteWorkerStarted } from './coordinator.ts'
+import { copyOf, runsShown, titleShown, untitled } from './discord-copy.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import { asSubtext, SILENT_MESSAGE_FLAGS } from './format-parts.ts'
 import { isPeerMarker } from './mirror.ts'
@@ -176,7 +177,7 @@ export async function replaceGoneSession(
   if (rebound instanceof Error) return rebound
   bot.eventLoop.unbind(conversation.id)
   await bot.eventLoop.bind({ threadId: conversation.id, sessionId: session.id, channelId, directory, isNew: true })
-  bot.effects.run(conversation.id, [{ type: 'send', text: asSubtext(`Session ${sessionId} no longer exists in OpenCode. Continuing in a new session.`) }])
+  bot.effects.run(conversation.id, [{ type: 'send', text: asSubtext(`Session ${sessionId} no longer exists in OpenCode. Continuing in a new session.`) }], new Set())
   logger.warn(`session ${sessionId} of conversation ${conversation.id} is gone from OpenCode, replaced by ${session.id}`)
   return session.id
 }
@@ -444,6 +445,7 @@ async function putInstructions(
     // Derived from where the session lives, never from bindings that can be stale.
     coordinator: conversation.id === channel.id,
     worktree,
+    onHub: !!bot.hubGateway,
     disabled: bot.disabledPrompt,
   })
   const put = await oc(bot, 'instructions.entry.put', (client) =>
@@ -766,7 +768,7 @@ export async function startSession(
     const shown = names ? `${text}\nFiles: ${names}` : text
     // Through the thread's effect queue, so the prompt does not wait for Discord,
     // the echo comes before the session output and a long prompt is split.
-    bot.effects.run(thread.id, [{ type: 'send', text: formatEcho({ username: author.username, text: shown }), echo: true }])
+    bot.effects.run(thread.id, [{ type: 'send', text: formatEcho({ username: author.username, text: shown }), echo: true }], new Set())
   }
 
   const base = { sessionId: session.id, threadId: thread.id, threadName, author, messageId, files, voiceNote, sender }
@@ -875,6 +877,7 @@ async function adoptSession(
     author,
     parentSessionId = null,
     scheduledTask = null,
+    ours: whole = null,
     discard,
   }: {
     channel: TextChannel
@@ -887,6 +890,7 @@ async function adoptSession(
     parentSessionId?: string | null
     // A resumed task session keeps its task; a fork is a new user session.
     scheduledTask?: ScheduledRun | null
+    ours?: boolean | null
     // Cleanup of a session created only for this thread (a fork).
     discard?: () => Promise<void>
   },
@@ -937,7 +941,10 @@ async function adoptSession(
       ])
       .catch((cause) => new DbError({ operation: 'move thread_sessions', cause }))
     if (moved instanceof Error) return moved
-    return { history: [...messages.data].reverse(), previous: moved[0].map((row) => row.threadId) }
+    const all = [...messages.data].reverse()
+    const ours = copyOf(bot, channel.id) !== 'own' ? null : whole === null ? await runsShown(bot, { sessionId, threadId: null, messages: all }) : all.map(() => whole)
+    const history = ours ? all.filter((_message, index) => ours[index]) : all
+    return { history, rest: all.some((message, index) => message.type === 'assistant' && ours?.[index] === false), previous: moved[0].map((row) => row.threadId) }
   })()
   if (prepared instanceof Error) {
     await thread.delete('session adoption failed').catch(() => undefined)
@@ -952,7 +959,7 @@ async function adoptSession(
     channelId: channel.id,
     directory: session.location.directory,
     isNew: false,
-    first: [{ type: 'kimaki.replay', messages: prepared.history, note }],
+    first: [{ type: 'kimaki.replay', messages: prepared.history, note: prepared.rest ? `${asSubtext('The rest of this conversation is in Vocorum only: the Discord copy is turned off.')}\n${note}` : note }],
   })
   logger.log(`session ${sessionId} bound to thread ${thread.id}`)
   await thread.members.add(author.id).catch((e: Error) => logger.warn(`add member`, e))
@@ -1047,7 +1054,8 @@ export async function resume(bot: Bot, { channelId, sessionId, author }: { chann
       reason: `This session belongs to a different project or worktree: \`${info.location.directory}\`. Run \`/resume\` in the channel for that directory.`,
     })
   }
-  const title = info.title ?? 'Untitled'
+  const ours = await titleShown(bot, channel.id, info)
+  const title = ours ? info.title ?? 'Untitled' : untitled(info.time.updated)
   const marker = readMarker(info.metadata)
   const adopted = await adoptSession(bot, {
     channel,
@@ -1058,6 +1066,7 @@ export async function resume(bot: Bot, { channelId, sessionId, author }: { chann
     intro: asSubtext(`Resumed session **${title.replace(/\s+/g, ' ')}**, created <t:${Math.floor(info.time.created / 1_000)}:f>`),
     note: asSubtext('Session resumed. You can now continue the conversation by sending messages in this thread.'),
     author,
+    ours: info.parentID ? ours : null,
   })
   if (adopted instanceof Error) return adopted
   return { ...adopted, title }
@@ -1090,10 +1099,10 @@ export async function fork(
 ) {
   const root = rootSession(bot, source.id)
   if (root instanceof Error) return root
-  if (sessionId !== root) {
-    const info = await oc(bot, 'session.get', (client) => client.session.get({ sessionID: sessionId }))
-    if (info instanceof Error) return info
-    if (info.parentID !== root) {
+  const child = sessionId === root ? null : await oc(bot, 'session.get', (client) => client.session.get({ sessionID: sessionId }))
+  if (child instanceof Error) return child
+  if (child) {
+    if (child.parentID !== root) {
       return new ConfigError({ reason: "This session is not the thread's root or a direct subagent. Run /fork or /fork-subagent in the session's own thread." })
     }
   }
@@ -1133,10 +1142,12 @@ export async function fork(
     await discard()
     return relocated
   }
+  const ours = await titleShown(bot, channel.id, child ?? { id: sessionId, time: forked.time })
+  const task = ours ? subagent?.description : untitled((child ?? forked).time.created)
   const intro = (subagent
     ? [
         `Forked subagent session \`${forked.id}\` from \`${sessionId}\``,
-        `Agent: \`${subagent.agent}\` ⋅ Task: ${(subagent.description || 'No description').replace(/\s+/g, ' ')}`,
+        `Agent: \`${subagent.agent}\` ⋅ Task: ${(task || 'No description').replace(/\s+/g, ' ')}`,
       ]
     : [`Forked session \`${forked.id}\` from <#${source.id}> (\`${sessionId}\`)`]
   ).map(asSubtext).join('\n')
@@ -1145,7 +1156,8 @@ export async function fork(
     session: relocated,
     discard,
     // OpenCode titles forks "<title> (fork #1)".
-    threadName: name ?? (forked.title || `Fork: ${subagent?.description || source.name}`),
+    threadName: name ?? (ours ? forked.title || `Fork: ${task || source.name}` : untitled(forked.time.created)),
+    ours: child && ours,
     intro,
     note: asSubtext('You can now continue the conversation from this point.'),
     author,

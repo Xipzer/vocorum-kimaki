@@ -9,6 +9,7 @@ import { fetchConversation, oc, threadOfSession, type Bot } from './bot.ts'
 import { ConfigError, DiscordError } from './errors.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { createLogger } from './logger.ts'
+import { copyOf } from './discord-copy.ts'
 import { fanOutToPeers } from './mirror.ts'
 import { choiceKind } from './choice-kinds.ts'
 import { takeChoice } from './mirror-choice.ts'
@@ -103,7 +104,7 @@ function writePosts(dataDir: string, posts: Record<string, PostRecord>) {
   saveState(postsFile(dataDir), kept)
 }
 
-export async function claimPost(bot: Bot, { postId, label, user }: { postId: string; label: string; user: string }): Promise<{ chosen: boolean; label: string }> {
+export async function claimPost(bot: Bot, { postId, label, user, away }: { postId: string; label: string; user: string; away?: true }): Promise<{ chosen: boolean; label: string }> {
   const posts = readPosts(bot.dataDir)
   const record = posts[postId]
   if (record?.chosen) return { chosen: false, label: record.chosen.label }
@@ -114,13 +115,14 @@ export async function claimPost(bot: Bot, { postId, label, user }: { postId: str
     const thread = await fetchConversation(bot, record.threadId)
     const message = thread instanceof Error ? null : await thread.messages.fetch(last).catch(() => null)
     if (message && message.components.length > 0) {
-      await message.edit({ content: `${message.content}\n-# ${user} chose **${label}**`, components: [] }).catch((error: Error) => logger.warn(`close post ${postId}`, error))
+      const said = away && copyOf(bot, record.threadId) === 'own' ? '' : `\n-# ${user} chose **${label}**`
+      await message.edit({ content: `${message.content}${said}`, components: [] }).catch((error: Error) => logger.warn(`close post ${postId}`, error))
     }
   }
   return { chosen: true, label }
 }
 
-choiceKind('post', (bot, { id, label, user }) => claimPost(bot, { postId: id, label, user: user ?? '' }))
+choiceKind('post', (bot, { id, label, user, away }) => claimPost(bot, { postId: id, label, user: user ?? '', ...(away && { away }) }))
 
 export async function post(bot: Bot, input: PostInput): Promise<Error | { threadId: string; originThreadId: string; messageIds: string[] }> {
   if (!input.mirrored && !relayOn(bot.dataDir)) return new ConfigError({ reason: 'Post relay is off on this bot. Turn it on with `kimaki post-relay on`, or use kimaki send' })
@@ -132,6 +134,7 @@ export async function post(bot: Bot, input: PostInput): Promise<Error | { thread
   const files = input.files.map((file) => ({ attachment: file.uri.startsWith('file:') ? fileURLToPath(file.uri) : file.uri, name: file.name }))
   const missing = files.find((file) => !fs.existsSync(file.attachment))
   if (missing) return new ConfigError({ reason: `No such file: ${missing.attachment}` })
+  if (input.mirrored && copyOf(bot, threadId) === 'own') return { threadId, originThreadId: origin, messageIds: [] }
   const postId = input.postId ?? crypto.randomBytes(6).toString('hex')
   if (!input.mirrored) {
     const { roots } = bot.store.getState()

@@ -1,9 +1,8 @@
 import crypto from 'node:crypto'
 
 import { oc, type Bot } from './bot.ts'
-import { createKeySpend } from './key-spend.ts'
 import { createLogger } from './logger.ts'
-import { loginEmail } from './login-account.ts'
+import { staysOnLogin } from './login-account.ts'
 
 const logger = createLogger('USAGE')
 
@@ -132,6 +131,7 @@ export function toWire(row: AccountUsage): Record<string, unknown> {
     hint: row.kind === 'key' ? row.label.match(/…[^ ]*$/)?.[0] : (row.account ?? row.label),
     ...(row.account && { account: row.account }),
     active: row.active,
+    ...(row.kind === 'login' && staysOnLogin() && { stays: true }),
     status: STATUS[row.state],
     ...(row.state !== 'ok' && { until: ms(row.until) ?? null }),
     ...(limited && row.last_limited && { since: ms(row.last_limited.at) }),
@@ -224,58 +224,4 @@ export function createReporter(bot: Pick<Bot, 'hubGateway' | 'token'>): (rows: r
 
 export function keyRow(credential: { id: string; label: string; active: boolean; integrationID: string }, key: string): Pick<AccountUsage, 'id' | 'provider' | 'active' | 'kind' | 'fingerprint' | 'label'> {
   return { id: credential.id, provider: credential.integrationID, active: credential.active, kind: 'key', fingerprint: crypto.createHash('sha256').update(key).digest('hex'), label: `${credential.label} …${key.slice(-4)}` }
-}
-
-export function startPlanReport(bot: Bot, { tickMs = 30_000, askEveryMs = ASK_EVERY_MS, firstMs = 45_000 }: { tickMs?: number; askEveryMs?: number; firstMs?: number } = {}): () => void {
-  if (!bot.hubGateway || process.env['KIMAKI_PLAN_REPORT'] === '0') return () => undefined
-  const asked = new Map<string, { at: number; fields: Partial<AccountUsage> }>()
-  const spend = createKeySpend({ dataDir: bot.dataDir, dbFile: bot.opencodeDbFile })
-  const report = createReporter(bot)
-  let busy = false
-
-  async function look() {
-    const at = Date.now(), checkedAt = new Date(at).toISOString()
-    const saved = await oc(bot, 'credential.list', (client) => client.credential.list())
-    if (saved instanceof Error) return
-    const credentials = saved.filter((credential) => PROVIDERS.has(credential.integrationID))
-    await spend.count(at, new Map(credentials.filter((c) => c.active && c.value.type === 'key').map((c) => [c.integrationID, c.id])))
-    const rows: AccountUsage[] = []
-    for (const credential of credentials) {
-      const { value } = credential, before = asked.get(credential.id)
-      let fields = before?.fields ?? {}
-      const due = !before || at - before.at >= askEveryMs
-      const threads = credential.active ? { threads: providerThreads(bot.store.getState().threads, credential.integrationID) } : {}
-      if (value.type === 'key') {
-        if (credential.integrationID === 'anthropic' && due) {
-          const credit = await keyHasCredit(bot, value.key)
-          if (credit !== null) fields = { state: credit ? 'ok' : 'no_credit', checked_at: checkedAt }
-          asked.set(credential.id, { at, fields })
-        }
-        const spent = spend.spendOf(credential.id, at)
-        rows.push({ ...keyRow(credential, value.key), state: 'ok', checked_at: checkedAt, ...fields, ...(spent && { spend: spent }), ...threads })
-      } else if (value.type === 'oauth') {
-        if (due && value.expires > at) {
-          fields = { ...fields, ...(await askLogin(credential.integrationID, value, checkedAt)) }
-          asked.set(credential.id, { at, fields })
-        }
-        const account = loginEmail(credential)
-        rows.push({ id: credential.id, provider: credential.integrationID, active: credential.active, kind: 'login', fingerprint: credential.id, label: credential.label, checked_at: checkedAt, ...(account && { account }), ...fields, ...atFullWindow(fields.windows), ...threads })
-      }
-    }
-    await report(apart(rows), { at })
-  }
-
-  const tick = async () => {
-    if (busy) return
-    busy = true
-    await look().catch((error: Error) => logger.warn('usage report', error))
-    busy = false
-  }
-  const first = setTimeout(() => void tick(), firstMs), timer = setInterval(() => void tick(), tickMs)
-  first.unref()
-  timer.unref()
-  return () => {
-    clearTimeout(first)
-    clearInterval(timer)
-  }
 }

@@ -1,7 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { createClient } from '@libsql/client'
 import { MessageFlags } from 'discord-api-types/v10'
 import { ActivityType, ChannelType, Events, Routes, type AnyThreadChannel, type DMChannel, type NonThreadGuildBasedChannel } from 'discord.js'
 
@@ -16,8 +15,10 @@ import { createLogger } from './logger.ts'
 import { heldRoutineReceipts } from './held-routine.ts'
 import * as schema from './schema.ts'
 import { channelForDirectory } from './sessions.ts'
-import { copyAllowedForHub, rememberHubThread } from './discord-copy.ts'
+import { copyForHub, rememberHubThread } from './discord-copy.ts'
 import { isBusy, type ThreadEvent } from './thread-reducer.ts'
+import { readPeerDb } from './peer-db.ts'
+import { onPlansChanged } from './plans-changed.ts'
 
 const logger = createLogger('MIRROR')
 
@@ -36,7 +37,7 @@ export async function adoptPeerSession(bot: Bot, { sessionId, held }: { sessionI
   const peerThread = typeof marker?.fields['threadId'] === 'string' ? marker.fields['threadId'] : null
   const peerChannel = typeof marker?.fields['channelId'] === 'string' ? marker.fields['channelId'] : null
   if (!peerThread || peerThread === peerChannel) return null
-  if (!bot.hubUrl && !copyAllowedForHub(bot, { thread: peerThread, channel: peerChannel })) {
+  if (!bot.hubUrl && copyForHub(bot, { thread: peerThread, channel: peerChannel }) !== 'all') {
     logger.log(`session ${sessionId} stays on the hub: the Discord copy is off for thread ${peerThread}`)
     return null
   }
@@ -228,14 +229,12 @@ export async function syncPeerChannels(bot: Bot): Promise<void> {
   type Row = { channel_id: string; directory: string; channel_type: string; guild_id: string | null }
   const rows: Row[] = []
   for (const dir of bot.peerDataDirs) {
-    const client = createClient({ url: `file:${path.join(dir, 'kimaki.db')}` })
-    const read = await client.execute("SELECT channel_id, directory, channel_type, guild_id FROM channel_directories WHERE channel_type = 'text'").catch((error: Error) => error)
-    client.close()
+    const read = await readPeerDb(dir, "SELECT channel_id, directory, channel_type, guild_id FROM channel_directories WHERE channel_type = 'text'")
     if (read instanceof Error) {
       logger.warn(`cannot read the project channels of ${dir}`, read)
       continue
     }
-    for (const row of read.rows) rows.push({ channel_id: String(row['channel_id']), directory: String(row['directory']), channel_type: String(row['channel_type']), guild_id: row['guild_id'] ? String(row['guild_id']) : null })
+    for (const row of read ?? []) rows.push({ channel_id: String(row['channel_id']), directory: String(row['directory']), channel_type: String(row['channel_type']), guild_id: row['guild_id'] ? String(row['guild_id']) : null })
   }
   const mine = new Set((await bot.db.query.channel_directories.findMany().catch(() => [])).map((row) => row.channel_id))
   const missing = rows.filter((row) => !mine.has(row.channel_id))
@@ -277,58 +276,72 @@ export async function syncPeerChannels(bot: Bot): Promise<void> {
 
 export type MirroredRoutine = { id: string; prompt: string; schedule: string; channel_id: string | null; thread_id: string | null; agent: string | null; model: string | null; next_run: string; status: string }
 
-async function peerRoutines(dirs: readonly string[]): Promise<MirroredRoutine[]> {
+async function routinesIn(dir: string): Promise<MirroredRoutine[] | Error> {
   const routines: MirroredRoutine[] = []
-  for (const dir of dirs) {
-    const client = createClient({ url: `file:${path.join(dir, 'kimaki.db')}` })
-    const read = await client
-      .execute("SELECT id, status, schedule_kind, run_at, cron_expr, timezone, next_run_at, prompt_preview, payload_json, channel_id, thread_id FROM scheduled_tasks WHERE status IN ('planned', 'running') ORDER BY next_run_at")
-      .catch((error: Error) => error)
-    client.close()
-    if (read instanceof Error) continue
-    for (const row of read.rows) {
-      const payload = (() => {
-        try {
-          return JSON.parse(String(row['payload_json'])) as Record<string, unknown>
-        } catch {
-          return {}
-        }
-      })()
-      const model = payload['model']
-      const schedule = row['schedule_kind'] === 'cron' ? `${String(row['cron_expr'])}${row['timezone'] ? ` (${String(row['timezone'])})` : ''}` : `at ${String(row['run_at'])}`
-      routines.push({
-        id: String(row['id']),
-        prompt: String(row['prompt_preview']),
-        schedule,
-        channel_id: row['channel_id'] ? String(row['channel_id']) : null,
-        thread_id: row['thread_id'] ? String(row['thread_id']) : typeof payload['threadId'] === 'string' ? payload['threadId'] : null,
-        agent: typeof payload['agent'] === 'string' ? payload['agent'] : null,
-        model: typeof model === 'string' ? model : model && typeof model === 'object' && 'id' in model ? `${String((model as Record<string, unknown>)['providerID'])}/${String((model as Record<string, unknown>)['id'])}` : null,
-        next_run: String(row['next_run_at']),
-        status: String(row['status']),
-      })
-    }
+  const read = await readPeerDb(dir, "SELECT id, status, schedule_kind, run_at, cron_expr, timezone, next_run_at, prompt_preview, payload_json, channel_id, thread_id FROM scheduled_tasks WHERE status IN ('planned', 'running') ORDER BY next_run_at")
+  if (read instanceof Error) return read
+  for (const row of read ?? []) {
+    const payload = (() => {
+      try {
+        return JSON.parse(String(row['payload_json'])) as Record<string, unknown>
+      } catch {
+        return {}
+      }
+    })()
+    const model = payload['model']
+    const schedule = row['schedule_kind'] === 'cron' ? `${String(row['cron_expr'])}${row['timezone'] ? ` (${String(row['timezone'])})` : ''}` : `at ${String(row['run_at'])}`
+    routines.push({
+      id: String(row['id']),
+      prompt: String(row['prompt_preview']),
+      schedule,
+      channel_id: row['channel_id'] ? String(row['channel_id']) : null,
+      thread_id: row['thread_id'] ? String(row['thread_id']) : typeof payload['threadId'] === 'string' ? payload['threadId'] : null,
+      agent: typeof payload['agent'] === 'string' ? payload['agent'] : null,
+      model: typeof model === 'string' ? model : model && typeof model === 'object' && 'id' in model ? `${String((model as Record<string, unknown>)['providerID'])}/${String((model as Record<string, unknown>)['id'])}` : null,
+      next_run: String(row['next_run_at']),
+      status: String(row['status']),
+    })
   }
   return routines
 }
 
-export function watchPeerRoutines(bot: Bot): () => void {
-  if (!bot.hubUrl) return () => undefined
+export function watchRoutines(bot: Bot): () => void {
+  const hub = { hubUrl: bot.hubGateway, token: bot.token, outbox: bot.outbox }
+  if (!hub.hubUrl) return () => undefined
+  const known = new Map<string, MirroredRoutine[]>()
+  const inThisChat = ({ channel_id, thread_id }: MirroredRoutine) => [channel_id, thread_id].some((id) => id !== null && bot.discord.channels.cache.has(id))
   let last = ''
-  const sync = async () => {
-    const routines = await peerRoutines(bot.peerDataDirs)
+  const look = async () => {
+    const routines: MirroredRoutine[] = []
+    const ids = new Set<string>()
+    for (const dir of [bot.dataDir, ...bot.peerDataDirs]) {
+      const read = await routinesIn(dir)
+      if (!(read instanceof Error)) known.set(dir, read)
+      for (const routine of known.get(dir) ?? []) {
+        if (dir === bot.dataDir && !inThisChat(routine)) continue
+        const id = ids.has(routine.id) ? `${routine.id} (${path.basename(dir)})` : routine.id
+        ids.add(id)
+        routines.push({ ...routine, id })
+      }
+    }
     const body = JSON.stringify({ routines })
     if (body === last) return
     last = body
-    await hubPut(bot, '/hub/mirror/routines', { routines })
+    await hubPut(hub, '/hub/mirror/routines', { routines })
   }
-  void sync()
-  const timer = setInterval(() => void sync(), 60_000)
+  let looking = Promise.resolve()
+  const lookAgain = () => { looking = looking.then(look).catch((error: Error) => logger.warn('the plans were not told to the hub', error)) }
+  lookAgain()
+  const unwatch = onPlansChanged(bot, lookAgain)
+  const timer = setInterval(lookAgain, 60_000)
   timer.unref()
-  return () => clearInterval(timer)
+  return () => {
+    clearInterval(timer)
+    unwatch()
+  }
 }
 
-type PeerRoute = 'buttons' | 'upload-request' | 'upload' | 'mirror.echo' | 'mirror.channel' | 'mirror.message' | 'mirror.presences' | 'post' | 'choice.claim' | 'copy.settings' | 'copy.pairs' | 'job.set' | 'job.done' | 'job.remove' | 'secret.asked' | 'secret.stale' | 'sleep.changed'
+type PeerRoute = 'buttons' | 'upload-request' | 'upload' | 'mirror.echo' | 'mirror.channel' | 'mirror.message' | 'mirror.presences' | 'post' | 'choice.claim' | 'copy.settings' | 'copy.pairs' | 'job.set' | 'job.done' | 'job.remove' | 'secret.asked' | 'secret.stale' | 'sleep.changed' | 'queue.replacing' | 'session.archived'
 
 export function fanOutToPeers(bot: Pick<Bot, 'peerDataDirs'>, route: PeerRoute, input: Record<string, unknown>): void {
   void tellPeers(bot, route, input)
@@ -344,7 +357,18 @@ export async function tellPeers(bot: Pick<Bot, 'peerDataDirs'>, route: PeerRoute
   return reasons.filter((reason): reason is string => reason !== null)
 }
 
-export async function askPeers<T>(bot: Pick<Bot, 'peerDataDirs'>, route: 'choice.claim' | 'briefing.answers', input: Record<string, unknown>, timeoutMs = 15_000): Promise<T | null> {
+export async function replacing(bot: Bot, { threadId, inboxIDs, status, merged }: { threadId: string; inboxIDs: readonly string[]; status: string; merged?: { ids: readonly string[]; into: string } }) {
+  if (!inboxIDs.length) return
+  markReplaced(bot, { threadId, inboxIDs, status, merged })
+  const sessionId = bot.store.getState().roots[threadId]
+  if (sessionId) await tellPeers(bot, 'queue.replacing', { sessionId, inboxIDs, status, ...(merged && { merged }) }, 3_000)
+}
+export function markReplaced(bot: Bot, { threadId, inboxIDs, status, merged }: Parameters<typeof replacing>[1]) {
+  bot.eventLoop.dispatch(threadId, { type: 'kimaki.queue.replacing', inboxIDs, status })
+  if (merged) bot.features.queues.merging(merged.ids, { threadId, into: merged.into })
+}
+
+export async function askPeers<T>(bot: Pick<Bot, 'peerDataDirs'>, route: 'buttons' | 'choice.claim' | 'briefing.answers', input: Record<string, unknown>, timeoutMs = 15_000): Promise<T | null> {
   for (const dataDir of bot.peerDataDirs) {
     const answer = await callPeerBot({ dataDir, route, input, timeoutMs })
     if (answer && !answer.ok) logger.warn(`${route} on the other chat failed: ${answer.reason}`)

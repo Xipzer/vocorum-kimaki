@@ -1,16 +1,20 @@
 import { closedCode } from './apostrophes.ts'
+import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 
 import { resubmission, type Source, type Submission } from './queue-plan.ts'
 import { discordMessageId } from './queue.ts'
 import { smallPictureOf } from './remote-send.ts'
 import { repliedLine } from './replied.ts'
+import { sourceLine } from './session-links.ts'
 import { attachmentsBlock, localTimestamp, senderThread, stripTurnContext, type PromptAttachment } from './system-prompt.ts'
 
 export const OPENCODE_MAX_PROMPT_BYTES = 10 * 1024 * 1024
 export const NO_CAPTION = '[Attachment without a caption]'
 
-type StoredPart = { id: string; from: string; name: string; at: number; messageId?: string; start: number; end: number; files: PromptAttachment[]; agent?: true; replied?: unknown }
+export const filesNamed = (files: readonly { name: string }[]): string => `(with ${files.map(({ name }) => name).join(', ')})`
+
+type StoredPart = { id: string; home?: string; from: string; name: string; at: number; messageId?: string; start: number; end: number; files: PromptAttachment[]; agent?: true; script?: true; thread?: string; replied?: unknown }
 type CarriedFile = { uri: string; name?: string; bytes: number }
 export type PromptPart = Omit<StoredPart, 'start' | 'end'> & { text: string; carried: CarriedFile[] }
 type Prompt = { id: string; time: { created: number }; payload: Source['payload'] }
@@ -48,8 +52,9 @@ export function promptParts(item: Prompt): PromptPart[] {
   const { fromThread, threadId: at } = senderThread(metadata)
   const thread = fromThread || at ? ` from thread${fromThread ? ` "${fromThread}"` : ''}${at ? ` ${at}` : ''}` : ''
   const messageId = typeof discord['messageId'] === 'string' ? discordMessageId(discord['messageId']) : null
+  const here = sender?.['fromThreadId']
   return [{
-    id: item.id, from: kind === 'agent' ? `(${kind}${thread})` : `${name} (${kind}${thread})`, name, at: item.time.created, ...(messageId && { messageId }), ...(kind === 'agent' && !isQuestion(item) && { agent: true as const }), ...(discord['replied'] !== undefined && { replied: discord['replied'] }),
+    id: item.id, ...(typeof discord['home'] === 'string' && { home: discord['home'] }), from: kind === 'agent' ? `(${kind}${thread})` : `${name} (${kind}${thread})`, name, at: item.time.created, ...(messageId && { messageId }), ...(kind === 'agent' && !isQuestion(item) && { agent: true as const }), ...(sender?.['script'] === true && { script: true as const }), ...(typeof here === 'string' && here !== discord['threadId'] && { thread: here }), ...(discord['replied'] !== undefined && { replied: discord['replied'] }),
     files: Array.isArray(discord['attachments']) ? (discord['attachments'] as PromptAttachment[]) : [], text: stripTurnContext(text), carried: files,
   }]
 }
@@ -104,22 +109,32 @@ export function mergedPrompt(sessionId: string, mergedId: string, taken: Source[
   }))].slice(0, 10)
   const spoken = taken.flatMap((item) => (record(item.payload.metadata?.['discord'])['talk'] ? [record(record(item.payload.metadata?.['discord'])['talk'])] : []))
   const talk = spoken.length > 0 && { unheard: [...new Set(spoken.flatMap(({ unheard }) => (Array.isArray(unheard) ? (unheard as string[]) : [])))].slice(-8), ...(spoken.every(({ line }) => line === true) && { line: true }) }
-  const echoParts = parts.map((part) => `**${part.name}** ${time(part.at)}: ${closedCode(part.text.trim())}${part.files.length ? `${/(?:`{3}|~{3})$/.test(closedCode(part.text.trim())) ? '\n' : ' '}(with ${part.files.map((f) => f.name).join(', ')})` : ''}`).join('\n')
+  const homes = new Set(parts.map((part) => part.home))
+  delete discord['mixed']
+  const from = homes.size > 1 ? { mixed: true } : parts[0]?.home !== undefined && { home: parts[0].home }
+  const echoParts = parts.map((part) => `**${part.name}** ${time(part.at)}: ${closedCode(part.text.trim())}${part.files.length ? `${/(?:`{3}|~{3})$/.test(closedCode(part.text.trim())) ? '\n' : ' '}${filesNamed(part.files)}` : ''}${part.thread ? `\n${sourceLine({ threadId: part.thread, machine: os.hostname() })}` : ''}`).join('\n')
   return {
     sessionID: sessionId, id: mergedId, text, delivery: 'queue', files: parts.flatMap((part) => part.carried.map(({ uri, name }) => ({ uri, ...(name && { name }) }))),
     metadata: {
-      ...(base['discord'] && { discord: { ...discord, attachments: [], ...(dismissedButtons.length > 0 && { dismissedButtons }), ...(talk && { talk }), echo: parts.length === 1 ? 'Queued message' : `Merged ${parts.length} queued messages`, echoParts } }),
+      ...(base['discord'] && { discord: { ...discord, ...from, attachments: [], ...(dismissedButtons.length > 0 && { dismissedButtons }), ...(talk && { talk }), echo: parts.length === 1 ? 'Queued message' : `Merged ${parts.length} queued messages`, echoParts } }),
       ...(base['sender'] !== undefined && { sender: base['sender'] }),
       merged,
     },
   } as Submission
 }
 
-export function handedOver(sessionId: string, id: string | undefined, taken: Source[]): Submission {
-  const one = id ? mergedPrompt(sessionId, id, taken, (parts) => parts.filter((part) => part.agent), (count) => `${count === 1 ? 'A message from another agent' : `${count} messages from other agents`}. Answer who asks something, then carry on:`) : resubmission(taken[0]!)
+export const byItself = (part: Pick<StoredPart, 'agent' | 'script'>) => Boolean(part.agent || part.script)
+const senders = (parts: readonly PromptPart[]) => {
+  const [agents, scripts] = [parts.some((part) => part.agent), parts.some((part) => part.script)]
+  return parts.length === 1 ? (agents ? 'A message from another agent' : 'A message from a script') : `${parts.length} messages from ${[agents && 'other agents', scripts && 'scripts'].filter(Boolean).join(' and ')}`
+}
+
+export function handedOver(sessionId: string, id: string | undefined, taken: Source[], stands = !id): Submission {
+  const theirs = (parts: PromptPart[]) => parts.filter(byItself), sent = id ? theirs(taken.flatMap(promptParts)) : []
+  const one = id ? mergedPrompt(sessionId, id, taken, theirs, () => `${senders(sent)}. Answer who asks something, then carry on:`) : resubmission(taken[0]!)
   const { discord, sender } = record(one.metadata)
   const { echo, talk: _talk, dismissedButtons: _dismissedButtons, ...rest } = record(discord)
-  const from = id ? { sender: { kind: 'agent' } } : { sender }
-  return { ...one, delivery: 'steer', metadata: { ...one.metadata, discord: { ...rest, ...(id && { echo }), ...(!sender && { username: 'CLI' }), added: true }, ...from } } as Submission
+  const from = id ? { sender: { kind: sent.some((part) => part.agent) ? 'agent' : 'terminal' } } : { sender }
+  return { ...one, delivery: 'steer', metadata: { ...one.metadata, discord: { ...rest, ...(id && { echo }), ...(!sender && { username: 'CLI' }), added: true, ...(stands && { stands }) }, ...from } } as Submission
 }
-export const withoutAgents = (sessionId: string, id: string, taken: Source[]) => mergedPrompt(sessionId, id, taken, (parts) => parts.filter((part) => !part.agent))
+export const withoutAgents = (sessionId: string, id: string, taken: Source[]) => mergedPrompt(sessionId, id, taken, (parts) => parts.filter((part) => !byItself(part)))

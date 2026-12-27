@@ -1,9 +1,8 @@
 import crypto from 'node:crypto'
-import fs from 'node:fs'
 import path from 'node:path'
-import { createClient } from '@libsql/client'
 
 import { createLogger } from './logger.ts'
+import { readPeerDb } from './peer-db.ts'
 
 const logger = createLogger('HUBICONS')
 
@@ -24,24 +23,14 @@ export function hubBaseUrl({ restUrl, token }: { restUrl: string | null | undefi
   return new URL(url.pathname.replace(/\/api\/?$/, '/') || '/', url).toString().replace(/\/$/, '')
 }
 
+const rowOf = (read: Awaited<ReturnType<typeof readPeerDb>>) => (read instanceof Error ? undefined : read?.[0])
+
 export async function discordSource(dataDirs: readonly string[]): Promise<{ token: string; guildId: string | null } | null> {
   for (const dir of [...new Set(dataDirs.map((d) => path.resolve(d)))]) {
-    const file = path.join(dir, 'kimaki.db')
-    if (!fs.existsSync(file)) continue
-    let client: ReturnType<typeof createClient>
-    try {
-      client = createClient({ url: `file:${file}` })
-    } catch {
-      continue
-    }
-    const found = await (async () => {
-      const token = (await client.execute("SELECT token FROM bot_tokens WHERE bot_mode = 'self_hosted' ORDER BY last_used_at DESC LIMIT 1")).rows[0]?.['token']
-      if (typeof token !== 'string' || !token) return null
-      const guild = (await client.execute('SELECT guild_id FROM channel_directories WHERE guild_id IS NOT NULL GROUP BY guild_id ORDER BY count(*) DESC LIMIT 1')).rows[0]?.['guild_id']
-      return { token, guildId: typeof guild === 'string' ? guild : null }
-    })().catch(() => null)
-    client.close()
-    if (found) return found
+    const token = rowOf(await readPeerDb(dir, "SELECT token FROM bot_tokens WHERE bot_mode = 'self_hosted' ORDER BY last_used_at DESC LIMIT 1"))?.['token']
+    if (typeof token !== 'string' || !token) continue
+    const guild = rowOf(await readPeerDb(dir, 'SELECT guild_id FROM channel_directories WHERE guild_id IS NOT NULL GROUP BY guild_id ORDER BY count(*) DESC LIMIT 1'))?.['guild_id']
+    return { token, guildId: typeof guild === 'string' ? guild : null }
   }
   return null
 }

@@ -7,7 +7,7 @@ import { z } from 'zod'
 
 import { oc, readMarker, type Bot } from './bot.ts'
 import { encodedRuns, maskSecrets } from './board-mask.ts'
-import { copyAllowed } from './discord-copy.ts'
+import { showsRun } from './discord-copy.ts'
 import { ConfigError } from './errors.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { callPeerBot } from './lock-server.ts'
@@ -404,7 +404,7 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
     if (form) freshBriefing(bot, t.session, input.id)
     remember(bot, key, { digest, v, title: input.title ?? before?.title ?? null, at: Date.now() })
     logger.log(`published item ${input.id} v${v} (${kind}, ${body?.length ?? file.size} bytes) to thread ${t.threadId}`)
-    return { id: input.id, v, ...(show && { shown: true }), ...(typeof published['url'] === 'string' && { url: published['url'] }) }
+    return { id: input.id, v, ...(show && { shown: true }), ...(typeof published['url'] === 'string' && { url: published['url'] }), ...(typeof published['note'] === 'string' && { note: published['note'] }) }
   }
 
   type Posted = { message: string; digest: string; v: number; title: string | null }
@@ -436,7 +436,7 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
     const key = `${t.threadId}/${input.id}`
     const all = postedItems(bot)
     const before = all.get(key)
-    if (input.op !== 'close' && !copyAllowed(bot, t.threadId)) return { id: input.id, ...((input.v ?? before?.v) && { v: input.v ?? before?.v }) }
+    if (input.op !== 'close' && !showsRun(bot, t.threadId)) return { id: input.id, ...((input.v ?? before?.v) && { v: input.v ?? before?.v }) }
     try {
       const thread = await bot.discord.channels.fetch(t.threadId)
       if (!thread?.isThread()) return refuse('This session has no thread on Discord.')

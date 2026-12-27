@@ -4,11 +4,12 @@ import { journal } from './delivery-store.ts'
 import { OpenCodeError } from './errors.ts'
 import { allMessages } from './session-events.ts'
 import { hubSender } from './hub-sender.ts'
+import { freeQueueLocks, withQueueLock } from './queue-lock.ts'
 import { handedOver, mergedPrompt, withoutAgents } from './merged-prompt.ts'
 
 export type Submission = Parameters<OpenCodeClient['session']['prompt']>[0] & { id: string }
 export type Source = Extract<Awaited<ReturnType<OpenCodeClient['session']['inbox']['list']>>[number], { type: 'user' }>
-type Merge = { id?: string; sources: Source[]; only?: 'agents' | 'others' }
+type Merge = { id?: string; sources: Source[]; only?: 'agents' | 'others'; stands?: boolean }
 type Changes = { replacements: { old: string; next?: Submission; late?: Submission }[]; merge?: Merge[] }
 type Plan = Changes & { sessionID: string; posting?: Submission[] }
 
@@ -22,9 +23,10 @@ export function resubmission(item: Source): Submission {
 }
 
 const turns = new Map<string, Promise<void>>()
+const planned = (bot: Bot, sessionID: string) => journal(bot).prepare('SELECT 1 FROM plans WHERE session=?').get(sessionID) !== undefined
 export function queueTurn<T>(bot: Bot, sessionID: string, task: () => Promise<T>): Promise<T> {
   const key = `${bot.dataDir}\0${sessionID}`
-  const turn = (turns.get(key) ?? Promise.resolve()).then(task)
+  const turn = (turns.get(key) ?? Promise.resolve()).then(() => withQueueLock(bot, sessionID, task, () => planned(bot, sessionID)))
   const settled = turn.then(() => undefined, () => undefined)
   turns.set(key, settled)
   void settled.then(() => { if (turns.get(key) === settled) turns.delete(key) })
@@ -63,9 +65,9 @@ async function apply(bot: Bot, plan: Plan, recovering: boolean) {
       taken.push(old)
     }
     plan.posting = merge
-      ? [merge].flat().flatMap(({ id, sources, only }) => {
+      ? [merge].flat().flatMap(({ id, sources, only, stands }) => {
         const left = sources.filter(i => taken.includes(i.id))
-        return !left.length ? [] : only === 'agents' ? [handedOver(sessionID, id, left)] : id && only ? [withoutAgents(sessionID, id, left)] : id ? [mergedPrompt(sessionID, id, left)] : left.map(resubmission)
+        return !left.length ? [] : only === 'agents' ? [handedOver(sessionID, id, left, stands)] : id && only ? [withoutAgents(sessionID, id, left)] : id ? [mergedPrompt(sessionID, id, left)] : left.map(resubmission)
       })
       : replacements.flatMap(r => (taken.includes(r.old) ? r.next : r.late) ?? [])
     db.prepare('UPDATE plans SET plan=? WHERE session=?').run(JSON.stringify(plan), sessionID)
@@ -114,5 +116,6 @@ export async function changeQueue<E extends Error = never>(bot: Bot, sessionID: 
 }
 
 export function recoverQueue(bot: Bot) {
+  freeQueueLocks(bot, (sessionID) => planned(bot, sessionID) || turns.has(`${bot.dataDir}\0${sessionID}`))
   for (const row of journal(bot).prepare('SELECT session FROM plans').all()) retry(bot, String(row.session))
 }

@@ -36,6 +36,18 @@ export function apostrophes(text: string): string {
   return parts.map(({ code, lines }) => (code ? lines.join('\n') : paragraph(lines.join('\n')))).join('\n')
 }
 
+const MEANT = /(?<!`)(?!`{3,}[\w+-]*(?:\\r)?\\n)(`+)(?!`).*?(?<!`)\1(?!`)|(?<![A-Za-z])[A-Za-z]:\\(?!n(?:$|[^A-Za-z]))\S*|(?<!\S)["'(]*(?:\\\\|\.{1,2}\\)\S*|(["'/])(?:\\[nrt])+\2|\\\\n/g
+const CERTAIN = /(?:^|[^\p{L}\p{N}_\\-])\\n|\\r\\n|\\n(?:$|[^\p{Ll}])/u
+const FILE = /(?<!\S)[\w-]+(?:\\[\w-]+)*\\[a-z][\w-]*\.[a-z]\w{0,4}(?!\w|\\(?!n))/g
+
+function lineEnds(text: string): string {
+  if (text.includes('\n') || !text.includes('\\n') || text.trimStart().startsWith('!')) return text
+  if (!CERTAIN.test(text.replace(MEANT, '`'))) return text
+  return text.replace(new RegExp(`${MEANT.source}|${FILE.source}|(?:\\\\r)?\\\\n`, 'g'), (found) => (/^(?:\\r)?\\n$/.test(found) ? '\n' : found))
+}
+
+export const asWritten = (text: string): string => apostrophes(lineEnds(text))
+
 export function closedCode(text: string): string {
   if (!/[`~]/.test(text)) return text
   let fence = '', open = 0

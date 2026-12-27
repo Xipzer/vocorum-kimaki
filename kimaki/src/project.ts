@@ -15,8 +15,12 @@ import * as orm from 'drizzle-orm'
 
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError, DiscordError } from './errors.ts'
+import { createLogger } from './logger.ts'
+import { readPeerDb } from './peer-db.ts'
 import { singleCreates } from './single-create.ts'
 import * as schema from './schema.ts'
+
+const logger = createLogger('PROJECT')
 
 // Typed Discord REST calls (the discord.js REST client returns unknown).
 export function createApi({ token, restUrl }: { token: string; restUrl?: string | null }): API {
@@ -223,29 +227,28 @@ async function createChannel({ api, db, guildId, directory, name, topic, machine
   return { id: channel.id, name: channel.name ?? body.name }
 }
 
-// This machine's voice channel in a guild: one per machine, with no category
-// (users drag it where they want), named with the machine to tell machines apart.
-// Mapped as channel_type 'voice' to the data dir (where voice call shells run).
-// Created once: a voice channel the user deleted stays deleted.
 export async function addVoiceChannel({
   api,
   db,
   guildId,
   dataDir,
   machine,
+  peerDataDirs = [],
 }: {
   api: API
   db: KimakiDb
   guildId: string
   dataDir: string
   machine: string
+  peerDataDirs?: readonly string[]
 }): Promise<DbError | DiscordError | { channelId: string; created: boolean }> {
   const existing = await db.query.channel_directories
     .findFirst({ where: { guild_id: guildId, channel_type: 'voice' } })
     .catch((e) => new DbError({ operation: 'read voice channel', cause: e }))
   if (existing instanceof Error) return existing
   if (existing) return { channelId: existing.channel_id, created: false }
-  const channel = await api.guilds
+  const shared = await peerVoiceChannel({ api, guildId, peerDataDirs })
+  const channel = shared ?? await api.guilds
     .createChannel(guildId, { name: `Kimaki voice ${machine}`.slice(0, 100), type: ChannelType.GuildVoice })
     .catch((e) => new DiscordError({ operation: 'create voice channel', cause: e }))
   if (channel instanceof Error) return channel
@@ -254,9 +257,21 @@ export async function addVoiceChannel({
     .values({ channel_id: channel.id, directory: dataDir, channel_type: 'voice', guild_id: guildId })
     .catch((e) => new DbError({ operation: 'insert voice channel', cause: e }))
   if (saved instanceof Error) return saved
-  return { channelId: channel.id, created: true }
+  return { channelId: channel.id, created: !shared }
 }
 
+async function peerVoiceChannel({ api, guildId, peerDataDirs }: { api: API; guildId: string; peerDataDirs: readonly string[] }): Promise<{ id: string } | null> {
+  for (const dir of peerDataDirs) {
+    const rows = await readPeerDb(dir, "SELECT channel_id FROM channel_directories WHERE channel_type = 'voice' AND guild_id = ?", [guildId])
+    if (rows instanceof Error) logger.warn(`cannot read the voice channel of ${dir}`, rows)
+    for (const row of rows instanceof Error ? [] : rows ?? []) {
+      const id = String(row['channel_id'])
+      const channel = await api.channels.get(id).catch(() => null)
+      if (channel?.type === ChannelType.GuildVoice && channel.guild_id === guildId) return { id }
+    }
+  }
+  return null
+}
 
 export async function listProjects({ db }: { db: KimakiDb }) {
   return db.query.channel_directories

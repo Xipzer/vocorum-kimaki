@@ -24,10 +24,12 @@ import * as errore from 'errore'
 import http from 'node:http'
 import { promisify } from 'node:util'
 import zlib from 'node:zlib'
-import { Effect } from 'effect'
-import { Credential, Integration } from '@opencode/plugin'
+import { Cause, Effect } from 'effect'
+import { Credential, Integration, Rpc } from '@opencode/plugin'
 import { Plugin } from '@opencode/plugin/effect'
 import { createFileCache, missingFileIds, type FileCache, type MessagesPayload } from './files.ts'
+import { endOf, loginEnd, takeOver } from './ends.ts'
+import { RefreshFailure, createRefresher, fileLog, readLoginStates, refreshDir, tokenHash, writeLoginStates, type LoginState, type Tokens } from './refresh.ts'
 
 const CLIENT_ID = Buffer.from('OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl', 'base64').toString('utf8')
 const AUTHORIZE_URL = 'https://claude.ai/oauth/authorize'
@@ -61,17 +63,30 @@ async function requestToken({ body, methodID }: { body: Record<string, string>; 
   if (response instanceof Error) return response
   const text = await response.text().catch(() => '')
   if (!response.ok) return new AnthropicOAuthError({ reason: `token endpoint returned ${response.status}: ${text}` })
-  const json = errore.try(() => JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number })
+  const json = errore.try(() => JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number; refresh_token_expires_in?: unknown; account?: { email_address?: string } })
   if (json instanceof Error) return new AnthropicOAuthError({ reason: 'token response is not JSON', cause: json })
   if (!json.access_token || !json.refresh_token || !json.expires_in) return new AnthropicOAuthError({ reason: 'token response has no tokens' })
+  const ends = endOf(json.refresh_token_expires_in)
+  const email = json.account?.email_address || (await claudeEmail(json.access_token))
   return Credential.OAuth.make({
     type: 'oauth',
     methodID,
+    ...((email || ends) && { metadata: { ...(email && { email }), ...(ends && { ends }) } }),
     access: json.access_token,
     refresh: json.refresh_token,
     expires: Date.now() + json.expires_in * 1000,
   })
 }
+
+export async function claudeEmail(access: string): Promise<string | undefined> {
+  const response = await fetch('https://api.anthropic.com/api/oauth/profile', {
+    headers: { authorization: `Bearer ${access}`, 'anthropic-beta': 'oauth-2025-04-20' },
+    signal: AbortSignal.timeout(5_000),
+  }).catch(() => undefined)
+  const body = response?.ok ? ((await response.json().catch(() => undefined)) as { account?: { email?: unknown } } | undefined) : undefined
+  return typeof body?.account?.email === 'string' && body.account.email ? body.account.email : undefined
+}
+const emailLabel = (credential: Credential.OAuth) => (typeof credential.metadata?.['email'] === 'string' ? credential.metadata['email'] : undefined)
 
 // OAuth callbacks fail by rejecting; OpenCode then ends the attempt.
 const tokenEffect = (input: { body: Record<string, string>; methodID: Integration.MethodID }) =>
@@ -160,8 +175,50 @@ const authorizeHeadless = () =>
     }
   })
 
+export const requestRefreshAt = (url: string) => async (refreshToken: string, signal: AbortSignal): Promise<Tokens | RefreshFailure> => {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': CLAUDE_CODE_USER_AGENT },
+    body: JSON.stringify({ grant_type: 'refresh_token', client_id: CLIENT_ID, refresh_token: refreshToken }),
+    signal,
+  }).catch((cause: unknown) => new RefreshFailure('token request failed', false, { cause }))
+  if (response instanceof RefreshFailure) return response
+  const text = await response.text().catch(() => null)
+  if (text === null) return new RefreshFailure('token request failed', false)
+  if (!response.ok) return new RefreshFailure(`token endpoint returned ${response.status}: ${text}`, response.status >= 400 && response.status < 500 && /invalid_grant|invalid_client|unauthorized_client/.test(text))
+  const json = errore.try(() => JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number; refresh_token_expires_in?: unknown })
+  if (json instanceof Error) return new RefreshFailure('token response is not JSON', false, { cause: json })
+  if (!json.access_token || !json.expires_in) return new RefreshFailure('token response has no tokens', false)
+  const ends = endOf(json.refresh_token_expires_in)
+  return { access: json.access_token, refresh: json.refresh_token || refreshToken, expires: Date.now() + json.expires_in * 1000, ...(ends && { ends }) }
+}
+
+function refreshUrl(): string {
+  const override = process.env['KIMAKI_ANTHROPIC_TOKEN_URL']
+  const url = override ? errore.try(() => new URL(override)) : null
+  return url && !(url instanceof Error) && url.protocol === 'http:' && url.hostname === '127.0.0.1' ? url.toString() : TOKEN_URL
+}
+const envMs = (name: string, fallback: number) => (/^\d+$/.test(process.env[name] ?? '') ? Number(process.env[name]) : fallback)
+
+const refresher = createRefresher({ dir: refreshDir(), request: requestRefreshAt(refreshUrl()), log: fileLog() })
+
 const refresh = (credential: Credential.OAuth) =>
-  tokenEffect({ body: { grant_type: 'refresh_token', client_id: CLIENT_ID, refresh_token: credential.refresh }, methodID: credential.methodID })
+  Effect.promise(() => refresher.refresh(credential.refresh)).pipe(
+    Effect.flatMap((result) =>
+      result instanceof RefreshFailure
+        ? Effect.fail(new AnthropicOAuthError({ reason: result.message, cause: result.cause }))
+        : Effect.succeed(Credential.OAuth.make({ type: 'oauth', methodID: credential.methodID, access: result.access, refresh: result.refresh, expires: result.expires, ...((credential.metadata || result.ends) && { metadata: { ...credential.metadata, ...(result.ends && { ends: result.ends }) } }) })),
+    ),
+  )
+
+const KEEPALIVE_FIRST_MS = envMs('KIMAKI_KEEPALIVE_FIRST_MS', 20_000)
+const KEEPALIVE_EVERY_MS = envMs('KIMAKI_KEEPALIVE_EVERY_MS', 4 * 60_000)
+const KEEPALIVE_KEY = 'keepalive/last'
+const STAY_KEY = 'stay/'
+const KEEPALIVE_RPC_GAP_MS = Math.min(60_000, KEEPALIVE_EVERY_MS / 2)
+
+const OBJECT = { type: 'object' } as const
+export const LoginsRpc = Rpc.define({ id: 'kimaki-logins', methods: { keepalive: { input: OBJECT, output: OBJECT } }, events: {} })
 
 // Anthropic bills subscription requests that carry OpenCode's exact environment
 // block as third-party usage ("Third-party apps now draw from your extra usage").
@@ -235,16 +292,90 @@ export default Plugin.define({
         editor.method.update({
           integrationID: 'anthropic',
           method: { id: METHOD_ID, type: 'oauth', label: 'Claude Pro/Max (browser)' },
+          label: emailLabel,
           authorize,
           refresh,
         })
         editor.method.update({
           integrationID: 'anthropic',
           method: { id: HEADLESS_METHOD_ID, type: 'oauth', label: 'Claude Pro/Max (headless)' },
+          label: emailLabel,
           authorize: authorizeHeadless,
           refresh,
         })
       })
+      yield* Effect.forkScoped(Effect.sync(() => refresher.prune()))
+      const round = (minGapMs: number, about?: unknown) =>
+        Effect.gen(function* () {
+          const last = yield* ctx.storage.get(KEEPALIVE_KEY)
+          if (typeof last === 'number' && Date.now() - last < minGapMs) {
+            const logins = readLoginStates()
+            if (!logins.some((login) => login.id === about && login.state === 'dead')) return { logins, ran: false }
+          }
+          yield* ctx.storage.set(KEEPALIVE_KEY, Date.now())
+          const integrations = yield* ctx.integration.list()
+          const before = readLoginStates()
+          const logins: LoginState[] = []
+          for (const integration of integrations.data) {
+            const inUse = ctx.integration.connection.active(integration.id).pipe(
+              Effect.map((active) => (active?.type === 'credential' ? active.id : undefined)),
+              Effect.catchCause(() => Effect.succeed(undefined)),
+            )
+            const own: LoginState[] = []
+            for (const connection of integration.connections) {
+              if (connection.type !== 'credential' || connection.method !== 'oauth') continue
+              const { value, error } = yield* ctx.integration.connection.resolve(connection).pipe(
+                Effect.map((value) => ({ value, error: undefined })),
+                Effect.catchCause((cause) => Effect.succeed({ value: undefined, error: String(Cause.squash(cause)) })),
+              )
+              const dead = error !== undefined && /invalid_grant|invalid_client|unauthorized_client/.test(error)
+              if (dead) yield* ctx.integration.connection.status({ integrationID: integration.id, connection, status: { status: 'needs_auth', message: 'This login can no longer renew its token. Sign in again.' } }).pipe(Effect.ignore)
+              else if (error === undefined && connection.status?.status === 'needs_auth') yield* ctx.integration.connection.status({ integrationID: integration.id, connection, status: undefined }).pipe(Effect.ignore)
+              own.push({
+                integration: integration.id,
+                id: connection.id,
+                label: connection.label,
+                ...loginEnd({ integration: integration.id, id: connection.id, ends: value ? (value.type === 'oauth' ? value.metadata?.['ends'] : undefined) : before.find((login) => login.id === connection.id && !login.estimated)?.ends }),
+                state: error === undefined ? 'ok' : dead ? 'dead' : 'unreachable', ...(error !== undefined && { error: error.slice(0, 300) }),
+              })
+            }
+            const active = yield* inUse
+            for (const login of own) login.active = login.id === active
+            const stays = (yield* ctx.storage.scan({ prefix: STAY_KEY })).entries.some((entry) => entry.value === true)
+            const next = stays ? undefined : takeOver(own)
+            const left = own.find((login) => login.active)
+            if (next?.id && left?.id && (left.state === 'dead' || !(yield* ctx.storage.get(`left/${left.id}`)))) {
+              const moved = yield* ctx.credential.activate({ credentialID: Credential.ID.make(next.id) }).pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
+              if (moved) {
+                yield* ctx.storage.set(`left/${left.id}`, Date.now())
+                left.active = false
+                next.active = true
+              }
+              fileLog()(`the ${integration.id} login in use ${left.state === 'dead' ? 'is finished' : 'ends soon'}: ${moved ? 'another saved one took over' : 'the change to another saved one failed'}`)
+            }
+            logins.push(...own)
+          }
+          yield* Effect.sync(() => writeLoginStates(logins))
+          return { logins, ran: true }
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.sync(() => {
+              fileLog()(`keepalive round failed: ${String(Cause.squash(cause)).slice(0, 300)}`)
+              return { logins: readLoginStates(), ran: false }
+            }),
+          ),
+        )
+      const asked = (input: { login?: unknown; bot?: unknown; stay?: unknown }) =>
+        Effect.gen(function* () {
+          if (typeof input.bot === 'string' && typeof input.stay === 'boolean') yield* ctx.storage.set(`${STAY_KEY}${tokenHash(input.bot)}`, input.stay)
+          return yield* round(KEEPALIVE_RPC_GAP_MS, input.login)
+        })
+      yield* ctx.rpc.register(LoginsRpc, { keepalive: (input) => asked(input as Record<string, unknown>) }).pipe(Effect.ignore)
+      yield* Effect.forkScoped(
+        Effect.sleep(KEEPALIVE_FIRST_MS + Math.floor(Math.random() * KEEPALIVE_FIRST_MS)).pipe(
+          Effect.andThen(Effect.forever(round(KEEPALIVE_EVERY_MS * 0.9).pipe(Effect.andThen(Effect.sleep(KEEPALIVE_EVERY_MS))))),
+        ),
+      )
       yield* ctx.session.hook(
         'http.request',
         (event) =>

@@ -6,6 +6,7 @@ import dedent from 'string-dedent'
 
 import type { CacheWindows } from './cache-hour.ts'
 import { readNotes, type Note } from './prompt-notes.ts'
+import { agentShell } from '../agent-shell.ts'
 import { SESSION_MARK, SHOWING_CHANGES } from '../edition.ts'
 
 // The whole answer of a coordinator turn with nothing for the user. The reducer drops it.
@@ -366,7 +367,8 @@ const CHANGES = SHOWING_CHANGES === null
     }
 const diffUrl = (id: string) => (SHOWING_CHANGES === null ? ` https://critique.work/v/${id}` : '')
 
-export function coordinatorSection({ sessionId, channelId, dataDir }: { sessionId: string; channelId: string; dataDir: string }): string {
+// The coordinator of a coordinator channel.
+export function coordinatorSection({ sessionId, channelId, dataDir, platform }: { sessionId: string; channelId: string; dataDir: string; platform?: NodeJS.Platform }): string {
   return dedent`
     ## coordinator: you coordinate this channel
 
@@ -608,7 +610,7 @@ export function coordinatorSection({ sessionId, channelId, dataDir }: { sessionI
     Keep durable project memory in \`MEMORY.md\` at the project root, tracked in git: decisions, user preferences, open goals, where things live. One \`##\` section per topic, short bullets. Update it when you learn something that must outlive compaction.
     The headings are the index. Never read the whole file; list them, then read only the sections you need:
 
-    \`\`\`bash
+    \`\`\`${agentShell(platform).name}
     rg -n '^#+ ' MEMORY.md
     \`\`\`
   `

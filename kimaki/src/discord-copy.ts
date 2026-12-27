@@ -1,15 +1,20 @@
 import path from 'node:path'
+import type { SessionInfo, SessionMessageInfo } from '@opencode/client'
 import { Events } from 'discord.js'
 
 import { oc, readMarker, type Bot } from './bot.ts'
+import { shortDate } from './format-parts.ts'
 import { createLogger } from './logger.ts'
 import { callBot } from './lock-server.ts'
 import { fanOutToPeers } from './mirror.ts'
 import { readState, saveState } from './fork-state.ts'
 import { hubJson, hubRequest } from './hub-sender.ts'
+import { oursNow, originsOf } from './run-origin.ts'
+import type { Effect } from './thread-reducer.ts'
 
 const logger = createLogger('COPY')
 
+export type Copy = 'all' | 'own' | 'none'
 export type CopySettings = { hub: boolean; channels: Record<string, boolean> }
 type HubIds = { thread: string; channel: string | null }
 
@@ -29,11 +34,20 @@ export function parseCopySettings(value: unknown): CopySettings | null {
   return { hub, channels: Object.fromEntries(entries.filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean')) }
 }
 
-export function resolveCopy(settings: CopySettings | null, { thread, channel }: { thread: string | null; channel: string | null }): boolean {
-  if (!settings) return true
-  if (thread && thread in settings.channels) return settings.channels[thread]!
-  if (channel && channel in settings.channels) return settings.channels[channel]!
-  return settings.hub
+export function resolveCopy(settings: CopySettings | null, { thread, channel }: { thread: string | null; channel: string | null }): Copy {
+  const entry = settings && [thread, channel].find((id) => id && id in settings.channels)
+  if (entry) return settings.channels[entry] ? 'all' : 'none'
+  return !settings || settings.hub ? 'all' : 'own'
+}
+
+function ending(effect: Effect): Effect[] {
+  if (effect.type === 'edit') return [{ type: 'edit', key: effect.key, messages: [], ...(effect.remove && { remove: true }), ...(effect.once && { once: effect.once }), ends: true }]
+  return (effect.type === 'typing' && !effect.on) || (effect.type === 'thinking' && effect.phase === 'end') || effect.type === 'queue-now' ? [effect] : []
+}
+
+export function shownEffects(copy: Copy, effects: readonly Effect[], away: ReadonlySet<Effect>): Effect[] {
+  if (copy === 'none') return []
+  return copy === 'all' ? [...effects] : effects.flatMap((effect) => (away.has(effect) ? ending(effect) : [effect]))
 }
 
 const settingsFile = (dataDir: string) => path.join(dataDir, 'discord-copy.json')
@@ -122,10 +136,10 @@ export async function syncCopies(bot: Bot): Promise<void> {
   }
 }
 
-export function copyAllowed(bot: Pick<Bot, 'dataDir' | 'discord' | 'hubGateway'>, discordId: string): boolean {
-  if (bot.hubGateway) return true
+export function copyOf(bot: Pick<Bot, 'dataDir' | 'discord' | 'hubGateway'>, discordId: string): Copy {
+  if (bot.hubGateway) return 'all'
   const settings = of(bot).settings
-  if (!settings) return true
+  if (!settings) return 'all'
   const known = hubMap(bot).get(discordId)
   if (known) return resolveCopy(settings, known)
   const channel = bot.discord.channels.cache.get(discordId)
@@ -133,7 +147,36 @@ export function copyAllowed(bot: Pick<Bot, 'dataDir' | 'discord' | 'hubGateway'>
   return resolveCopy(settings, channel?.isThread() ? { thread: discordId, channel: parent } : { thread: null, channel: discordId })
 }
 
-export function copyAllowedForHub(bot: Pick<Bot, 'dataDir'>, ids: HubIds): boolean {
+export function runOurs({ store }: Pick<Bot, 'store'>, discordId: string): boolean {
+  const { roots, threads } = store.getState()
+  const view = threads[discordId]
+  return view ? oursNow(view) : !roots[discordId]
+}
+
+export function showsRun(bot: Pick<Bot, 'dataDir' | 'discord' | 'hubGateway' | 'store'>, discordId: string, ours = runOurs(bot, discordId)): boolean {
+  const copy = copyOf(bot, discordId)
+  return copy === 'all' || (copy === 'own' && ours)
+}
+
+export async function runsShown(bot: Pick<Bot, 'opencode' | 'home'>, { sessionId, threadId, messages }: { sessionId: string; threadId: string | null; messages: readonly SessionMessageInfo[] }): Promise<boolean[]> {
+  const place = { threadId, home: bot.home ?? null }
+  const prompts = await oc(bot, 'message.list', (client) => client.message.list({ sessionID: sessionId, type: 'user', order: 'desc', limit: 50 }))
+  const listed = new Set(messages.map(({ id }) => id))
+  const before = prompts instanceof Error ? [] : prompts.data.filter(({ id }) => !listed.has(id)).reverse()
+  return originsOf(messages, place, originsOf(before, place).at(-1) ?? null).map((ours) => ours === true)
+}
+
+export async function titleShown(bot: Bot, discordId: string, { id, parentID, time }: Pick<SessionInfo, 'id' | 'parentID' | 'time'>): Promise<boolean> {
+  if (copyOf(bot, discordId) !== 'own') return true
+  const place = { threadId: null, home: bot.home ?? null }
+  const prompts = await oc(bot, 'message.list', (client) => client.message.list({ sessionID: parentID ?? id, type: 'user', ...(parentID ? { order: 'desc', limit: 50 } : { order: 'asc', limit: 1 }) }))
+  if (prompts instanceof Error) return false
+  const before = parentID ? prompts.data.filter((prompt) => prompt.time.created <= time.created).reverse() : prompts.data
+  return originsOf(before, place).at(-1) === true
+}
+export const untitled = (ms: number): string => `Conversation in Vocorum (${shortDate(ms)})`
+
+export function copyForHub(bot: Pick<Bot, 'dataDir'>, ids: HubIds): Copy {
   return resolveCopy(of(bot).settings, ids)
 }
 
@@ -143,7 +186,7 @@ export async function applyCopySettings(bot: Bot, settings: CopySettings): Promi
   saveState(settingsFile(bot.dataDir), settings)
   of(bot).settings = settings
   logger.log(`Discord copy: hub ${settings.hub ? 'on' : 'off'}, ${Object.values(settings.channels).filter((on) => !on).length} channel(s) or thread(s) off`)
-  if (before && JSON.stringify(before) !== JSON.stringify(settings)) bot.eventLoop.reconsiderIgnored?.()
+  if (before || [settings.hub, ...Object.values(settings.channels)].includes(false)) bot.eventLoop.copyChanged?.()
   if (!settings.hub || Object.values(settings.channels).includes(false)) void learnHubThreads(bot)
   return { applied: true }
 }

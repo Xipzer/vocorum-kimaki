@@ -35,7 +35,7 @@ export function embedFlags(content: string | undefined): MessageFlags.SuppressEm
 }
 
 export function asSubtext(text: string): string {
-  return `-# ${text}`
+  return `-# ${text.replace(/\n(?!-# )(?=[^\S\n]*\S)/g, '\n-# ')}`
 }
 
 // --- Interactive messages (queue acks, question dropdowns, permission buttons, selects).
@@ -200,6 +200,10 @@ export function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text
 }
 
+export function shortDate(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 16).replace('T', ' ')
+}
+
 // One subtext line: Discord only renders `-# ` up to the first line break.
 export function formatError(message: string): string {
   return asSubtext(`✗ ${truncate(explainError(message).replace(/\s+/g, ' ').trim() || 'unknown error', 400)}`)
@@ -208,7 +212,7 @@ export function formatError(message: string): string {
 function explainError(message: string): string {
   const missing = message.match(/Location not found: (\S+)/)?.[1]
   if (!missing) return message
-  return `This channel or session points at ${missing}, which no longer exists. Move the project back, or run \`kimaki project add <new path>\` and start a new session there.`
+  return `This channel or session points at ${missing}, which no longer exists. Move the project back, or ask me in another channel to add it from where it is now.`
 }
 
 // The provider error is the whole point: "retrying" alone says nothing.

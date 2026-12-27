@@ -25,6 +25,7 @@ import { DbError, DiscordError, OpenCodeError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import type { ConnectContext, OpenCodeClient, V2Event } from './opencode-server.ts'
 import { formatDuration, type EventRecorder } from './session-events.ts'
+import { newOrigin, originsOf } from './run-origin.ts'
 import { timeOfCall } from './shell-time.ts'
 import { queuedItems } from './queue.ts'
 import type { BotStore, State } from './store.ts'
@@ -34,6 +35,7 @@ import {
   eventSessionId,
   isKimakiEvent,
   jobEvent,
+  originUnknown,
   reduce,
   type Effect,
   type KimakiEvent,
@@ -81,6 +83,8 @@ export function createEventLoop({
   onRunEnded,
   onTranscriptDue,
   home = null,
+  besideHub = false,
+  ownOnly = () => false,
   adopt,
   observe,
   waitedBefore = () => [],
@@ -98,6 +102,8 @@ export function createEventLoop({
   // A root session stopped running (also after an interrupt): its transcript file is stale.
   onTranscriptDue: (sessionId: string) => void
   home?: string | null
+  besideHub?: boolean
+  ownOnly?: (threadId: string) => boolean
   adopt?: (sessionId: string, held: readonly ThreadEvent[]) => Promise<string | null>
   observe?: (view: ThreadView, event: ThreadEvent) => void
   waitedBefore?: () => readonly string[]
@@ -141,18 +147,19 @@ export function createEventLoop({
   // Every change of thread views goes through here. The reducer's typing only
   // sees its own view; typing follows conversationTyping instead, which also
   // changes in the coordinator of the thread's channel.
-  function commit({ threadId, effects: produced = [], update }: { threadId: string; effects?: readonly Effect[]; update: (state: State) => Partial<State> }) {
+  function commit({ threadId, effects: produced = [], away = new Set(), update }: { threadId: string; effects?: readonly Effect[]; away?: ReadonlySet<Effect>; update: (state: State) => Partial<State> }) {
     const before = store.getState().threads
     store.setState(update)
     const after = store.getState().threads
     const typing = (id: string): Effect[] => {
-      const on = conversationTyping({ threads: after, threadId: id })
-      return conversationTyping({ threads: before, threadId: id }) === on ? [] : [{ type: 'typing', on }]
+      const own = ownOnly(id)
+      const on = conversationTyping({ threads: after, threadId: id, own })
+      return conversationTyping({ threads: before, threadId: id, own }) === on ? [] : [{ type: 'typing', on }]
     }
     // A removed view: effects.dispose() already stopped its typing.
-    if (after[threadId]) effects.run(threadId, [...typing(threadId), ...produced.filter((effect) => effect.type !== 'typing')])
+    if (after[threadId]) effects.run(threadId, [...typing(threadId), ...produced.filter((effect) => effect.type !== 'typing')], away)
     const channelId = (after[threadId] ?? before[threadId])?.channelId
-    if (channelId && channelId !== threadId) effects.run(channelId, typing(channelId))
+    if (channelId && channelId !== threadId) effects.run(channelId, typing(channelId), new Set())
   }
 
   // Folds one event into a loaded view.
@@ -164,8 +171,8 @@ export function createEventLoop({
     const verbosity = state.verbosity[view.channelId] ?? verbosityFromV1(null)
     const models = modelCatalog.get(view.directory)?.models ?? {}
     const result = reduce({ view, event, prefs: { verbosity, models, preferredModels: PREFERRED_MODELS, ...(RETRY_NOW_AFTER_MS !== undefined && { retryNowAfterMs: RETRY_NOW_AFTER_MS }), ...(BILLING_STOP_AFTER_MS !== undefined && { billingStopAfterMs: BILLING_STOP_AFTER_MS }) } })
-    if (result.view === view) effects.run(threadId, result.effects)
-    else commit({ threadId, effects: result.effects, update: (current) => ({ threads: { ...current.threads, [threadId]: result.view } }) })
+    if (result.view === view) effects.run(threadId, result.effects, result.away)
+    else commit({ threadId, effects: result.effects, away: result.away, update: (current) => ({ threads: { ...current.threads, [threadId]: result.view } }) })
     if (event.type === 'session.moved' && event.data.sessionID === view.sessionId) void loadModels(event.data.location.directory)
   }
 
@@ -239,6 +246,15 @@ export function createEventLoop({
     listened.set(threadId, reduce({ view, event, prefs: { verbosity: verbosityFromV1(null), models: {} } }).view)
   }
 
+  async function historyOurs(client: OpenCodeClient, { sessionId, threadId, held = [], at = Infinity, signal }: { sessionId: string; threadId: string; held?: readonly ThreadEvent[]; at?: number; signal?: AbortSignal }): Promise<boolean | null> {
+    if (!ownOnly(threadId)) return null
+    const list = await client.message.list({ sessionID: sessionId, type: 'user', order: 'desc', limit: 30 }, { signal }).catch((cause) => new OpenCodeError({ operation: 'read whose run it is', cause }))
+    if (list instanceof Error) return (logger.warn(`thread ${threadId}`, list), null)
+    const ahead = new Set(held.flatMap((event) => (event.type === 'session.inbox.delivered' ? [event.data.inboxID] : [])))
+    const prompts = [...list.data].reverse().filter((message) => !ahead.has(message.id) && message.time.created <= at)
+    return originsOf(prompts, { threadId, home }).at(-1) ?? null
+  }
+
   // A thread bound in an earlier run: its channel (for verbosity) and the
   // session's directory, then the held events in order.
   async function loadView(threadId: string): Promise<void> {
@@ -265,7 +281,8 @@ export function createEventLoop({
       const info = await client.session.get({ sessionID: sessionId }).catch((cause) => new OpenCodeError({ operation: 'read session directory', cause }))
       if (info instanceof Error) return info
       await loadModels(info.location.directory)
-      return { channelId, directory: info.location.directory }
+      const origin = besideHub ? newOrigin(threadId, channelId === threadId || (await historyOurs(client, { sessionId, threadId, held: entry.events }))) : undefined
+      return { channelId, directory: info.location.directory, origin }
     })()
     entry.loading = false
     if (loaded instanceof Error && entry.failures < LOAD_RETRIES) {
@@ -283,7 +300,7 @@ export function createEventLoop({
       return
     }
     if (!store.getState().threads[threadId]) {
-      const view = emptyView({ sessionId, channelId: loaded.channelId, directory: loaded.directory, isNew: false, coordinator: threadId === loaded.channelId, home, btws: btwsOf(threadId) })
+      const view = emptyView({ sessionId, channelId: loaded.channelId, directory: loaded.directory, isNew: false, coordinator: threadId === loaded.channelId, home, btws: btwsOf(threadId), origin: loaded.origin })
       commit({ threadId, update: (current) => ({ threads: { ...current.threads, [threadId]: view } }) })
     }
     for (const event of entry.events) fold(threadId, event)
@@ -396,7 +413,7 @@ export function createEventLoop({
         const [info, sessions] = await Promise.all([
           // A deleted session keeps its last known directory.
           client.session.get({ sessionID: root }, { signal }).catch(() => null),
-          Promise.all(sessionIds.map((sessionId) => readSession({ client, sessionId, isRoot: sessionId === root, signal }))),
+          Promise.all(sessionIds.map((sessionId) => readSession({ client, sessionId, isRoot: sessionId === root, threadId, at, signal }))),
         ])
         const failed = sessions.find((session) => session instanceof Error)
         if (failed instanceof Error) return failed
@@ -404,6 +421,9 @@ export function createEventLoop({
         if (directory) await loadModels(directory)
         const here = shells.filter(({ id, owner }) => view?.shells[id] !== undefined || (owner && sessionThreads[owner] === threadId))
         const times = await Promise.all(here.filter(({ id }) => !view?.shellTimes?.[id]).map(async ({ id, shell }) => [id, await timeOfCall(client, shell, signal)] as const))
+        const started = await Promise.all(here.filter(({ id, owner }) => ownOnly(threadId) && owner === root && view?.origin?.jobs[id] === undefined).map(async ({ id, shell }) => [id, (await historyOurs(client, { sessionId: root, threadId, at: shell.time.started, signal })) === true] as const))
+        const unseen = activeSessionIds.includes(root) || view?.origin?.ours === null || !ownOnly(threadId) || (info?.time.updated ?? 0) > (view?.seenAt ?? 0)
+        const ours = view?.origin && !view.coordinator && unseen ? await historyOurs(client, { sessionId: root, threadId, at, signal }) : undefined
         const event: ThreadSnapshot['event'] = {
           type: 'kimaki.snapshot',
           at,
@@ -411,6 +431,8 @@ export function createEventLoop({
           activeSessionIds,
           activeShellIds: here.map(({ id }) => id),
           shellTimes: Object.fromEntries(times),
+          ...(started.length > 0 && { jobs: Object.fromEntries(started) }),
+          ...(ours !== undefined && { ours }),
           sessions: sessions.filter((session): session is SessionSnapshot => !(session instanceof Error)),
           model: info?.model ? { providerID: info.model.providerID, id: info.model.id, ...(info.model.variant && { variant: info.model.variant }) } : null,
         }
@@ -423,16 +445,17 @@ export function createEventLoop({
     return results.filter((result): result is ThreadSnapshot => result !== null && !(result instanceof Error))
   }
 
-  async function readSession({ client, sessionId, isRoot, signal }: { client: OpenCodeClient; sessionId: string; isRoot: boolean; signal: AbortSignal }): Promise<OpenCodeError | SessionSnapshot> {
-    const [inbox, forms, permissions] = await Promise.all([
+  async function readSession({ client, sessionId, isRoot, threadId, at, signal }: { client: OpenCodeClient; sessionId: string; isRoot: boolean; threadId: string; at: number; signal: AbortSignal }): Promise<OpenCodeError | SessionSnapshot> {
+    const [inbox, forms, permissions, ours] = await Promise.all([
       isRoot ? client.session.inbox.list({ sessionID: sessionId }, { signal }).catch((e) => new OpenCodeError({ operation: 'session.inbox.list', cause: e })) : null,
       client.session.form.list({ sessionID: sessionId }, { signal }).catch((e) => new OpenCodeError({ operation: 'session.form.list', cause: e })),
       client.permission.list({ sessionID: sessionId }, { signal }).catch((e) => new OpenCodeError({ operation: 'permission.list', cause: e })),
+      besideHub && !isRoot && isTopSession(threadId, sessionId) ? historyOurs(client, { sessionId, threadId, at, signal }) : undefined,
     ])
     if (inbox instanceof Error) return inbox
     if (forms instanceof Error) return forms
     if (permissions instanceof Error) return permissions
-    return { sessionId, inbox, forms, permissions }
+    return { sessionId, inbox, forms, permissions, ...(ours !== undefined && { ours }) }
   }
 
   return {
@@ -486,7 +509,7 @@ export function createEventLoop({
           roots: { ...current.roots, [threadId]: sessionId },
           // A rebound thread (a gone session replaced) keeps routing its btws.
           sessionThreads: { ...current.sessionThreads, ...Object.fromEntries(btws.map((id) => [id, threadId])), [sessionId]: threadId },
-          threads: { ...current.threads, [threadId]: emptyView({ sessionId, channelId, directory, isNew, coordinator: threadId === channelId, home, btws }) },
+          threads: { ...current.threads, [threadId]: emptyView({ sessionId, channelId, directory, isNew, coordinator: threadId === channelId, home, btws, ...(besideHub && { origin: newOrigin(threadId, isNew || threadId === channelId || null) }) }) },
         }),
       })
       // Same synchronous turn as the routing change: no live event can come first.
@@ -549,8 +572,18 @@ export function createEventLoop({
       return store.getState().threads[threadId] ? undefined : listened.get(threadId)
     },
 
-    reconsiderIgnored(): void {
+    copyChanged(): void {
       ignoredSessions.clear()
+      const { threads } = store.getState()
+      for (const threadId of Object.keys(threads)) effects.run(threadId, [{ type: 'typing', on: conversationTyping({ threads, threadId, own: ownOnly(threadId) }) }], new Set())
+      const client = connection.client
+      if (!client) return
+      for (const [threadId, view] of Object.entries(threads)) {
+        if (!ownOnly(threadId)) continue
+        for (const sessionId of originUnknown(view)) void historyOurs(client, { sessionId, threadId }).then((ours) => {
+          if (store.getState().threads[threadId]) deliver(threadId, { type: 'kimaki.origin', sessionId, ours })
+        })
+      }
     },
 
     // Internal events (agent UI) go through the same fold as OpenCode events.

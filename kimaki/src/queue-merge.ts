@@ -76,7 +76,7 @@ export function createQueueMerge({ quietMs = QUIET_MS }: { quietMs?: number } = 
       })
       const look = setInterval(() => {
         for (const [threadId, view] of Object.entries(bot.store.getState().threads)) {
-          if (!queuedItems(view).some((item) => item.sent === 'agent' || item.parts)) continue
+          if (!queuedItems(view).some((item) => item.sent === 'agent' || item.sent === 'terminal' || item.parts)) continue
           void handOver(bot, { threadId, after: AGENTS_WAIT_MS }).then((result) => {
             if (result instanceof Error) logger.warn(`messages of agents in thread ${threadId}`, result)
             else if (result.handed > 0) logger.log(`${result.handed} messages of agents went into the run of thread ${threadId}`)

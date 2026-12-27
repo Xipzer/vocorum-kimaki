@@ -14,7 +14,7 @@ Start from this guide, then make the page as easy as you can for what the person
 up where that helps: a GIF or a short video of a motion, a before/after wipe, a live toggle, a
 slider, another interactive part. Two rules: never worse than this guide, and never a big,
 unfriendly departure from it (better, not different for its own sake). For a part the JSON has no
-field for, write the Briefing as a page of your own with the Workspace kit (`/kit/v2/kit.css` and
+field for, write the Briefing as a page of your own with the Workspace kit (`/kit/v3/kit.css` and
 `kit.js`; the JSON goes in `<script type="application/json" data-vk-briefing>`) and add the part
 beside it: the answers and the picture viewer still work. Reuse what the kit has before writing your
 own, and keep the look the kit's.

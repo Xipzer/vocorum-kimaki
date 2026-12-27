@@ -3,6 +3,8 @@ export const REPORT_BUGS = 'This Kimaki is changed for Vocorum: report its fault
 export const PLUGIN_NAME: string = 'vocorum-kimaki'
 export const SESSION_MARK: string = 'vocorum-kimaki'
 export const SKILL_PREFIX: string = 'vocorum-'
+export const TRANSCRIBES: string | null = null
+export const OPENCODE_MISSING: string | null = 'OpenCode 2 is not on this computer, and this Kimaki downloads nothing by itself. Install it with `npm i -g @opencode/cli`, or run `vocorum kimaki connect` again, then start this agent again.'
 export const SHOWING_CHANGES: string | null = `## showing diffs
 
 The user cannot see tool output. After editing files, say in plain words what you changed and where; a short excerpt in a code block is fine.

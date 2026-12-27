@@ -22,12 +22,15 @@ import {
   type StringSelectMenuInteraction,
   type ModalSubmitInteraction,
   type ButtonInteraction,
+  ButtonStyle,
 } from 'discord.js'
 import type { IntegrationInfo } from '@opencode/client'
 
 import { oc, type Bot } from '../bot.ts'
 import { ConfigError, DbError } from '../errors.ts'
 import { button, buttonRow, paginate, SELECT_PAGE_SIZE, selectedPage, selectRow } from '../format-parts.ts'
+import { tokenProfile, type Profile } from '../login-account.ts'
+import { loginFinished } from '../login-finished.ts'
 import { watchSignIn, whoAnswers } from '../signed-in.ts'
 import { replyError, resolveTarget, type InteractionRoutes } from '../interaction-context.ts'
 import { handleTranscriptionKeyModal, TRANSCRIPTION_KEY_MODAL, transcriptionKeyModal } from '../voice.ts'
@@ -88,6 +91,17 @@ function methods(provider: IntegrationInfo) {
   return [...options, ...credentials]
 }
 
+function signInMethod(provider: IntegrationInfo) {
+  const oauth = provider.methods.filter((method) => method.type === 'oauth')
+  return oauth.find((method) => method.id.endsWith('-headless')) ?? oauth[0]
+}
+
+class LoginFinishedError extends ConfigError {
+  constructor() {
+    super({ reason: 'This login needs a new sign-in (/login). The one in use stays.' })
+  }
+}
+
 async function connectKey(bot: Bot, { provider, key, directory }: { provider: string; key: string; directory: string }) {
   const result = await oc(bot, 'integration.connect.key', (client) =>
     client.integration.connect.key({ integrationID: provider, key, location: { directory } }),
@@ -118,8 +132,8 @@ async function statusText(bot: Bot, { provider, channelId, directory, status }: 
   return 'Login expired. Run /login again.'
 }
 
-// `kimaki login credential`: activate, remove or relabel a saved credential.
 export async function credential(bot: Bot, input: { id: string; operation: 'activate' | 'remove' | 'label'; label?: string }) {
+  if (input.operation === 'activate' && (await loginFinished(bot, input.id, { now: true })).finished) return new LoginFinishedError()
   const result = await oc(bot, `credential.${input.operation}`, (client) =>
     input.operation === 'label'
       ? client.credential.update({ credentialID: input.id, label: input.label ?? '' })
@@ -188,7 +202,6 @@ const MESSAGE_LIMIT = 1_900
 
 type OAuthEntry = { id: string; integrationID: string; label: string; active: boolean; access: string; expires: number; metadata: Record<string, unknown> }
 type FallbackBlock = { credentialID: string; modelID: string; until: number; reason: string }
-type Profile = { email?: string; plan?: string; user?: string }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -196,25 +209,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function text(value: unknown) {
   return typeof value === 'string' && value ? value : undefined
-}
-
-function jwtClaims(token: string) {
-  const claims = errore.try(() => JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')) as unknown, () => null)
-  return isRecord(claims) ? claims : undefined
-}
-
-// What the token itself says. `user` (issuer + subject) matches two logins of the same user
-// when the token has no email, like "Sign in with ChatGPT".
-function tokenProfile(entry: OAuthEntry): Profile {
-  const claims = jwtClaims(entry.access)
-  const openaiProfile = isRecord(claims?.['https://api.openai.com/profile']) ? claims['https://api.openai.com/profile'] : {}
-  const openaiAuth = isRecord(claims?.['https://api.openai.com/auth']) ? claims['https://api.openai.com/auth'] : {}
-  const subject = text(claims?.sub)
-  return {
-    email: text(entry.metadata.email) ?? text(claims?.email) ?? text(openaiProfile.email),
-    plan: text(openaiAuth.chatgpt_plan_type),
-    user: subject && `${text(claims?.iss) ?? ''} ${subject}`,
-  }
 }
 
 // Claude tokens are opaque: the email comes from the profile API Claude Code uses.
@@ -309,8 +303,8 @@ async function accounts(bot: Bot, directory: string) {
 
 // The login wizard: provider select ─▶ method select ─▶ key modal or OAuth buttons. One per bot.
 export function createLoginRoutes(): InteractionRoutes {
-  const told = new Set<string>()
   const wizards = new Map<string, LoginWizard>()
+  const told = new Set<string>()
 
   function remember(wizard: LoginWizard) {
     for (const [id, existing] of wizards) if (existing.expires < Date.now()) wizards.delete(id)
@@ -396,44 +390,68 @@ export function createLoginRoutes(): InteractionRoutes {
         return replyError(interaction, new ConfigError({ reason: 'Unknown credential' }))
       }
       const result = await credential(bot, { id: credentialId, operation: 'activate' })
+      const method = result instanceof LoginFinishedError && signInMethod(provider)
+      if (method) return startOAuth(bot, interaction, { id, wizard, provider, methodID: method.id })
       if (result instanceof Error) return replyError(interaction, result)
       wizards.delete(id)
       return interaction.editReply({ content: `Activated ${provider.name} credential`, components: [] })
     }
     if (value.startsWith('oauth:')) {
       await interaction.deferUpdate()
-      const method = provider.methods.find((candidate) => candidate.type === 'oauth' && candidate.id === value.slice(6))
-      if (!method || method.type !== 'oauth') return replyError(interaction, new ConfigError({ reason: 'Unknown login method' }))
-      const result = await oc(bot, 'integration.oauth.connect', (client) =>
-        client.integration.oauth.connect({ integrationID: provider.id, methodID: method.id, location: { directory: wizard.directory } }),
-      )
-      if (result instanceof Error) return replyError(interaction, result)
-      wizards.set(id, { ...wizard, attempt: result.data.attemptID })
-      const code = result.data.mode === 'code'
-      // Browser-callback methods (Sign in with ChatGPT) also take the redirect URL as code, for a
-      // browser on another device (OpenCode 2.3+).
-      // TODO: read `result.data.paste` directly once @opencode/client is past 2.0.29, whose types lack it.
-      const paste = !code && 'paste' in result.data && result.data.paste === true
-      const pasteHint = '-# If the browser is on another device, its last page fails to load. Copy that page URL and press Paste redirect URL.'
-      void watchSignIn(bot, {
-        request: { integrationID: provider.id, attemptID: result.data.attemptID, location: { directory: wizard.directory } },
-        open: () => !told.has(result.data.attemptID),
-        say: async (status) => interaction.editReply({ content: await statusText(bot, { provider, channelId: interaction.channelId, directory: wizard.directory, status }), components: [] }),
-      })
-      return interaction.editReply({
-        content: [result.data.url, result.data.instructions, ...(paste ? [pasteHint] : [])].join('\n'),
-        components: [
-          buttonRow([
-            button({ customId: `login_${code ? 'code' : 'check'}:${id}`, label: code ? 'Enter code' : 'Check login' }),
-            ...(paste ? [button({ customId: `login_paste:${id}`, label: 'Paste redirect URL' })] : []),
-            button({ customId: `login_cancel:${id}`, label: 'Cancel' }),
-          ]),
-        ],
-      })
+      return startOAuth(bot, interaction, { id, wizard, provider, methodID: value.slice(6) })
     }
     if (value === 'key') {
       await interaction.showModal(textModal({ customId: `login_key:${id}`, title: `Connect ${provider.name}`.slice(0, 45), inputId: 'key', label: 'API key' }))
     }
+  }
+
+  async function startOAuth(bot: Bot, interaction: StringSelectMenuInteraction | ButtonInteraction, { id, wizard, provider, methodID }: { id: string; wizard: LoginWizard; provider: IntegrationInfo; methodID: string }) {
+    const method = provider.methods.find((candidate) => candidate.type === 'oauth' && candidate.id === methodID)
+    if (!method || method.type !== 'oauth') return replyError(interaction, new ConfigError({ reason: 'Unknown login method' }))
+    const result = await oc(bot, 'integration.oauth.connect', (client) =>
+      client.integration.oauth.connect({ integrationID: provider.id, methodID: method.id, location: { directory: wizard.directory } }),
+    )
+    if (result instanceof Error) return replyError(interaction, result)
+    wizards.set(id, { ...wizard, attempt: result.data.attemptID })
+    const code = result.data.mode === 'code'
+    // Browser-callback methods (Sign in with ChatGPT) also take the redirect URL as code, for a
+    // browser on another device (OpenCode 2.3+).
+    // TODO: read `result.data.paste` directly once @opencode/client is past 2.0.29, whose types lack it.
+    const paste = !code && 'paste' in result.data && result.data.paste === true
+    const pasteHint = '-# If the browser is on another device, its last page fails to load. Copy that page URL and press Paste redirect URL.'
+    void watchSignIn(bot, {
+      request: { integrationID: provider.id, attemptID: result.data.attemptID, location: { directory: wizard.directory } },
+      open: () => !told.has(result.data.attemptID),
+      say: async (status) => interaction.editReply({ content: await statusText(bot, { provider, channelId: interaction.channelId, directory: wizard.directory, status }), components: [] }),
+    })
+    return interaction.editReply({
+      content: [result.data.url, result.data.instructions, ...(paste ? [pasteHint] : [])].join('\n'),
+      components: [
+        buttonRow([
+          button({ customId: `login_${code ? 'code' : 'check'}:${id}`, label: code ? 'Enter code' : 'Check login', style: ButtonStyle.Success }),
+          ...(paste ? [button({ customId: `login_paste:${id}`, label: 'Paste redirect URL', style: ButtonStyle.Success })] : []),
+          button({ customId: `login_cancel:${id}`, label: 'Cancel' }),
+        ]),
+      ],
+    })
+  }
+
+  async function startClick(bot: Bot, interaction: ButtonInteraction) {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral })
+    const target = await resolveTarget(bot, interaction.channelId)
+    if (target instanceof Error) return replyError(interaction, target)
+    const look = () => oc(bot, 'integration.get', (client) => client.integration.get({ integrationID: interaction.customId.split(':')[1] ?? '', location: { directory: target.directory } }))
+    let found = await look()
+    for (let poll = 0; poll < COMPLETE_POLLS && (found instanceof Error || !signInMethod(found.data)); poll++) {
+      await sleep(COMPLETE_POLL_MS)
+      found = await look()
+    }
+    if (found instanceof Error) return replyError(interaction, found)
+    const provider = found.data
+    const method = signInMethod(provider)
+    if (!method) return replyError(interaction, new ConfigError({ reason: 'No sign-in for this provider. Use /login.' }))
+    const wizard = { userId: interaction.user.id, directory: target.directory, provider, expires: Date.now() + TTL }
+    return startOAuth(bot, interaction, { id: remember(wizard), wizard, provider, methodID: method.id })
   }
 
   // The wizard of a modal, or null after an error reply.
@@ -553,7 +571,7 @@ export function createLoginRoutes(): InteractionRoutes {
       },
     },
     selects: { 'login_provider:': providerSelect, 'login_method:': methodSelect },
-    buttons: { 'login_code:': codeClick, 'login_paste:': pasteClick, 'login_check:': checkClick, 'login_cancel:': cancelClick },
+    buttons: { 'login_start:': startClick, 'login_code:': codeClick, 'login_paste:': pasteClick, 'login_check:': checkClick, 'login_cancel:': cancelClick },
     modals: {
       'login_key:': keyModal,
       'login_code:': codeModal,

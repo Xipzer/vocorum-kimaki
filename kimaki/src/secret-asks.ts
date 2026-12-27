@@ -5,6 +5,7 @@ import { fetchConversation, type Bot } from './bot.ts'
 import { ConfigError, DiscordError, OpenCodeError } from './errors.ts'
 import { hubJson, hubRequest, hubSender, transient } from './hub-sender.ts'
 import { createLogger } from './logger.ts'
+import { showsRun } from './discord-copy.ts'
 import { fanOutToPeers } from './mirror.ts'
 import { arrived, send } from './prompt.ts'
 import { HUB_SECRET_NAME } from './secret-name.ts'
@@ -52,7 +53,7 @@ export async function askSecrets(bot: Bot, { forwarded = false, ...input }: AskI
 
 export async function showAsked(bot: Bot, { sessionId, names, why, url }: { sessionId: string; names: readonly string[]; why?: string; url?: string }): Promise<Error | { shown: boolean }> {
   const threadId = bot.store.getState().sessionThreads[sessionId]
-  if (bot.hubGateway || !threadId) return { shown: false }
+  if (bot.hubGateway || !threadId || !showsRun(bot, threadId)) return { shown: false }
   const thread = await fetchConversation(bot, threadId)
   if (thread instanceof Error) return thread
   const reason = why ? ` ${/^(for|to)\b/i.test(why) ? '' : 'for '}${line(why)}` : ''

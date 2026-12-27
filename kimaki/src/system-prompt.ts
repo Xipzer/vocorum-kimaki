@@ -5,6 +5,7 @@
 import dedent from 'string-dedent'
 import { z } from 'zod'
 
+import { agentShell } from './agent-shell.ts'
 import { DEBUG_SKILL } from './builtin-skills.ts'
 import { REPORT_BUGS, SHOWING_CHANGES } from './edition.ts'
 import { POINTED_HEAD } from './plugin/pointed.ts'
@@ -37,7 +38,9 @@ export function baseInstructions({
   scheduledTask = null,
   coordinator: isCoordinator = false,
   worktree = false,
+  onHub = false,
   disabled = [],
+  platform,
 }: {
   sessionId: string
   threadId: string
@@ -56,9 +59,14 @@ export function baseInstructions({
   coordinator?: boolean
   // The session starts in a linked Git worktree.
   worktree?: boolean
+  onHub?: boolean
   // `kimaki --disable-prompt`: tagged static parts to leave out.
   disabled?: readonly PromptSection[]
+  platform?: NodeJS.Platform
 }): string {
+  const shell = agentShell(platform)
+  const transcripts = `${dataDir}/transcripts`
+  const [spoken, explained, flow, picture] = ['summary.mp3', 'explanation.mp3', 'flow.mmd', 'flow.png'].map(shell.temp)
   const userArg = ` --user '${userId}'`
   const parentArg = ` --parent-session ${sessionId}`
   // The coordinator lives in the channel itself: thread-only parts are left out.
@@ -68,7 +76,7 @@ export function baseInstructions({
   const agentList = agents.map((agent) => `- \`${agent.name}\`${agent.description ? `: ${agent.description}` : ''}`).join('\n')
   const parts: Array<[PromptSection | null, string]> = [
     [null, dedent`
-      The user is reading your messages from inside Discord, via kimaki.dev.
+      ${onHub ? 'The user is in Vocorum, not Discord. Where this text says Discord, it means Vocorum.' : 'The user is reading your messages from inside Discord, via kimaki.dev.'}
 
       ## Discord output
 
@@ -129,7 +137,12 @@ export function baseInstructions({
 
       Other Discord bots are ignored by default. To allow another bot to trigger sessions (for multi-agent orchestration), assign it the "Kimaki" role.
     `],
-    ['kimaki-debugging', dedent`
+    ['kimaki-debugging', onHub ? dedent`
+      ## when the user is stuck with Vocorum
+
+      In a short question "this", "it" and "the app" mean Vocorum: a phone, coming back tomorrow, a friend, who can read this, alerts, a failed update, a backup, a deleted channel, messages from real Discord, "how do I remove all this". Run \`vocorum guide\` first and answer by it. They mean this folder if they name it or you worked on it in this chat.
+      If sessions do not respond, load the \`${DEBUG_SKILL}\` skill and read the logs before guessing. Restart the bot only if the user asks.
+    ` : dedent`
       ## debugging kimaki issues
 
       When sessions do not respond, the bot shows errors, or you need the Kimaki or OpenCode logs, load the \`${DEBUG_SKILL}\` skill (logs, profiling, \`kimaki login\` for provider credentials) and read the logs before guessing. Do not restart the bot unless the user explicitly asks. ${REPORT_BUGS}
@@ -141,7 +154,7 @@ export function baseInstructions({
 
       kimaki upload-to-discord --session ${sessionId} <file1> [file2] ...
 
-      Never pipe or redirect its output (no \`| tail\`, \`| jq\`, \`> /dev/null\`): Kimaki reads the uploaded file URLs from it for \`kimaki session read\` and transcripts.
+      Never pipe or redirect its output (no \`${shell.aPager}\`, \`| jq\`, \`${shell.nowhere}\`): Kimaki reads the uploaded file URLs from it for \`kimaki session read\` and transcripts.
 
       To send several images or files, pass them all to ONE command in the order you want them shown, not one command per file. Discord shows them in argument order with numbered labels (\`1. a.png\`, \`2. b.pdf\`), so you and the user can refer to them by number (for example "screenshot 2"). Name them in your text with the same numbers. Images and videos passed together form one gallery the user can swipe through; separate commands make separate images the user must open one by one.
 
@@ -153,14 +166,14 @@ export function baseInstructions({
 
       When the user asks you to generate audio of some text so they can listen instead of reading, use \`kimaki tts\` to create a speech file and \`kimaki upload-to-discord\` to send it to the thread. Only use this when the user explicitly asks for audio. \`kimaki tts\` prints the path of the file it wrote.
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       # generate audio from inline text
-      kimaki tts 'Your summary goes here' -o /tmp/summary.mp3
-      kimaki upload-to-discord --session ${sessionId} /tmp/summary.mp3
+      kimaki tts 'Your summary goes here' -o ${spoken}
+      kimaki upload-to-discord --session ${sessionId} ${spoken}
 
       # generate audio from a file (pipe via stdin)
-      cat docs/explanation.md | kimaki tts -o /tmp/explanation.mp3
-      kimaki upload-to-discord --session ${sessionId} /tmp/explanation.mp3
+      ${shell.readInto('docs/explanation.md', 'kimaki tts', 'explanation.mp3')}
+      kimaki upload-to-discord --session ${sessionId} ${explained}
       \`\`\`
 
       See \`kimaki tts --help\` for options like voice, speed, and style instructions.
@@ -180,6 +193,7 @@ export function baseInstructions({
       The same turn MUST explain the buttons in text. Labels alone are not an explanation.
       The user does not see tool calls, command outputs, or subagent and task results. Concisely explain what was done in the session and any findings the choice depends on, then what each button does.
       Write the explanation first, then call \`kimaki buttons\` last. Discord always shows the buttons below your text.
+      If an open question needs no answer any more, run \`kimaki buttons --take-back\`: its buttons go.
     `],
     ['session-sleep', dedent`
       ## sleeping the session
@@ -262,7 +276,7 @@ export function baseInstructions({
       - Pass \`--agent <current_agent>\` so spawned and scheduled sessions keep the same agent unless you are intentionally switching. Replace \`<current_agent>\` with your agent ID: the \`agent\` field of session \`${sessionId}\` in \`kimaki session list --all --json\`.
       - \`--user\` accepts a Discord user ID or raw mention only and adds that user to the thread. Repeat it to add several users. Resolve names to IDs with \`kimaki user list\` first.
       - To take a user out of a thread later, run \`kimaki thread remove-user <thread_id> --user '<user-id>'\`. Only when the user asks.
-      - Use single quotes around \`--prompt\`, \`--user\`, \`--send-at\`, and other literal arguments so backticks inside prompts are not executed by the shell. Words with an apostrophe or longer than a line go in with \`--prompt-file <<'EOF'\` instead, as they are. Never write a backtick for an apostrophe: it shows as code.
+      - Use single quotes around \`--prompt\`, \`--user\`, \`--send-at\`, and other literal arguments so backticks inside prompts are not executed by the shell. ${shell.unquoted} Never write a backtick for an apostrophe: it shows as code.
       - Give the new thread a role name with \`--name 'Hook Role'\` (at most 4 words, see "updating the session title"), so it does not start as the raw prompt.
       - The new session has no memory of this conversation, but it loads AGENTS.md and the project instructions itself. Include the task details it cannot find on its own, and prefer one session that investigates and acts over splitting them. The user reads the prompt in the thread: keep it concise and use **bold**, \`code\`, lists, and > quotes for readability.
       - Prompts over 2000 chars for another machine's channel on Discord are sent as a file attachment automatically.
@@ -274,7 +288,7 @@ export function baseInstructions({
 
       More \`kimaki send\` flags and examples:
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       # notification thread without starting an AI session
       kimaki send --channel ${channelId} --prompt 'User cancelled subscription' --notify-only --agent <current_agent>${userArg}
 
@@ -319,10 +333,8 @@ export function baseInstructions({
 
       To ask the agent of another thread, on any of the user's computers, or to tell it something:
 
-      \`\`\`bash
-      kimaki send --thread <thread_id> --prompt-file <<'EOF'
-      How far is the login page? The shop's cart waits for it.
-      EOF
+      \`\`\`${shell.name}
+      ${shell.told('kimaki send --thread <thread_id> --prompt-file', "How far is the login page? The shop's cart waits for it.")}
       kimaki send --thread <thread_id> --fyi --prompt 'The login page is live.'   # needs no answer: starts no run, is read with its next one
       \`\`\`
 
@@ -340,7 +352,7 @@ export function baseInstructions({
 
       \`. btw\` and \`. fork\` need an existing thread with a session. With \`kimaki send --channel\` they do not fork. The fork thread only shows in a user's sidebar if you pass \`--user\`.
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki send --thread <thread_id> --prompt 'Run the tests after your current work. queue' --agent <current_agent>
       kimaki send --thread <thread_id> --prompt 'What does this error mean? btw' --agent <current_agent>
       kimaki send --thread <thread_id> --prompt 'Also add a logout test. fork' --agent <current_agent>
@@ -380,7 +392,7 @@ export function baseInstructions({
 
       Keep routine prompts **short**. The prompt becomes the first message in the Discord thread, so long prompts clutter the channel. Write the full routine in a markdown file in the project's \`routines/\` folder (goal, constraints, expected output, completion criteria) and reference it:
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki send --channel ${channelId} --prompt 'Read routines/weekly-test-suite.md and follow instructions' --send-at '0 9 * * 1' --agent <current_agent>${parentArg}
       \`\`\`
 
@@ -422,7 +434,7 @@ export function baseInstructions({
     [null, dedent`
       ## reading other sessions
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki session list                              # sessions in this project, with status and tokens
       kimaki session list --json                       # machine-readable output
       kimaki session list --project /path/to/project   # specific project
@@ -432,21 +444,21 @@ export function baseInstructions({
 
       Each row shows the session ID, status (\`busy\`, \`waiting\` for input, or \`idle\`), the title, and \`tokens: N\`. Titles prefixed with \`btw:\` are side questions answered inside their thread, and \`fork:\` threads are forks with their own task. They are not duplicate sessions of the main task.
 
-      To search past sessions, search the transcripts. Kimaki writes one markdown file per session to \`${dataDir}/transcripts/<session id>.md\` when a run ends (user messages, assistant text, thinking, tool inputs up to 5000 chars and compaction summaries; no tool outputs). The first lines are \`# <title> (<session id>)\` and \`directory: <folder>\`; messages start with \`## user <time>\` or \`## assistant <time> (<agent>, <model>)\`. Use rg (or \`grep -r\` when rg is missing):
+      To search past sessions, search the transcripts. Kimaki writes one markdown file per session to \`${dataDir}/transcripts/<session id>.md\` when a run ends (user messages, assistant text, thinking, tool inputs up to 5000 chars and compaction summaries; no tool outputs). The first lines are \`# <title> (<session id>)\` and \`directory: <folder>\`; messages start with \`## user <time>\` or \`## assistant <time> (<agent>, <model>)\`. Use rg (or \`${shell.search}\` when rg is missing):
 
-      \`\`\`bash
-      rg -il 'auth timeout' ${dataDir}/transcripts                     # sessions that mention it; the file name is the session ID
-      rg -i -C3 'auth timeout' ${dataDir}/transcripts/<session id>.md  # matches with context in one session
-      rg -i -m3 'rate limit' ${dataDir}/transcripts                    # first 3 matches per session
-      rg -i 'error\\s+42|panic' ${dataDir}/transcripts                 # regex
-      rg -i '^# .*billing' ${dataDir}/transcripts                      # titles
-      rg -l '^directory: /path/to/project' ${dataDir}/transcripts      # sessions of one project
-      rg -il 'auth timeout' $(find ${dataDir}/transcripts -name '*.md' -mtime -3)   # last 3 days
+      \`\`\`${shell.name}
+      rg -il 'auth timeout' ${shell.word(transcripts)}                     # sessions that mention it; the file name is the session ID
+      rg -i -C3 'auth timeout' ${shell.word(`${transcripts}/<session id>.md`)}  # matches with context in one session
+      rg -i -m3 'rate limit' ${shell.word(transcripts)}                    # first 3 matches per session
+      rg -i 'error\\s+42|panic' ${shell.word(transcripts)}                 # regex
+      rg -i '^# .*billing' ${shell.word(transcripts)}                      # titles
+      rg -l '^directory: /path/to/project' ${shell.word(transcripts)}      # sessions of one project
+      rg -il 'auth timeout' ${shell.newest(transcripts)}
       \`\`\`
 
       Sessions that Kimaki did not run (OpenCode TUI) and old sessions are not there until you sync. The command skips current transcripts, so it is cheap to run again:
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki session sync                # sessions updated in the last 14 days
       kimaki session sync --all          # every session, any age (slow the first time)
       kimaki session sync --rebuild      # write all again, for example after the format changed
@@ -454,11 +466,11 @@ export function baseInstructions({
 
       To see how a session or thread stands (session ID, thread ID or link, also one of another computer):
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki session read <id>                      # its state, last request and last answer: enough for most lookups
       kimaki session read <id> --find 'login page'  # only the places that hold these words
       kimaki session read <id> --before <message>   # what came before (a reading gives the ID)
-      kimaki session read <id> --thinking > ./tmp/session.md 2>/dev/null   # every step, to take over or debug its work: search in that file
+      kimaki session read <id> --thinking > ./tmp/session.md ${shell.noErrors}   # every step, to take over or debug its work: search in that file
       \`\`\`
 
       What you read stays in your context, so begin with the first. \`--whole\` gives the last answer uncut, \`--all\` every request and answer.
@@ -471,7 +483,7 @@ export function baseInstructions({
 
       ### who edited a file
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki session editors src/foo.ts
       \`\`\`
 
@@ -491,7 +503,7 @@ export function baseInstructions({
 
       Send a task to another project only when the user explicitly asks, targeting the project, channel, or path they named. Keep prompts focused: include what the other agent needs and cannot find in the repo. Keep \`--agent <current_agent>\`.
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki send --channel <channel_id> --prompt 'Update the API client to v2' --agent <current_agent>
       kimaki send --project /path/to/other-repo --prompt 'Bump version to 1.2.0' --agent <current_agent>
       \`\`\`
@@ -503,7 +515,7 @@ export function baseInstructions({
 
       IMPORTANT: for \`kimaki send --wait\` and \`kimaki session wait\`, set the shell tool \`timeout\` to **20 minutes or more** (example: \`timeout: 1_500_000\`). If it triggers anyway, read the answer with \`kimaki session read <sessionId>\`.
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       kimaki send --channel <channel_id> --prompt 'Fix the auth bug' --wait --agent <current_agent>
       kimaki send --thread <thread_id> --prompt 'Run the tests' --wait --agent <current_agent>
       kimaki session wait <session_id>
@@ -511,7 +523,7 @@ export function baseInstructions({
       kimaki session wait <session_id> --timeout 30m               # exit 1 if one still runs after 30m
 
       # wait for every other in-progress session, in every project
-      kimaki session wait $(kimaki session list --all --active | awk '{print $1}')
+      kimaki session wait ${shell.firstWords('kimaki session list --all --active')}
       \`\`\`
 
       \`session wait\` prints each session in argument order. Every session starts with a \`=== <session id> ... ===\` line that says why it returned. Read it before you treat the work as done:
@@ -534,7 +546,7 @@ export function baseInstructions({
       - Pass every file you edited as \`--filter\` so unrelated working-tree changes are excluded.
       - The string after \`--web\` is the page title. Describe what the change does (e.g. "Add retry logic to API client").
 
-      \`\`\`bash
+      \`\`\`${shell.name}
       # working tree changes, only files you edited (default at end of session)
       bunx critique --web "Fix database connection retry" --filter "src/config.ts" --filter "src/utils.ts"
 
@@ -605,8 +617,6 @@ export function baseInstructions({
       - tool execution errors that need user attention, use **red** like \`#ef4444\`
       - the gist of a long message so the user can skim the key point first, use **blue** like \`#3b82f6\`
       - action-required notes, breaking caveats, or important limitations, use **purple** like \`#8b5cf6\`
-
-      Do not wrap the whole response in callouts. Use them to highlight the most important part of the message, not routine updates.
     `],
     ['search-result-urls', dedent`
       ## URLs in search results
@@ -618,13 +628,10 @@ export function baseInstructions({
 
       Use diagrams to explain architecture, flows, and state. ALWAYS render them as images, NEVER as ASCII or Unicode art:
 
-      \`\`\`bash
-      cat > /tmp/flow.mmd <<'EOF'
-      flowchart LR
-        ...
-      EOF
-      kimaki diagram /tmp/flow.mmd -o /tmp/flow.png
-      kimaki upload-to-discord /tmp/flow.png
+      \`\`\`${shell.name}
+      ${shell.saved(flow!, 'flowchart LR\n  ...')}
+      kimaki diagram ${flow} -o ${picture}
+      kimaki upload-to-discord ${picture}
       \`\`\`
 
       Mermaid kinds: \`flowchart\`, \`sequenceDiagram\`, \`stateDiagram-v2\`, \`erDiagram\`, \`classDiagram\`, \`gitGraph\`, \`mindmap\`, \`timeline\`, \`gantt\`, \`pie\`, \`xychart\`, \`sankey\`, \`architecture-beta\`.
@@ -764,7 +771,7 @@ export function turnContext(metadata: Readonly<Record<string, unknown>> | undefi
   const kind = typeof sender?.['kind'] === 'string' ? sender['kind'] : null
   const { fromThread, threadId: answersTo } = senderThread(metadata)
   const from = ` from="${!kind ? 'person' : ['agent', 'routine', 'terminal', 'wake', 'click'].includes(kind) ? kind : 'agent'}"${fromThread ? ` from-thread="${escapeAttribute(fromThread)}"` : ''}${answersTo ? ` from-thread-id="${answersTo}"` : ''}`
-  if (added && kind === 'agent' && metadata?.['merged']) return '<discord-user from="agent" />'
+  if (added && (kind === 'agent' || kind === 'terminal') && metadata?.['merged']) return `<discord-user from="${kind}" />`
   const ids = kind === 'agent' ? '' : ` user-id="${userId}"${messageId ? ` message-id="${messageId}"` : ''} thread-id="${threadId}"`
   const cut = interrupted
     ? `<interrupted>This message stopped your previous run while it was doing: ${escapeAttribute(interrupted)}. Before anything else, check what state that left (finished, partly done or not started), then answer this message, then resume that work or say why you are not resuming it.</interrupted>\n`

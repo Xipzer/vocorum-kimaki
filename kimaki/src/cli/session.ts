@@ -8,7 +8,9 @@ import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { wrapJsonSchema, type Goke } from 'goke'
 
+import { agentShell } from '../agent-shell.ts'
 import { parseDuration } from '../duration.ts'
+import { onPath } from '../on-path.ts'
 import { callBot } from '../lock-server.ts'
 import { stripTurnContext } from '../system-prompt.ts'
 import { BotNotRunningError, OpenCodeError } from '../errors.ts'
@@ -92,7 +94,7 @@ export function registerSessionQueryCommands(cli: Goke) {
 
   cli.command('session wait [...ids]', 'Wait until every session is idle or waits for the user, then print each one and why it returned')
     .example('kimaki session wait ses_abc 1495130000000000000')
-    .example(`kimaki session wait $(kimaki session list --all --active | awk '{print $1}')`)
+    .example(`kimaki session wait ${agentShell().firstWords('kimaki session list --all --active')}`)
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('--timeout <duration>', 'Timeout, for example 30m or 2h; exit 1 when a session still runs')
     .action(async (ids, options) => {
@@ -147,7 +149,7 @@ export function registerSessionQueryCommands(cli: Goke) {
       printRows({ json: options.json, rows, line: (row) => `${row.sessionId} | ${row.title} | ${row.editedAt}` })
     })
 
-  cli.command('session diff', 'Upload the git diff of the session folder to critique.work and print the URL')
+  if (onPath('critique')) cli.command('session diff', 'Upload the git diff of the session folder to critique.work, a public address, and print the URL')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('-s, --session <id>', SESSION_HELP)
     .action(async (options) => {
@@ -245,6 +247,16 @@ export function registerSessionActionCommands(cli: Goke) {
         return action({ route: 'queue.remove', dataDir: options.dataDir, input: { ...target, inboxId: value } })
       })
   }
+  cli.command('session queue read', 'Let what other agents and scripts sent come to you now, before your next step, instead of waiting for it. Nothing to remove afterwards: each says in the chat when it was read')
+    .option('--data-dir <path>', DATA_DIR_HELP)
+    .option('-s, --session <id>', SESSION_HELP)
+    .option('--json', 'Output as JSON')
+    .action(async (options) => {
+      const result = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'queue.read', input: targetOrEnv(options.session) })
+      if (result instanceof Error) fail(result)
+      if (options.json) return printJson(result.data)
+      process.stdout.write(readLine(result.data))
+    })
   cli.command('session queue merge', 'Fold the queued messages into one prompt (each with sender and time); --auto on|off keeps doing it in this thread')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('-s, --session <id>', SESSION_HELP)
@@ -380,6 +392,12 @@ async function readChat({ threadId, missing }: { threadId: string; missing: Erro
   return null
 }
 
+export function readLine({ handed, waiting }: { handed: number; waiting: number }): string {
+  const count = (n: number) => `${n} ${n === 1 ? 'message' : 'messages'}`
+  const now = handed > 0 ? `${count(handed)} ${handed === 1 ? 'comes' : 'come'} into the run now, before its next step.` : 'Nothing comes into the run.'
+  return `${now}${waiting > 0 ? ` ${count(waiting)} ${waiting === 1 ? 'waits' : 'wait'} for its end.` : ''}\n`
+}
+
 export function queueLines(items: readonly unknown[], now: number): string {
   if (items.length === 0) return 'Nothing is queued.\n'
   const age = (ms: number) => (ms < 60_000 ? `${Math.max(0, Math.round(ms / 1000))}s` : ms < 3_600_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 3_600_000)}h`)
@@ -392,5 +410,5 @@ export function queueLines(items: readonly unknown[], now: number): string {
     const waited = typeof item.time?.created === 'number' ? `, ${age(now - item.time.created)} ago` : ''
     return `${index + 1}. ${who}${waited}: ${text.length > 100 ? `${text.slice(0, 99)}…` : text || '(no text)'}${files}\n   remove: kimaki session queue remove ${String(item.id)}`
   })
-  return `${lines.join('\n')}\n`
+  return `${lines.join('\n')}\nWhat agents and scripts sent, whole and at once: kimaki session queue read\n`
 }

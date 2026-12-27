@@ -79,6 +79,7 @@ export function registerSendCommand(cli: Goke) {
         input: {
           ...input, wait, sendAt: options.sendAt, preRun: options.preRun, allowConcurrency: options.allowConcurrency,
           senderSessionId: process.env['OPENCODE_SESSION_ID'] || undefined,
+          ...(!process.stdin.isTTY && !process.stdout.isTTY && !process.stderr.isTTY && { script: true }),
         },
       })
       if (result instanceof BotNotRunningError) {
@@ -118,7 +119,7 @@ export function registerSendCommand(cli: Goke) {
 function promptFrom(file: string): string | Error {
   const from = file === '' || file === '-' ? null : path.resolve(file)
   try {
-    return fs.readFileSync(from ?? 0, 'utf8').trimEnd()
+    return fs.readFileSync(from ?? 0, 'utf8').replace(/^\uFEFF/, '').trimEnd()
   } catch (cause) {
     return new Error(`--prompt-file cannot be read: ${from ?? 'standard input'}`, { cause })
   }
