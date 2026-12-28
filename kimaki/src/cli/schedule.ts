@@ -175,6 +175,11 @@ async function sendOverSsh({ host, dataDir, prompt }: { host: string; dataDir: s
   const answer = first ? (JSON.parse(first) as { threadId?: unknown; sessionId?: unknown }) : null
   if (!self || !answer || typeof answer.threadId !== 'string') return null
   const sessionId = typeof answer.sessionId === 'string' ? answer.sessionId : `thread:${answer.threadId}`
+  const wrote = await callBot({
+    dataDir: dataDirOrDefault(dataDir), route: 'session.wrote', signal: AbortSignal.timeout(10_000),
+    input: { sessionId: self, to: answer.threadId, ...(typeof answer.sessionId === 'string' && { asker: answer.sessionId }), text: prompt, ...(process.argv.includes('--fyi') && { quiet: true }) },
+  })
+  if (wrote instanceof Error) process.stderr.write(`sent, but the bot here does not know it: ${wrote.message}\n`)
   const linked = await callBot({
     dataDir: dataDirOrDefault(dataDir),
     route: 'session.links',

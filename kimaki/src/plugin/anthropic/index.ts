@@ -53,7 +53,9 @@ export class AnthropicOAuthError extends errore.createTaggedError({
   message: 'Claude Pro/Max login failed: $reason',
 }) {}
 
-async function requestToken({ body, methodID }: { body: Record<string, string>; methodID: Integration.MethodID }) {
+const SECRET = ['code', 'state', 'code_verifier', 'refresh_token']
+const without = (sent: Record<string, string>, text: string) => SECRET.reduce((words, key) => (sent[key] ? words.replaceAll(sent[key], '…') : words), text)
+export async function requestToken({ body, methodID }: { body: Record<string, string>; methodID: Integration.MethodID }) {
   const response = await fetch(TOKEN_URL, {
     method: 'POST',
     // OpenCode sets `user-agent: opencode/...` on every fetch; the token endpoint answers 429 to it.
@@ -62,7 +64,7 @@ async function requestToken({ body, methodID }: { body: Record<string, string>; 
   }).catch((cause) => new AnthropicOAuthError({ reason: 'token request failed', cause }))
   if (response instanceof Error) return response
   const text = await response.text().catch(() => '')
-  if (!response.ok) return new AnthropicOAuthError({ reason: `token endpoint returned ${response.status}: ${text}` })
+  if (!response.ok) return new AnthropicOAuthError({ reason: `token endpoint returned ${response.status}: ${without(body, text)}` })
   const json = errore.try(() => JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number; refresh_token_expires_in?: unknown; account?: { email_address?: string } })
   if (json instanceof Error) return new AnthropicOAuthError({ reason: 'token response is not JSON', cause: json })
   if (!json.access_token || !json.refresh_token || !json.expires_in) return new AnthropicOAuthError({ reason: 'token response has no tokens' })
@@ -154,7 +156,7 @@ const authorize = () =>
     return {
       mode: 'auto' as const,
       url,
-      instructions: 'Authorize in the browser. The login finishes by itself.',
+      instructions: 'Open the link and sign in. It finishes by itself.',
       callback: Effect.promise(() => callbackServer.code).pipe(Effect.flatMap((code) => exchange({ code, methodID: METHOD_ID }))),
     }
   })
@@ -165,7 +167,7 @@ const authorizeHeadless = () =>
     return {
       mode: 'code' as const,
       url,
-      instructions: 'Authorize in the browser. The last page (localhost:53692) does not load: copy its full URL and paste it here.',
+      instructions: 'Open the link and sign in. The last page (localhost:53692) does not load: copy its address and paste it here.',
       callback: (input: string) => {
         const pasted = parseAuthorizationInput(input)
         if (pasted.state !== undefined && pasted.state !== state) return Effect.fail(new AnthropicOAuthError({ reason: 'wrong state in the pasted text. Start the login again.' }))
@@ -185,7 +187,7 @@ export const requestRefreshAt = (url: string) => async (refreshToken: string, si
   if (response instanceof RefreshFailure) return response
   const text = await response.text().catch(() => null)
   if (text === null) return new RefreshFailure('token request failed', false)
-  if (!response.ok) return new RefreshFailure(`token endpoint returned ${response.status}: ${text}`, response.status >= 400 && response.status < 500 && /invalid_grant|invalid_client|unauthorized_client/.test(text))
+  if (!response.ok) return new RefreshFailure(`token endpoint returned ${response.status}: ${without({ refresh_token: refreshToken }, text)}`, response.status >= 400 && response.status < 500 && /invalid_grant|invalid_client|unauthorized_client/.test(text))
   const json = errore.try(() => JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number; refresh_token_expires_in?: unknown })
   if (json instanceof Error) return new RefreshFailure('token response is not JSON', false, { cause: json })
   if (!json.access_token || !json.expires_in) return new RefreshFailure('token response has no tokens', false)

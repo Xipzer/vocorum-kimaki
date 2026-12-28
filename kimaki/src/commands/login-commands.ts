@@ -31,6 +31,7 @@ import { ConfigError, DbError } from '../errors.ts'
 import { button, buttonRow, paginate, SELECT_PAGE_SIZE, selectedPage, selectRow } from '../format-parts.ts'
 import { tokenProfile, type Profile } from '../login-account.ts'
 import { loginFinished } from '../login-finished.ts'
+import { everywhereButton, EVERYWHERE } from '../sign-ins.ts'
 import { watchSignIn, whoAnswers } from '../signed-in.ts'
 import { replyError, resolveTarget, type InteractionRoutes } from '../interaction-context.ts'
 import { handleTranscriptionKeyModal, TRANSCRIPTION_KEY_MODAL, transcriptionKeyModal } from '../voice.ts'
@@ -86,7 +87,7 @@ function methods(provider: IntegrationInfo) {
     return []
   })
   const credentials = provider.connections.flatMap((connection) =>
-    connection.type === 'credential' ? [{ label: `Activate ${connection.label}`.slice(0, 100), value: `credential:${connection.id}` }] : [],
+    connection.type === 'credential' ? [{ label: `Use ${connection.label}`.slice(0, 100), value: `credential:${connection.id}` }] : [],
   )
   return [...options, ...credentials]
 }
@@ -123,7 +124,12 @@ async function finishOAuth(bot: Bot, { request, code }: { request: { integration
     if (result.data.status !== 'pending') return result.data
     await sleep(COMPLETE_POLL_MS)
   }
-  return new ConfigError({ reason: 'Login still pending. Check it again in a moment.' })
+  return new ConfigError({ reason: 'Not signed in yet. Check again in a moment.' })
+}
+
+async function overWith(bot: Bot, input: Parameters<typeof statusText>[1]) {
+  const [content, components] = await Promise.all([statusText(bot, input), input.status.status === 'complete' ? everywhereButton(bot, input.provider.id) : []])
+  return { content, components }
 }
 
 async function statusText(bot: Bot, { provider, channelId, directory, status }: { provider: IntegrationInfo; channelId: string; directory: string; status: { status: string; message?: string } }) {
@@ -354,8 +360,8 @@ export function createLoginRoutes(): InteractionRoutes {
     if (options instanceof Error) return replyError(interaction, options)
     const id = remember({ userId: interaction.user.id, directory: target.directory, provider: null, expires: Date.now() + TTL })
     await interaction.editReply({
-      content: 'Connect a provider. Credentials are stored by OpenCode, not Kimaki.',
-      components: [selectRow({ customId: `login_provider:${id}`, placeholder: 'Provider', options: paginate(options, 0) })],
+      content: 'Which AI plan do you have? If you have a key instead, choose who it is from. Your login stays on the computer your agent runs on.',
+      components: [selectRow({ customId: `login_provider:${id}`, placeholder: 'Choose your AI', options: paginate(options, 0) })],
     })
   }
 
@@ -370,10 +376,10 @@ export function createLoginRoutes(): InteractionRoutes {
     if (provider instanceof Error) return replyError(interaction, provider)
     wizards.set(id, { ...wizard, provider: provider.data })
     const options = methods(provider.data)
-    if (!options.length) return replyError(interaction, new ConfigError({ reason: 'No interactive login method. This integration uses environment credentials.' }))
+    if (!options.length) return replyError(interaction, new ConfigError({ reason: `${provider.data.name} has no sign-in here: it takes its key from a variable on that computer.` }))
     await interaction.editReply({
-      content: `Connect ${provider.data.name}`,
-      components: [selectRow({ customId: `login_method:${id}`, placeholder: 'Login method', options: paginate(options, 0) })],
+      content: `How do you want to sign in to ${provider.data.name}?`,
+      components: [selectRow({ customId: `login_method:${id}`, placeholder: 'Choose a way', options: paginate(options, 0) })],
     })
   }
 
@@ -394,14 +400,14 @@ export function createLoginRoutes(): InteractionRoutes {
       if (method) return startOAuth(bot, interaction, { id, wizard, provider, methodID: method.id })
       if (result instanceof Error) return replyError(interaction, result)
       wizards.delete(id)
-      return interaction.editReply({ content: `Activated ${provider.name} credential`, components: [] })
+      return interaction.editReply({ content: `${provider.name} now uses this login.`, components: [] })
     }
     if (value.startsWith('oauth:')) {
       await interaction.deferUpdate()
       return startOAuth(bot, interaction, { id, wizard, provider, methodID: value.slice(6) })
     }
     if (value === 'key') {
-      await interaction.showModal(textModal({ customId: `login_key:${id}`, title: `Connect ${provider.name}`.slice(0, 45), inputId: 'key', label: 'API key' }))
+      await interaction.showModal(textModal({ customId: `login_key:${id}`, title: `Sign in to ${provider.name}`.slice(0, 45), inputId: 'key', label: 'API key' }))
     }
   }
 
@@ -418,18 +424,18 @@ export function createLoginRoutes(): InteractionRoutes {
     // browser on another device (OpenCode 2.3+).
     // TODO: read `result.data.paste` directly once @opencode/client is past 2.0.29, whose types lack it.
     const paste = !code && 'paste' in result.data && result.data.paste === true
-    const pasteHint = '-# If the browser is on another device, its last page fails to load. Copy that page URL and press Paste redirect URL.'
+    const pasteHint = '-# If your browser is on another device, its last page does not load. Copy the address of that page and press Paste address.'
     void watchSignIn(bot, {
       request: { integrationID: provider.id, attemptID: result.data.attemptID, location: { directory: wizard.directory } },
       open: () => !told.has(result.data.attemptID),
-      say: async (status) => interaction.editReply({ content: await statusText(bot, { provider, channelId: interaction.channelId, directory: wizard.directory, status }), components: [] }),
+      say: async (status) => interaction.editReply(await overWith(bot, { provider, channelId: interaction.channelId, directory: wizard.directory, status })),
     })
     return interaction.editReply({
       content: [result.data.url, result.data.instructions, ...(paste ? [pasteHint] : [])].join('\n'),
       components: [
         buttonRow([
           button({ customId: `login_${code ? 'code' : 'check'}:${id}`, label: code ? 'Enter code' : 'Check login', style: ButtonStyle.Success }),
-          ...(paste ? [button({ customId: `login_paste:${id}`, label: 'Paste redirect URL', style: ButtonStyle.Success })] : []),
+          ...(paste ? [button({ customId: `login_paste:${id}`, label: 'Paste address', style: ButtonStyle.Success })] : []),
           button({ customId: `login_cancel:${id}`, label: 'Cancel' }),
         ]),
       ],
@@ -465,7 +471,7 @@ export function createLoginRoutes(): InteractionRoutes {
     }
     const provider = wizard.provider
     if (!provider) {
-      await replyError(interaction, new ConfigError({ reason: 'Choose a provider with /login first' }))
+      await replyError(interaction, new ConfigError({ reason: 'Run /login first and choose your AI' }))
       return null
     }
     return { id, wizard, provider }
@@ -492,7 +498,7 @@ export function createLoginRoutes(): InteractionRoutes {
     const result = await finishOAuth(bot, { request, code })
     if (result instanceof Error) return replyError(interaction, result)
     wizards.delete(id)
-    return interaction.editReply({ content: await statusText(bot, { provider, channelId: interaction.channelId ?? '', directory: wizard.directory, status: result }) })
+    return interaction.editReply(await overWith(bot, { provider, channelId: interaction.channelId ?? '', directory: wizard.directory, status: result }))
   }
 
   // The OAuth attempt of a button, or null after an error reply.
@@ -514,14 +520,14 @@ export function createLoginRoutes(): InteractionRoutes {
   async function codeClick(_bot: Bot, interaction: ButtonInteraction) {
     const found = await attemptOf(interaction)
     if (!found) return
-    return interaction.showModal(textModal({ customId: `login_code:${found.id}`, title: 'Authorization code', inputId: 'code', label: 'Code' }))
+    return interaction.showModal(textModal({ customId: `login_code:${found.id}`, title: 'Enter code', inputId: 'code', label: 'The code that page shows' }))
   }
 
   // The pasted redirect URL goes through the same modal: OpenCode completes it like a code.
   async function pasteClick(_bot: Bot, interaction: ButtonInteraction) {
     const found = await attemptOf(interaction)
     if (!found) return
-    return interaction.showModal(textModal({ customId: `login_code:${found.id}`, title: 'Redirect URL', inputId: 'code', label: 'URL of the page that failed to load' }))
+    return interaction.showModal(textModal({ customId: `login_code:${found.id}`, title: 'Paste address', inputId: 'code', label: 'Address of the page that did not load' }))
   }
 
   async function cancelClick(bot: Bot, interaction: ButtonInteraction) {
@@ -543,17 +549,17 @@ export function createLoginRoutes(): InteractionRoutes {
     if (result instanceof Error) return replyError(interaction, result)
     const status = result.data
     if (status.status === 'pending') {
-      return interaction.followUp({ content: 'Login still pending. Finish authorization, then check again.', flags: MessageFlags.Ephemeral })
+      return interaction.followUp({ content: 'Not signed in yet. Finish on that page, then check again.', flags: MessageFlags.Ephemeral })
     }
     wizards.delete(found.id)
     told.add(found.request.attemptID)
-    return interaction.editReply({ content: await statusText(bot, { provider: found.provider, channelId: interaction.channelId, directory: found.request.location.directory, status }), components: [] })
+    return interaction.editReply(await overWith(bot, { provider: found.provider, channelId: interaction.channelId, directory: found.request.location.directory, status }))
   }
 
   return {
     admin: true,
     commands: {
-      login: { definition: new SlashCommandBuilder().setName('login').setDescription('Connect an OpenCode provider'), run: loginCommand },
+      login: { definition: new SlashCommandBuilder().setName('login').setDescription('Sign in to your AI plan, or add a key'), run: loginCommand },
       accounts: {
         definition: new SlashCommandBuilder().setName('accounts').setDescription('Show saved OAuth logins: email, active account, fallback blocks, expired tokens'),
         run: async (bot, interaction) => {
@@ -571,7 +577,7 @@ export function createLoginRoutes(): InteractionRoutes {
       },
     },
     selects: { 'login_provider:': providerSelect, 'login_method:': methodSelect },
-    buttons: { 'login_start:': startClick, 'login_code:': codeClick, 'login_paste:': pasteClick, 'login_check:': checkClick, 'login_cancel:': cancelClick },
+    buttons: { 'login_start:': startClick, 'login_code:': codeClick, 'login_paste:': pasteClick, 'login_check:': checkClick, 'login_cancel:': cancelClick, [EVERYWHERE]: async (_bot, interaction) => void (await interaction.deferUpdate()) },
     modals: {
       'login_key:': keyModal,
       'login_code:': codeModal,

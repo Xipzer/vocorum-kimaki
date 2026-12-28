@@ -36,6 +36,7 @@ import { noteWorkerStarted } from './coordinator.ts'
 import { copyOf, runsShown, titleShown, untitled } from './discord-copy.ts'
 import { ConfigError, DbError, DiscordError, OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import { asSubtext, SILENT_MESSAGE_FLAGS } from './format-parts.ts'
+import { hubHasFriendJobs } from './friend-jobs.ts'
 import { isPeerMarker } from './mirror.ts'
 import { createLogger } from './logger.ts'
 import type { OpenCodeClient, OpencodeEndpoint } from './opencode-server.ts'
@@ -446,6 +447,7 @@ async function putInstructions(
     coordinator: conversation.id === channel.id,
     worktree,
     onHub: !!bot.hubGateway,
+    friends: hubHasFriendJobs(bot),
     disabled: bot.disabledPrompt,
   })
   const put = await oc(bot, 'instructions.entry.put', (client) =>

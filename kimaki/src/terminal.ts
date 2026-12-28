@@ -10,6 +10,7 @@ import WebSocket from 'ws'
 
 import type { Bot } from './bot.ts'
 import { createLogger } from './logger.ts'
+import { consoleBuild, endWindowsShell, ownOutput, powershells, powershellSetup, quietPty, windowsCrash, windowsEnvironment, windowsSays, windowsTry } from './terminal-windows.ts'
 
 const logger = createLogger('TERMINAL')
 
@@ -60,14 +61,15 @@ export type Pty = {
   kill(signal?: string): void
   onData(listener: (data: string) => void): void
   onExit(listener: (event: { exitCode: number; signal?: number }) => void): void
+  gone?: boolean
 }
 export type SpawnPty = (file: string, args: string[], options: { cols: number; rows: number; cwd: string; env: Record<string, string>; name: string }) => Pty
 
 const TRY_MS = 15_000
 const TRY_AGAIN_MS = 5 * 60_000
-type Runs = 'runs' | 'crashes' | 'not here'
+type Runs = 'runs' | 'crashes' | 'not here' | 'admin' | 'locked'
 export type NativePart = ReturnType<typeof nativePart>
-export function nativePart({ find = () => createRequire(import.meta.url).resolve('node-pty'), node = process.execPath, limitMs = TRY_MS }: { find?: () => string; node?: string; limitMs?: number } = {}) {
+export function nativePart({ find = () => createRequire(import.meta.url).resolve('node-pty'), node = process.execPath, limitMs = TRY_MS, platform = process.platform }: { find?: () => string; node?: string; limitMs?: number; platform?: NodeJS.Platform } = {}) {
   const keptIn = () => path.join(path.dirname(switchFile()), 'terminal-part.json')
   let said: Runs | null = null
   function found(): { file: string; key: string } | null {
@@ -82,7 +84,7 @@ export function nativePart({ find = () => createRequire(import.meta.url).resolve
   const kept = (): Record<string, unknown> => { try { return Object(JSON.parse(fs.readFileSync(keptIn(), 'utf8'))) } catch { return {} } }
   function keep(key: string, runs: Runs | null): Runs | null {
     said = runs
-    if (runs === null || runs === 'not here') return runs
+    if (runs !== 'crashes' && (runs !== 'runs' || platform === 'win32')) return runs
     try {
       fs.mkdirSync(path.dirname(keptIn()), { recursive: true, mode: 0o700 })
       const others = Object.entries(kept()).filter(([other]) => other !== key).slice(-4)
@@ -90,9 +92,9 @@ export function nativePart({ find = () => createRequire(import.meta.url).resolve
     } catch (error) { logger.warn(`not kept whether a terminal can run here: ${error instanceof Error ? error.message : 'unknown'}`) }
     return runs
   }
-  const args = (file: string) => ['-e', `require(${JSON.stringify(file)}); process.exit(0)`]
+  const args = (file: string) => ['-e', platform === 'win32' ? windowsTry(file, ownShell({ platform }) ?? '') : `require(${JSON.stringify(file)}); process.exit(0)`]
   const read = (code: number | null, signal: string | null): Runs | null => (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGHUP' ? null
-    : code === 0 ? 'runs' : signal === null || signal === 'SIGKILL' ? 'not here' : 'crashes')
+    : code === 0 ? 'runs' : platform === 'win32' ? windowsSays(code) ?? (windowsCrash(code) ? 'crashes' : 'not here') : signal === null || signal === 'SIGKILL' ? 'not here' : 'crashes')
 
   return {
     known(): Runs | null {
@@ -106,7 +108,7 @@ export function nativePart({ find = () => createRequire(import.meta.url).resolve
       const part = found()
       if (!part) return Promise.resolve('not here')
       return new Promise((resolve) => {
-        const child = spawnChild(node, args(part.file), { stdio: 'ignore' })
+        const child = spawnChild(node, args(part.file), { stdio: 'ignore', windowsHide: true })
         let late = false
         const over = () => { late = true; child.kill('SIGKILL') }
         const timer = setTimeout(over, limitMs)
@@ -121,12 +123,17 @@ export function nativePart({ find = () => createRequire(import.meta.url).resolve
       if (before === 'runs' || (before === 'crashes' && !afresh)) return before
       const part = found()
       if (!part) return 'not here'
-      const { status, signal, error } = spawnSync(node, args(part.file), { stdio: 'ignore', timeout: limitMs, killSignal: 'SIGKILL' })
+      const { status, signal, error } = spawnSync(node, args(part.file), { stdio: 'ignore', timeout: limitMs, killSignal: 'SIGKILL', windowsHide: true })
       return error ? null : keep(part.key, read(status, signal))
     },
     load(): SpawnPty | Error {
       if (this.known() !== 'runs') return new Error('node-pty is not here, or did not run in a process of its own')
-      try { return (createRequire(import.meta.url)(find()) as { spawn: SpawnPty }).spawn } catch (error) {
+      try {
+        const file = find(), { spawn } = createRequire(import.meta.url)(file) as { spawn: SpawnPty }
+        if (platform !== 'win32') return spawn
+        ownOutput(file)
+        return quietPty(spawn)
+      } catch (error) {
         return new Error(`node-pty does not load: ${error instanceof Error ? error.message.slice(0, 120) : 'unknown'}`)
       }
     },
@@ -134,31 +141,46 @@ export function nativePart({ find = () => createRequire(import.meta.url).resolve
 }
 const ownPart = nativePart()
 
-export function terminalMissing({ platform = process.platform, runs = () => ownPart.known(), shell = ownShell() }: { platform?: NodeJS.Platform; runs?: () => Runs | null; shell?: string | null } = {}): string | null {
-  if (platform === 'win32') return 'There is no terminal for Windows in Kimaki yet.'
-  if (!shell) return 'The terminal is not available on this computer: it needs bash or zsh.'
+type Lacks = 'old' | 'shell' | 'trying' | 'admin' | 'locked' | 'part'
+const LACKS: Record<Lacks, string> = {
+  old: 'There is no terminal on this computer: it needs Windows 10 of autumn 2018 (version 1809) or newer.',
+  shell: 'The terminal is not available on this computer: it needs bash or zsh.',
+  trying: 'It is not known yet whether a terminal can run on this computer: it is being tried.',
+  admin: 'There is no terminal on this computer while Kimaki runs as an administrator: start it as your own user.',
+  locked: 'There is no terminal on this computer: whoever manages it has restricted PowerShell, so the lines it runs could not be listed.',
+  part: 'The terminal is not available on this computer: a part it needs, node-pty, is missing or does not run here.',
+}
+export function terminalLacks({ platform = process.platform, release = os.release(), runs = () => ownPart.known(), shell = ownShell({ platform }) }: { platform?: NodeJS.Platform; release?: string; runs?: () => Runs | null; shell?: string | null } = {}): Lacks | null {
+  if (platform === 'win32' && !consoleBuild(release)) return 'old'
+  if (!shell) return platform === 'win32' ? 'part' : 'shell'
   const part = runs()
-  if (part === null) return 'It is not known yet whether a terminal can run on this computer: it is being tried.'
-  return part === 'runs' ? null : 'The terminal is not available on this computer: a part it needs, node-pty, is missing or does not run here.'
+  return part === null ? 'trying' : part === 'runs' ? null : part === 'admin' || part === 'locked' ? part : 'part'
+}
+export function terminalMissing(asked?: Parameters<typeof terminalLacks>[0]): string | null {
+  const lacks = terminalLacks(asked)
+  return lacks && LACKS[lacks]
 }
 export const terminalMissingNow = (afresh: boolean): string | null => terminalMissing({ runs: () => ownPart.lookNow({ afresh }) })
 
-export const terminalFeatures = (missing = terminalMissing()): string[] =>
-  missing ? [] : [...(terminalEnabled() ? ['terminal'] : []), ...(KEEP ? ['terminal-keep'] : []), ...(terminalFromApp() ? ['terminal-switch'] : [])]
+export const terminalFeatures = (lacks = terminalLacks()): string[] =>
+  lacks ? [`terminal-lacks-${lacks}`] : [...(terminalEnabled() ? ['terminal'] : []), ...(KEEP ? ['terminal-keep'] : []), ...(terminalFromApp() ? ['terminal-switch'] : [])]
 
 
-export function ownShell({ shell = process.platform === 'win32' ? null : os.userInfo().shell, there = fs.existsSync }: { shell?: string | null; there?: (file: string) => boolean } = {}): string | null {
+export function ownShell({ platform = process.platform, shell = platform === 'win32' ? null : os.userInfo().shell, there = fs.existsSync }: { platform?: NodeJS.Platform; shell?: string | null; there?: (file: string) => boolean } = {}): string | null {
+  if (platform === 'win32') return powershells().find((file) => there(file)) ?? null
   if (shell && /^(bash|zsh)$/.test(path.basename(shell)) && there(shell)) return shell
   return [...(process.platform === 'darwin' ? ['/bin/zsh'] : []), '/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash', '/run/current-system/sw/bin/bash', '/bin/zsh', '/usr/bin/zsh'].find((file) => there(file)) ?? null
 }
 
 export function cleanEnvironment(extra: Record<string, string> = {}): Record<string, string> {
+  if (process.platform === 'win32') return { ...windowsEnvironment(), TERM: 'xterm-256color', ...extra }
   const { username } = os.userInfo()
   const base = process.platform === 'darwin' ? '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin' : '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
   return { HOME: os.homedir(), USER: username, LOGNAME: username, SHELL: ownShell() ?? '/bin/sh', PATH: base, LANG: process.env['LANG'] || 'en_GB.UTF-8', TERM: 'xterm-256color', ...extra }
 }
 
 export function shellSetup(shell: string, dir: string, log: string): { file: string; args: string[]; env: Record<string, string> } {
+  if (path.win32.extname(shell) === '.exe') return powershellSetup(shell, log)
   const quoted = `'${log.replace(/'/g, `'\\''`)}'`
   if (path.basename(shell) === 'zsh') {
     const source = (name: string) => `[ -f "$HOME/${name}" ] && ZDOTDIR="$HOME" . "$HOME/${name}"`
@@ -266,7 +288,7 @@ export function createTerminal({ spawnPty, idleMs = IDLE_MS, totalMs = TOTAL_MS,
     if (!terminalEnabled()) return say(ws, 'TERMINAL_END', { session: number, error: 'machine_off' })
     const without = noTerminal(), spawn = without ? null : spawnPty ?? part.load(), shell = ownShell()
     if (without || !spawn || spawn instanceof Error || !shell) {
-      logger.warn(without ?? (spawn instanceof Error ? spawn.message : 'no bash or zsh here'))
+      logger.warn(without ?? (spawn instanceof Error ? spawn.message : LACKS.shell))
       return say(ws, 'TERMINAL_END', { session: number, error: 'unavailable' })
     }
     for (const other of [...sessions.values()]) other.end({ error: 'replaced' })
@@ -332,6 +354,10 @@ export function createTerminal({ spawnPty, idleMs = IDLE_MS, totalMs = TOTAL_MS,
       if (held === session) held = null
     }
     const close = async () => {
+      if (process.platform === 'win32') {
+        await endWindowsShell(pty)
+        return void await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5 }).catch(() => undefined)
+      }
       const groups = [pty.pid, ...(scoped ? [] : await groupsUnder(pty.pid))].filter((group) => tell(group, 'SIGHUP'))
       const scopeEnded = scoped && new Promise<void>((resolve) => void execFile('systemctl', ['--user', 'stop', `${unit}.scope`], { timeout: 15_000, env: { ...process.env, ...userBus() } }, () => resolve()))
       for (const until = performance.now() + HANGUP_MS; groups.some((group) => tell(group, 0)) && performance.now() < until;) await sleep(50)
@@ -469,7 +495,7 @@ export function createTerminal({ spawnPty, idleMs = IDLE_MS, totalMs = TOTAL_MS,
   return {
     start(bot: Bot, { onSwitch }: { onSwitch?: () => void } = {}): () => Promise<void> {
       if (!bot.hubGateway) return async () => undefined
-      const state = () => `${terminalEnabled()} ${terminalFromApp()} ${noTerminal() === null}`
+      const state = () => `${terminalEnabled()} ${terminalFromApp()} ${noTerminal() ?? ""}`
       let was = state()
       const pressed = new Map<string, number>()
       const look = () => {
@@ -484,7 +510,7 @@ export function createTerminal({ spawnPty, idleMs = IDLE_MS, totalMs = TOTAL_MS,
       const ending = new AbortController()
       let again: NodeJS.Timeout | undefined
       const tryPart = async () => {
-        if (spawnPty || process.platform === 'win32') return
+        if (spawnPty) return
         if (part.known() === null && await part.look(ending.signal) === null && !stopped) again = setTimeout(() => void tryPart(), TRY_AGAIN_MS).unref()
         if (stopped) return
         const without = noTerminal()

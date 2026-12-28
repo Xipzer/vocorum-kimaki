@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Events } from 'discord.js'
 
-import { mask } from './board-mask.ts'
+import { mask } from './mask-secrets.ts'
 import type { Bot } from './bot.ts'
 import { createLogger } from './logger.ts'
 import { machineServices } from './machine-services.ts'

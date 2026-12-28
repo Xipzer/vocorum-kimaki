@@ -6,7 +6,7 @@ import { Events, type AnyThreadChannel } from 'discord.js'
 import { z } from 'zod'
 
 import type { Bot } from './bot.ts'
-import { maskSecrets } from './board-mask.ts'
+import { maskSecrets } from './mask-secrets.ts'
 import { ConfigError } from './errors.ts'
 import { settleDir } from './fork-state.ts'
 import { createLogger } from './logger.ts'

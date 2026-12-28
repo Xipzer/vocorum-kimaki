@@ -21,8 +21,13 @@ import { BACKGROUND_FEATURE } from './thread-background.ts'
 import { machineNode, nodeForHello } from './machine-node.ts'
 import { fanOutToPeers, replacing } from './mirror.ts'
 import { hubSaidSecretAsks, SECRET_ASK_FEATURE } from './secret-asks.ts'
+import { FRIEND_JOBS_FEATURE, hubSaidFriendJobs } from './friend-jobs.ts'
+import { roomFeatures } from './friend-rooms.ts'
+import { FRIEND_ANSWERS_FEATURE } from './friend-answers.ts'
 import { terminalFeatures } from './terminal.ts'
 import { READS_THREADS_FEATURE } from './thread-reading.ts'
+import { BUTTON_FEATURE, hubSignsIn } from './sign-ins.ts'
+import { SOON_FEATURE } from './soon.ts'
 import { MAY_FEATURE, QUESTIONS_FEATURE } from './thread-questions.ts'
 import { readPeerDb } from './peer-db.ts'
 
@@ -239,12 +244,13 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     const node = await nodeForHello()
     const channels = await channelsSaid()
     if (!channels) return false
-    const response = await call('POST', '/hub/hello', { features: ['delivery', 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...accountFeatures(), ...terminalFeatures(), ...extraFeatures()] , ...(node && { node }), ...channels })
+    const response = await call('POST', '/hub/hello', { features: ['delivery', FRIEND_JOBS_FEATURE, FRIEND_ANSWERS_FEATURE, ...roomFeatures(), 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'start-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, SOON_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...accountFeatures(), ...terminalFeatures(), ...extraFeatures()] , system: process.platform, ...(node && { node }), ...channels })
     if (!response || transient(response.status)) return false
     if (!response.ok) {
       if (response.status !== 404) return false
       bot!.outbox?.setSendOnce(false)
       hubSaidSecretAsks(bot!, false)
+      hubSaidFriendJobs(bot!, false)
       bot!.features.threadQuestions.hubSaid(bot!, false)
       return true
     }
@@ -259,6 +265,8 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     const features = new Set(Array.isArray(answer.features) ? answer.features : [])
     bot!.features.jobs.setHub(features.has('jobs'), features.has('job-cancel'), features.has('job-cancel-hook'))
     hubSaidSecretAsks(bot!, features.has(SECRET_ASK_FEATURE))
+    hubSaidFriendJobs(bot!, features.has(FRIEND_JOBS_FEATURE))
+    hubSignsIn(bot!, features.has(BUTTON_FEATURE))
     bot!.features.threadQuestions.hubSaid(bot!, features.has(QUESTIONS_FEATURE), features.has(MAY_FEATURE))
     if (features.has(LENT_FEATURE)) void bot!.features.lent.look(bot!)
     void syncCopies(bot!)

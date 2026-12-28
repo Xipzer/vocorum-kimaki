@@ -31,6 +31,7 @@ import { parse as parseJsonc } from 'jsonc-parser'
 
 import { ConfigError, OpenCodeError, OpenCodeMissingError, OpenCodeUnavailableError, OpenCodeV1Error, OpenCodeVersionError } from './errors.ts'
 import { PLUGIN_NAME } from './edition.ts'
+import { lastShell, raiseOpencode } from './last-shell.ts'
 import { createLogger } from './logger.ts'
 
 export type { OpenCodeClient, V2Event }
@@ -145,8 +146,8 @@ const LEGACY_SHIMS = ['kimaki-session-id']
 const packageRoot = () => path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
 export function kimakiPluginEntry(directory: string = ''): string {
-  // This module is <package>/src/opencode-server.ts or <package>/dist/opencode-server.js.
-  return path.join(packageRoot(), 'dist', 'plugin', directory, 'index.js')
+  const own = path.basename(path.dirname(fileURLToPath(import.meta.url)))
+  return path.join(packageRoot(), own === 'src' ? 'dist' : own, 'plugin', directory, 'index.js')
 }
 
 export function pluginShimSource({ entry }: { entry: string }): string {
@@ -181,21 +182,18 @@ async function configuredPluginTargets({ configDir }: { configDir: string }): Pr
   return files.flat()
 }
 
+const pluginPlace = (at: string) => /^(?<root>.+)[\\/](?:src|dist(?:-[^\\/]+)?)[\\/]plugin(?:[\\/](?<within>.*))?$/.exec(at)?.groups as { root: string; within?: string } | undefined
+
 // True when `target` is <kimaki package>/{src,dist}/plugin/<directory> of any
 // Kimaki install (npm, a checkout, a worktree), so it is the same plugin ID.
 async function isKimakiPluginDirectory({ target, directory }: { target: string; directory: string }): Promise<boolean> {
   const real = await fs.promises.realpath(target).catch(() => null)
   if (real === null) return false
-  const roots = ['src', 'dist']
-    .map((base) => path.join(base, 'plugin', directory))
-    .filter((suffix) => real.endsWith(path.sep + suffix))
-    .map((suffix) => real.slice(0, -(suffix.length + 1)))
-  for (const root of roots) {
-    const manifest = await fs.promises.readFile(path.join(root, 'package.json'), 'utf8').catch(() => null)
-    const parsed: unknown = manifest === null ? null : errore.try(() => JSON.parse(manifest))
-    if (parsed && typeof parsed === 'object' && !(parsed instanceof Error) && Reflect.get(parsed, 'name') === 'kimaki') return true
-  }
-  return false
+  const { root, within = '' } = pluginPlace(real) ?? {}
+  if (!root || within !== directory) return false
+  const manifest = await fs.promises.readFile(path.join(root, 'package.json'), 'utf8').catch(() => null)
+  const parsed: unknown = manifest === null ? null : errore.try(() => JSON.parse(manifest))
+  return Boolean(parsed && typeof parsed === 'object' && !(parsed instanceof Error) && Reflect.get(parsed, 'name') === 'kimaki')
 }
 
 async function shimOwner({ configDir, name }: { configDir: string; name: string }): Promise<'none' | 'gone' | 'ours' | 'theirs'> {
@@ -205,7 +203,7 @@ async function shimOwner({ configDir, name }: { configDir: string; name: string 
   const entry = target ? errore.try(() => fileURLToPath(target)) : null
   if (!entry || entry instanceof Error) return 'theirs'
   if (!fs.existsSync(entry)) return 'gone'
-  const root = entry.split(`${path.sep}dist${path.sep}plugin${path.sep}`)[0]!
+  const root = pluginPlace(entry)?.root ?? entry
   if (root === packageRoot()) return 'ours'
   const manifest = await fs.promises.readFile(path.join(root, 'package.json'), 'utf8').catch(() => '')
   const version: unknown = Reflect.get(Object(errore.try((): unknown => JSON.parse(manifest))), 'version')
@@ -270,23 +268,32 @@ export type OpencodeEndpoint = {
   version: string
 }
 
-export async function serviceCommand({ binary, serviceFile }: { binary: string; serviceFile?: string }): Promise<[string, ...string[]]> {
-  const command: [string, ...string[]] = [binary, 'serve', '--service', '--hostname', '127.0.0.1']
-  if (serviceFile || process.platform !== 'linux' || !process.env['INVOCATION_ID']) return command
+export async function serviceCommand({ binary, serviceFile, dataDir }: { binary: string; serviceFile?: string; dataDir?: string }): Promise<[string, ...string[]]> {
+  const plain: [string, ...string[]] = [binary, 'serve', '--service', '--hostname', '127.0.0.1']
+  if (serviceFile) return plain
+  const through = (own: boolean): [string, ...string[]] => {
+    const shell = dataDir ? errore.try(() => lastShell({ dataDir, own }), (e) => new OpenCodeUnavailableError({ reason: 'the shell for commands', cause: e })) : null
+    if (shell instanceof Error) logger.warn('What agents run has the same share of this computer as the rest:', shell)
+    return typeof shell === 'string' ? ['env', `SHELL=${shell}`, ...plain] : plain
+  }
+  if (process.platform === 'darwin') return /^(?!0$|application\.)./.test(process.env['XPC_SERVICE_NAME'] ?? '') ? through(false) : plain
+  if (process.platform !== 'linux' || !process.env['INVOCATION_ID']) return plain
   const scope = ['--user', '--scope', '--collect', '--quiet']
   const works = await execFileAsync('systemd-run', [...scope, '--', 'true'], { timeout: 5_000 }).catch((e) => new OpenCodeUnavailableError({ reason: 'systemd-run --user --scope failed', cause: e }))
   if (works instanceof Error) {
     logger.warn(`OpenCode starts inside this bot's service and stops with it`, works)
-    return command
+    return plain
   }
-  return ['systemd-run', ...scope, `--unit=kimaki-opencode-${crypto.randomUUID().slice(0, 8)}`, '--', ...command]
+  return ['systemd-run', ...scope, `--unit=kimaki-opencode-${crypto.randomUUID().slice(0, 8)}`, '--', ...through(true)]
 }
 
 export async function resolveOpencode({
   serviceFile,
   ensure,
+  dataDir,
 }: {
   serviceFile?: string
+  dataDir?: string
   ensure: boolean
 }): Promise<OpenCodeUnavailableError | OpenCodeMissingError | OpenCodeV1Error | OpenCodeVersionError | OpenCodeError | OpencodeEndpoint> {
   const discovered = await Service.discover({ file: serviceFile }).catch(
@@ -299,7 +306,7 @@ export async function resolveOpencode({
     const binary = await resolveOpencodeBinary()
     if (binary instanceof Error) return binary
     logger.log(`no OpenCode service found, starting \`${binary} serve --service --hostname 127.0.0.1\``)
-    return Service.ensure({ file: serviceFile, command: await serviceCommand({ binary, serviceFile }) }).catch(
+    return Service.ensure({ file: serviceFile, command: await serviceCommand({ binary, serviceFile, dataDir }) }).catch(
       (e) => new OpenCodeUnavailableError({ reason: `${binary} serve --service failed: ${errorText(e)}`, cause: e }),
     )
   })()
@@ -347,12 +354,14 @@ async function nextEvent(iterator: AsyncIterator<V2Event>) {
 
 export function watchOpencode({
   serviceFile,
+  dataDir,
   ensure,
   onConnect,
   onEvent,
   onDisconnect,
 }: {
   serviceFile?: string
+  dataDir?: string
   ensure: boolean
   // Awaited while live events are held (hydration). Return an Error to retry.
   onConnect: (context: ConnectContext) => Promise<Error | void>
@@ -423,6 +432,9 @@ export function watchOpencode({
       phase.booting = false
       readyDeferred.resolve(endpoint)
       logger.info(`connected to OpenCode ${endpoint.version} at ${endpoint.url}`)
+      const raised = errore.try(() => raiseOpencode(serviceFile))
+      if (raised instanceof Error) logger.warn('Whether OpenCode comes before its commands is not known:', raised)
+      else if (raised) logger.warn('OpenCode was started again by an agent and had the last place of a command. It has its own again; its commands come last after its next start')
       return consume
     })()
     clearTimeout(watchdog.timer)
@@ -437,7 +449,7 @@ export function watchOpencode({
   void (async () => {
     const backoff = { ms: 500 }
     while (!controller.signal.aborted) {
-      const endpoint = await resolveOpencode({ serviceFile, ensure })
+      const endpoint = await resolveOpencode({ serviceFile, ensure, dataDir })
       if (controller.signal.aborted) return
       // Wrong version, or no service at startup: fatal, the user must act.
       // After a first connect, failures are restarts and upgrades: retry.

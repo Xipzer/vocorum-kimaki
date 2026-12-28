@@ -196,7 +196,10 @@ export function threadFacts(thread: ThreadAbout): string {
 
 export const HOW_TO_ASK = 'Not said there? Ask at once: what you need, what you know (paths), what to send back. The answer comes by itself.'
 
-export function foundText(threads: readonly Found[]): string {
+export const LIMITED = 'Others read the chat you are in, so threads they cannot see are left out here. If none is the one he means, he can name it here himself: its link, # or whole name.'
+
+export function foundText(threads: readonly Found[], { limited }: { limited?: boolean } = {}): string {
+  if (limited) return `${LIMITED}\n${foundText(threads)}`
   const sure = threads.filter((thread) => thread.sure), rest = threads.filter((thread) => !thread.sure)
   const block = (thread: Found) => [
     `- ${threadFacts(thread)}`,

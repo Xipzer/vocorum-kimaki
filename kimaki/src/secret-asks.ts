@@ -1,15 +1,14 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Events, MessageFlags } from 'discord.js'
-import { isSessionNotFoundError } from '@opencode/client'
 
 import { fetchConversation, type Bot } from './bot.ts'
-import { ConfigError, DiscordError, OpenCodeError } from './errors.ts'
-import { hubJson, hubRequest, hubSender, transient } from './hub-sender.ts'
+import { ConfigError, DiscordError } from './errors.ts'
+import { hubJson, hubReason, hubRequest, hubSender, transient } from './hub-sender.ts'
 import { createLogger } from './logger.ts'
 import { showsRun } from './discord-copy.ts'
 import { fanOutToPeers } from './mirror.ts'
-import { arrived, send } from './prompt.ts'
 import { HUB_SECRET_NAME } from './secret-name.ts'
 import { callPeer, hubAsksForSecrets, setHubAsksForSecrets, staleSecretNames } from './secrets.ts'
+import { tellOnce } from './tell-once.ts'
 
 const logger = createLogger('SECRETS')
 export const SECRET_ASK_FEATURE = 'secret-ask'
@@ -39,7 +38,7 @@ export async function askSecrets(bot: Bot, { forwarded = false, ...input }: AskI
   if (response instanceof Error) return new ConfigError({ reason: `The hub did not answer: ${response.message}` })
   const body = (await response.json().catch(() => null)) as Record<string, unknown> | null
   if (!response.ok || !body) {
-    const reason = [body?.['reason'], body?.['error'], body?.['message']].find((part): part is string => typeof part === 'string' && part.length < 300)
+    const reason = hubReason(body)
     logger.warn(`keys for thread ${thread}: hub answered ${response.status}`)
     return new ConfigError({ reason: `The hub did not take the request: ${reason ?? response.status}` })
   }
@@ -90,35 +89,17 @@ export function endedWords({ state, saved, missing, user }: Pick<Ended, 'state' 
   return `Saved in the vault: ${names.join(', ')}.${missing.length ? ` Not given: ${missing.join(', ')}.` : ''} Use them with \`kimaki secret run\`.`
 }
 
-const unknown = new Map<string, number>()
-const UNKNOWN_MS = 2 * 60_000
-
-async function wake(bot: Bot, ask: Ended): Promise<boolean> {
-  const sessionId = bot.store.getState().roots[ask.thread]
-  if (!sessionId) {
-    if (!unknown.has(ask.id)) unknown.set(ask.id, Date.now())
-    if (Date.now() - unknown.get(ask.id)! < UNKNOWN_MS) return false
-    logger.warn(`keys asked for in thread ${ask.thread} are ${ask.state}, and it has no session here`)
-    return true
-  }
-  unknown.delete(ask.id)
-  staleSecretNames(ask.thread)
-  fanOutToPeers(bot, 'secret.stale', { sessionId })
-  const messageId = `secret_ask_${ask.id}`
-  const before = await arrived(bot, { sessionId, messageId })
-  const result = before !== null ? before : await send(
-    bot,
-    { threadId: ask.thread, prompt: `${endedWords(ask)}\n. queue`, ...(ask.user.id && { user: [ask.user.id] }) },
-    { localOnly: true, messageId, ...(ask.user.name && { username: ask.user.name }) },
-  ).catch((error: Error) => error)
-  if (result instanceof Error && !(result instanceof OpenCodeError && isSessionNotFoundError(result.cause))) {
-    logger.warn(`thread ${ask.thread} not told yet that its keys are ${ask.state}`, result)
-    return false
-  }
-  if (result instanceof Error) logger.warn(`keys asked for in thread ${ask.thread} are ${ask.state}, and its session is gone`)
-  const told = await hubRequest(bot.token, `${bot.hubGateway}/hub/secret-asks/${ask.id}/told`, { method: 'POST' }).catch(() => null)
-  return told !== null && !transient(told.status)
-}
+const wake = (bot: Bot, ask: Ended) => tellOnce(bot, {
+  id: ask.id, thread: ask.thread, messageId: `secret_ask_${ask.id}`, what: `keys are ${ask.state}`, prompt: endedWords(ask), user: ask.user,
+  before(sessionId) {
+    staleSecretNames(ask.thread)
+    fanOutToPeers(bot, 'secret.stale', { sessionId })
+  },
+  async told() {
+    const told = await hubRequest(bot.token, `${bot.hubGateway}/hub/secret-asks/${ask.id}/told`, { method: 'POST' }).catch(() => null)
+    return told !== null && !transient(told.status)
+  },
+})
 
 async function takeEnded(bot: Bot): Promise<boolean> {
   if (!hubAsksForSecrets(bot)) return true

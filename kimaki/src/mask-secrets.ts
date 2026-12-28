@@ -66,19 +66,22 @@ export const STATE = /^(?:true|false|yes|no|on|off|ok|null|none|nil|undefined|en
 const OUTCOME = /^(?:pass|passed|fail|failed|skipped)$/i
 export const NO_TEXT = /^[^\p{L}\p{N}]+$/u
 const NUMBER = /^[-+]?[$£€]?\d[\d.,_:/TZ+-]*[A-Za-z%]{0,3}$/
+const ended = (value: string) => (value.length <= 12 ? value.replace(/^(?:\*{1,3}|_{1,3}|`)|[.!?]*(?:\*{1,3}|_{1,3}|`)?[.!?]*$/g, '') : value)
 function count(value: string) {
   if (NUMBER.test(value)) return true
-  const word = value.length <= 12 ? value.replace(/[.!?]+$/, '') : value
+  const word = ended(value)
   return STATE.test(word) || OUTCOME.test(word)
 }
 export function secretLike(value: string, strength: number, literal: boolean) {
   if (!value || NO_TEXT.test(value)) return false
-  if (strength === STRONG) return !STATE.test(value)
+  if (strength === STRONG) return !STATE.test(value) && !/^(?:none|unset)$/i.test(ended(value))
   if (count(value)) return false
   if (strength === COUNTED) return true
   if (value.length >= 20) return true
   if (/\d/.test(value)) return value.length >= 4
-  return value.length >= 8 && (literal || /[^A-Za-z]/.test(value))
+  if (literal) return value.length >= 8
+  const word = value.replace(/^\*+|[.,;:]?\*{0,3}[.,;:]?$/g, '')
+  return word.length >= 8 && /[^A-Za-z]/.test(word)
 }
 const LINE_LEAD = /(?:^|\n)[ \t]*(?:[+\-][ \t]*)?(?:export[ \t]+)?$/
 const TYPE_WORD = '(?:string|number|boolean|bool|str|int|float|bytes|any|unknown|object|buffer|text|varchar|uuid|null|undefined|none)'
@@ -546,7 +549,7 @@ function assigned(text: string, page: boolean, reads: Reads): Span[] {
 
 const FLAG = /(?<![\w-])(?:(?<=^|[\s"'`(\[])--?([A-Za-z]\w{0,40}(?:-\w{1,40}){0,8})(?:[ \t]{1,8}(?:\\\r?\n[ \t]{0,40})?(?!:?=|[ \t])|\\{0,7}["'][ \t]{0,8},[ \t]{0,8}(?=\\{0,7}["']))|(?<=[(\[](\\{0,7}["']))([A-Za-z][\w-]{1,80})\2[ \t]{0,8},[ \t]{0,8}(?=\2))/g
 const ELSEWHERE = /(?:^no|[_-](?:file|path|dir|env|stdin|fd))(?=$|[_-])|(?:^|_)key_(?:id|name)$|_(?:length|type|ttl)$/i
-export const STAND_IN = /^(?:\$[A-Za-z_]\w{0,60}|\$\{[^}\s]{1,80}\}|\$\([^\n]{0,300}|%\w{1,60}%|<[^>\n]{0,80}>?|\[[^\]\n]{0,80}\]?|\{\{[^}\n]{0,80}\}\}|\.{2,3}|…|\*+)$/
+export const STAND_IN = /^(?:\$(?:[Ee][Nn][Vv]:)?[A-Za-z_]\w{0,60}|\$\{[^}\s]{1,80}\}|\$\([^\n]{0,300}|%\w{1,60}%|<[^>\n]{0,80}>?|\[[^\]\n]{0,80}\]?|\{\{[^}\n]{0,80}\}\}|\.{2,3}|…|\*+)$/
 const SENTENCE = /^(?:a|an|and|are|as|at|be|but|by|can|does|flag|flags|for|from|goes|has|if|in|into|is|it|its|must|needs|not|of|on|option|options|or|shows|so|takes|that|the|then|to|was|when|which|will|with|without)[.,:]?$/i
 const ARGUMENT = /(?:[^\s"'`;|<>()\\]|\\ |\\(?!["'`\\nrt])[^\s]?)+/y
 const USER = `(?![+%])\\\\{0,7}["']?[^\\s:"'\\\\]{1,80}["']?:`, GAP = '[^\\n]{0,400}?[ \\t]'
@@ -565,6 +568,15 @@ const LISTED = new RegExp(`(\\\\{0,7}["'])(?:[^\\s"']{0,200}/)?(?:${[
   `(?:sshpass|docker|podman|mongo\\w{0,8}|redis-cli|zip|ldap\\w{3,10})\\1${LIST_GAP}-[paPw]\\1[ \\t]{0,8},[ \\t]{0,8}\\1(?=[^\\d"'][^"']|\\d[^"':]*\\1)`,
 ].join('|')})`, 'g')
 const SETS = /\b(?:set[ \t]{1,8}-\w{0,4}x\w{0,4}|setx|setenv|git[ \t]{1,8}config(?:[ \t]{1,8}--(?:global|local|system|worktree|add|replace-all)){0,3}|(?:npm|pnpm|yarn)[ \t]{1,8}config[ \t]{1,8}set|aws[ \t]{1,8}configure[ \t]{1,8}set)[ \t]{1,8}([A-Za-z_/@][\w./:@-]{0,200})[ \t]{1,8}(?=\S)/g
+const ON = '[ \\t]{1,8}(?:`\\r?\\n[ \\t]{0,20})?', QUOTE = `\\\\{0,7}["']`, ENV = `\\benv:\\\\{0,2}(?:(?:${QUOTE})?${ON}-Name${ON}(?:${QUOTE})?)?([A-Za-z_]\\w{0,159})`, SET_ITEM = `\\b(?:Set|New)-(?:Item|Content)${ON}`
+const POWERSHELL = new RegExp([
+  `${SET_ITEM}[^\\n|;]{0,200}?${ENV}(?:${QUOTE})?(?:${ON}-(?!Value\\b)[A-Za-z]{1,20}(?:${ON}(?![-\`])[^\\s"']{1,40})?){0,3}${ON}(?:-Value${ON})?(?=[^\\s\`-])`,
+  `${SET_ITEM}(?:[^\\n|;]{0,80}[ \\t])?-Value${ON}(?=[^\\s\`-][^\\n]{0,400}?${ENV})`,
+  `\\$\\{env:([A-Za-z_]\\w{0,159})\\}[ \\t]{0,8}=[ \\t]{0,8}(?=[^\\s=])`,
+  `\\bConvertTo-SecureString${ON}(?:-(?:AsPlainText${ON}|Force${ON}|String(?::|${ON}))){0,3}(?:\\((?=${QUOTE}))?(?=[^\\s\`(-]|\\((?!${QUOTE}))(?=${QUOTE}|[^\\n]{0,400}[ \\t]-AsPlainText\\b|(?<=-AsPlainText\\b[^\\n]{0,40}))`,
+  `(?=(?:'[^'\\n]{1,400}'|"[^"\\n]{1,400}")[ \\t]{0,8}\\|[ \\t]{0,8}ConvertTo-SecureString\\b[^\\n]{0,200}-AsPlainText\\b)`,
+].join('|'), 'gi')
+const POWERSHELL_LINES = /\b(?:(?:Set|New)-(?:Item|Content)|ConvertTo-SecureString)\b[^\n]{0,400}[ \t]`\r?\n(?:[^\n]{0,400}[ \t]`\r?\n){0,10}/gi
 const HEADER = /(?:-H|--header)[ \t=]{0,8}(\\{0,7}["'])([A-Za-z][\w-]{0,60}):[ \t]{0,8}(?:(?:Basic|Bearer|Token|Digest)[ \t]{1,8})?/gi
 const COOKIE = /(?:\b(?:Set-)?Cookie(?:\\{0,7}["'`])?[ \t]{0,8}:|--cookie\b|\bcurl\b[^\n]{0,400}?[ \t]-b(?=[ \t]))[ \t=]{0,8}(?:\\{0,7}["'`])?(?=[\w.-]{1,80}=)/gi
 const COOKIE_VALUE = /([\w.-]{1,80})=([^;\s"'`\\]{0,4096})(?:;[ \t]{0,8})?/y
@@ -647,6 +659,12 @@ function argued(text: string, page: boolean, reads: Reads): Span[] {
   for (const rule of [LOGIN, PIPED, FED]) for (rule.lastIndex = 0; rule.exec(text); ) rule.lastIndex = given(rule.lastIndex)
   SETS.lastIndex = 0
   for (let m = SETS.exec(text); m; m = SETS.exec(text)) { if (nameStrength(m[1]!.replace(/\W+/g, '_'))) SETS.lastIndex = given(SETS.lastIndex) }
+  for (const m of text.matchAll(POWERSHELL_LINES)) reads(m.index, m.index + m[0].length)
+  POWERSHELL.lastIndex = 0
+  for (let m = POWERSHELL.exec(text); m; m = POWERSHELL.exec(text)) {
+    const name = m[1] ?? m[2] ?? m[3], at = POWERSHELL.lastIndex
+    POWERSHELL.lastIndex = Math.max(m.index + 1, !name || nameStrength(name) ? given(at) : at)
+  }
   HEADER.lastIndex = 0
   for (let m = HEADER.exec(text); m; m = HEADER.exec(text)) {
     if (!/^(?:proxy-)?authorization$/i.test(m[2]!) && nameStrength(m[2]!.replace(/-/g, '_')) !== STRONG) continue

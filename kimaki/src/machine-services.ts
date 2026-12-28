@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
-import { mask } from './board-mask.ts'
+import { mask } from './mask-secrets.ts'
 import { maskSecrets } from './secret-mask.ts'
 
 const exec = promisify(execFile)

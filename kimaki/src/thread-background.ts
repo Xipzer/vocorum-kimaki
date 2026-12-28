@@ -4,7 +4,7 @@ import path from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { Events } from 'discord.js'
 
-import { mask } from './board-mask.ts'
+import { mask } from './mask-secrets.ts'
 import { oc, type Bot } from './bot.ts'
 import { hubJson } from './hub-sender.ts'
 import { createLogger } from './logger.ts'

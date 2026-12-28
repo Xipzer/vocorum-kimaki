@@ -6,7 +6,7 @@ import { DiscordAPIError, GuildPremiumTier, MessageFlags, RESTJSONErrorCodes, ty
 import { z } from 'zod'
 
 import { oc, readMarker, type Bot } from './bot.ts'
-import { encodedRuns, maskSecrets } from './board-mask.ts'
+import { encodedRuns, maskSecrets } from './mask-secrets.ts'
 import { showsRun } from './discord-copy.ts'
 import { ConfigError } from './errors.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
@@ -16,6 +16,7 @@ import { pageSecrets, textSecrets } from './page-secrets.ts'
 import { send } from './prompt.ts'
 import { answersKey, briefingFiles, briefingMessage, briefingTurn, endedBriefing, forgetBriefing, freshBriefing, postedBriefing, readBriefing, whilePosting } from './workspace-briefing.ts'
 import { resumeAnswers } from './briefing-outbox.ts'
+import { compareFiles, comparePage, compareText, readCompare } from './workspace-compare.ts'
 import { givePageAnswers, resumeTurns } from './briefing-turns.ts'
 import { createWorkspaceMail, isMailDecision } from './workspace-mail.ts'
 
@@ -69,6 +70,8 @@ const SCAN_EDGE = 1024
 const refuse = (reason: string) => new ConfigError({ reason })
 export const NO_BRIEFING_HUB = 'This Vocorum hub has no Briefing yet: ask in the chat (see the briefing skill).'
 
+export const NO_COMPARE_HUB = 'This Vocorum hub cannot draw things compared yet: it needs an update. Write a page yourself, or say it in the chat.'
+
 async function resolveNamed(directory: string, name: string) {
   const expanded = name === '~' || name.startsWith('~/') ? path.join(os.homedir(), name.slice(1)) : name
   const here = await resolveItemFile({ directory, file: expanded })
@@ -80,6 +83,11 @@ function questionnaire(t: { directory: string }, input: ItemInput, file: { absol
   if (file.type !== 'application/json') return Promise.resolve(input.kind === 'briefing' ? refuse('A Briefing is a .json file.') : null)
   const resolve = async (name: string) => (/\.(png|jpe?g|gif|webp)$/i.test(name) ? resolveNamed(t.directory, name) : refuse('a picture is a PNG, JPEG, GIF or WebP file.'))
   return readBriefing({ absolute: file.absolute, said: input.kind === 'briefing', pictures, resolve })
+}
+
+function compared(bot: Pick<Bot, 'dataDir'>, t: { directory: string }, input: ItemInput, file: { absolute: string; type: string }, pictures: 'all' | 'first') {
+  if (input.kind || file.type !== 'application/json') return null
+  return readCompare({ absolute: file.absolute, directory: t.directory, pictures, store: path.join(bot.dataDir, 'workspace-pictures'), resolve: (name) => resolveNamed(t.directory, name) })
 }
 
 export async function resolveItemFile({ directory, file }: { directory: string; file: string }): Promise<ConfigError | { absolute: string; type: string; size: number }> {
@@ -370,7 +378,10 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
     if (input.title && maskSecrets(input.title) !== input.title) return refuse('The title holds what looks like a secret. Change it and publish again.')
     const inspected = await inspectFile({ absolute: file.absolute, type: file.type })
     if (inspected.places.length > 0) return holdsSecret(inspected.places)
-    const body = form ? JSON.stringify(form) : null
+    const read = form ? null : await compared(bot, t, input, file, 'all')
+    if (read instanceof Error) return read
+    const compare = read && 'compare' in read ? read : null
+    const body = form ? JSON.stringify(form) : compare ? comparePage(compare.compare) : null
     const digest = body ? crypto.createHash('sha256').update(body).digest('hex') : inspected.digest
     const before = remembered(bot).get(key)
     const show = input.show === true || input.op === 'show'
@@ -392,19 +403,20 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
         body: sent,
         signal: AbortSignal.timeout(10 * 60_000),
       }).catch((error: Error) => error)
-    let response = await put(kind, body ? 'application/json' : file.type, body ?? (await fs.openAsBlob(file.absolute)))
-    if (form && !(response instanceof Error) && response.status === 400) {
+    let response = await put(compare ? 'compare' : kind, form ? 'application/json' : compare ? 'text/html' : file.type, body ?? (await fs.openAsBlob(file.absolute)))
+    if ((form || compare) && !(response instanceof Error) && response.status === 400) {
       const said: unknown = await response.clone().json().catch(() => null)
       const words = said && typeof said === 'object' ? String((said as Record<string, unknown>)['error'] ?? (said as Record<string, unknown>)['message'] ?? '') : ''
-      if (/x-ws-kind/i.test(words)) return refuse(NO_BRIEFING_HUB)
+      if (/x-ws-kind/i.test(words)) return refuse(form ? NO_BRIEFING_HUB : NO_COMPARE_HUB)
     }
     const published = await answer(response)
     if (published instanceof Error) return published
     const v = typeof published['v'] === 'number' ? published['v'] : 0
     if (form) freshBriefing(bot, t.session, input.id)
     remember(bot, key, { digest, v, title: input.title ?? before?.title ?? null, at: Date.now() })
-    logger.log(`published item ${input.id} v${v} (${kind}, ${body?.length ?? file.size} bytes) to thread ${t.threadId}`)
-    return { id: input.id, v, ...(show && { shown: true }), ...(typeof published['url'] === 'string' && { url: published['url'] }), ...(typeof published['note'] === 'string' && { note: published['note'] }) }
+    logger.log(`published item ${input.id} v${v} (${compare ? 'compared' : kind}, ${body?.length ?? file.size} bytes) to thread ${t.threadId}`)
+    const note = [...(read && 'document' in read ? [read.document] : []), ...(compare?.notes ?? []), ...(typeof published['note'] === 'string' ? [published['note']] : [])].join('. ')
+    return { id: input.id, v, ...(show && { shown: true }), ...(typeof published['url'] === 'string' && { url: published['url'] }), ...(note && { note }) }
   }
 
   type Posted = { message: string; digest: string; v: number; title: string | null }
@@ -496,12 +508,17 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
         return { id: input.id, v }
       }
       forgetBriefing(bot.dataDir, key)
-      const fits = file.size <= (DISCORD_FILE_MIB[thread.guild.premiumTier] ?? 10) * 1024 * 1024
+      const read = await compared(bot, t, input, file, 'first')
+      if (read instanceof Error) return read
+      const compare = read && 'compare' in read ? read : null
+      const most = (DISCORD_FILE_MIB[thread.guild.premiumTier] ?? 10) * 1024 * 1024
+      const fits = file.size <= most
+      const head = `Workspace · ${title ?? compare?.compare['title'] ?? input.id} · v${v}`
       const body = {
-        content: `Workspace · ${title ?? input.id} · v${v}${fits ? '' : ` · too large for Discord (${Math.ceil(file.size / 1024 / 1024)} MB), open it on Vocorum`}`.slice(0, 2000),
+        content: compare ? `${head}\n\n${compareText(compare.compare, 1980 - head.length)}` : `${head}${fits ? '' : ` · too large for Discord (${Math.ceil(file.size / 1024 / 1024)} MB), open it on Vocorum`}`.slice(0, 2000),
         allowedMentions: { parse: [] },
         flags: MessageFlags.SuppressEmbeds as const,
-        files: fits ? [{ attachment: file.absolute, name: `${input.id}${path.extname(file.absolute).toLowerCase()}` }] : [],
+        files: compare ? compareFiles(compare.compare, most) : fits ? [{ attachment: file.absolute, name: `${input.id}${path.extname(file.absolute).toLowerCase()}` }] : [],
       }
       const edited = before ? await thread.messages.edit(before.message, { ...body, attachments: [] }).catch((error: unknown) => (gone(error) ? null : Promise.reject(error))) : null
       const message = edited ?? (await thread.send(body))

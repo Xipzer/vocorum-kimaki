@@ -13,6 +13,7 @@ import { registerCacheHour } from './cache-hour.ts'
 import { createReminders, registerWarmup } from './coordinator.ts'
 import { createStoredMetadata } from './message-metadata.ts'
 import { registerLent } from './lent.ts'
+import { registerRoom } from './room.ts'
 import { pointedNotes } from './pointed.ts'
 import { NOTES_KEY, readNotes, untoldNotes } from './prompt-notes.ts'
 import { gitTrace } from './git-trace.ts'
@@ -38,6 +39,7 @@ export default Plugin.define({
     if (PLUGIN_NAME === 'kimaki') autostartBot()
     await registerWorkspace(ctx)
     await registerLent(ctx)
+    const room = await registerRoom(ctx)
     // Skills are per location, not per session, so OpenCode lists them in every
     // session, TUI included. Descriptions say they are for Kimaki sessions only;
     // the bot denies disabled ones per session (--disable-skills). A failed read
@@ -96,6 +98,7 @@ export default Plugin.define({
     // and messages, or the provider prompt cache misses.
     const storedMetadata = createStoredMetadata((sessionID) => ctx.session.context({ sessionID }))
     const shapeRequest = async (event: SessionContext) => {
+      if (await room.only(event)) return
       // The only prompt change for every session, TUI included. The ID never
       // changes in a session, so the cached prompt prefix stays stable.
       event.system.push({ type: 'text', text: `OpenCode session ID: ${event.sessionID}` })

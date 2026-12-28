@@ -57,6 +57,7 @@ export function parseDisabledSkills(value: string | undefined): ConfigError | st
 // `kimaki --disable-prompt <section>` removes. Here, not in system-prompt.ts,
 // so the CLI help can list them without loading zod.
 export const PROMPT_SECTIONS = [
+  'before-you-act',
   'discord-permissions',
   'kimaki-debugging',
   'file-upload-requests',

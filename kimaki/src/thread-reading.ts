@@ -1,6 +1,6 @@
 import { ChannelType, MessageReferenceType, PermissionFlagsBits, type AnyThreadChannel, type GuildTextBasedChannel, type Message } from 'discord.js'
 
-import { mask } from './board-mask.ts'
+import { mask } from './mask-secrets.ts'
 import type { Bot } from './bot.ts'
 import { ConfigError, DiscordError } from './errors.ts'
 import { hubRequest } from './hub-sender.ts'
@@ -65,15 +65,15 @@ export async function readThread(bot: Bot, input: ChatInput): Promise<Error | Ch
   return { ...chat, thread: { ...chat.thread, ...(await ways(bot, chat.thread.id)) } }
 }
 
-export async function findThreads(bot: Bot, input: FindInput): Promise<Error | { threads: Found[] }> {
-  const other = await askPeers<{ threads: Found[] }>(bot, 'thread.find', input, 20_500)
+export async function findThreads(bot: Bot, input: FindInput): Promise<Error | { threads: Found[]; limited?: boolean }> {
+  const other = await askPeers<{ threads: Found[]; limited?: boolean }>(bot, 'thread.find', input, 20_500)
   if (other) return other
   const from = threadOf(bot, input)
   if (!from) return new ConfigError({ reason: NO_CHAT })
   if (!bot.hubGateway) return new ConfigError({ reason: 'Threads are found by name only on a Vocorum hub. Here: kimaki session list --all' })
-  const found = await askHub<{ threads: Found[] }>(bot, `/hub/threads/find?${new URLSearchParams({ q: input.words, from })}`, 20_000)
+  const found = await askHub<{ threads: Found[]; limited?: boolean }>(bot, `/hub/threads/find?${new URLSearchParams({ q: input.words, from })}`, 20_000)
   if (found instanceof Error) return found
-  return { threads: await Promise.all(found.threads.map(async (thread) => ({ ...thread, ...(await ways(bot, thread.id)) }))) }
+  return { ...(found.limited === true && { limited: true }), threads: await Promise.all(found.threads.map(async (thread) => ({ ...thread, ...(await ways(bot, thread.id)) }))) }
 }
 
 async function oneMessage(bot: Bot, id: string, messageId: string): Promise<Error | ThreadChat> {

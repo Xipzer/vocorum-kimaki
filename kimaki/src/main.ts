@@ -45,7 +45,6 @@ import { mentionLinks } from './mention-links.ts'
 import { createScheduler, systemClock, type Clock } from './scheduler.ts'
 import { createEventRecorder, syncSessionTranscript } from './session-events.ts'
 import { confirmsWorkspace } from './workspace-steps.ts'
-import { createWorkspaceBoards } from './workspace-board.ts'
 import { freeCutShort } from './mirror-choice.ts'
 import { heldForTurns } from './briefing-turns.ts'
 import { createWorkspaceItems } from './workspace-items.ts'
@@ -67,6 +66,8 @@ import { createMachineStatus } from './machine-status.ts'
 import { createHubQueues } from './hub-queues.ts'
 import { createHubLive } from './hub-live.ts'
 import { startAccountUsage } from './account-usage.ts'
+import { startSoon } from './soon.ts'
+import { askHub, removeOldFiles, startOldFiles } from './old-files.ts'
 import { besideLogins } from './extras.ts'
 import { createTerminal } from './terminal.ts'
 import { startLoginKeepalive } from './login-keepalive.ts'
@@ -75,6 +76,9 @@ import { maskBody, maskOutgoingFetch } from './secret-mask.ts'
 import { copyOf, pullCopySettings, runOurs, type Copy, startCopySettings } from './discord-copy.ts'
 import { startHubProjects } from './hub-projects.ts'
 import { startSecretAsks } from './secret-asks.ts'
+import { startFriendJobs } from './friend-jobs.ts'
+import { startRooms } from './friend-rooms.ts'
+import { startFriendAnswers } from './friend-answers.ts'
 import { startRestartReport } from './unanswered.ts'
 import { catchUpEndedRuns } from './missed-turns.ts'
 
@@ -311,6 +315,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   if (plugin instanceof Error) return plugin
   const opencode = watchOpencode({
     serviceFile: options.opencodeServiceFile,
+    dataDir: options.dataDir,
     ensure: options.ensureOpencode,
     onConnect: eventLoop.onConnect,
     onEvent: eventLoop.onEvent,
@@ -323,7 +328,6 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const agentUi = createAgentUi({ store, eventLoop, opencode, dataDir: options.dataDir })
   cleanup.defer(() => agentUi.stop())
   const ingress = createIngress()
-  const boards = createWorkspaceBoards({ pin: !workspace })
   const bot: Bot = {
     discord,
     db,
@@ -355,7 +359,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     hubGateway: privateGateway,
     outbox,
     mentions,
-    features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, coordinatorNotes, ingress, boards, items: createWorkspaceItems(), queueMerge: createQueueMerge(), jobs: createJobs(), asks, askers, siteRelay: createSiteRelay(), remoteWaits: createRemoteWaits(), threadQuestions, wayBack, lent, machineStatus: createMachineStatus(), queues: createHubQueues({ hubUrl: privateGateway }), live: createHubLive({ hubUrl: privateGateway }) },
+    features: { withSleepLock: createSleepLock(), waitForPlugin: createPluginWait({ opencode }), agentUi, voiceCalls, coordinatorNotes, ingress, items: createWorkspaceItems(), queueMerge: createQueueMerge(), jobs: createJobs(), asks, askers, siteRelay: createSiteRelay(), remoteWaits: createRemoteWaits(), threadQuestions, wayBack, lent, machineStatus: createMachineStatus(), queues: createHubQueues({ hubUrl: privateGateway }), live: createHubLive({ hubUrl: privateGateway }) },
   }
   const voiceChannels = bot.hubGateway ? watchVoiceChannels(bot) : null
   cleanup.defer(() => voiceChannels?.stop())
@@ -378,7 +382,10 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   lock.handle((route, input, signal) => runLockRoute(bot, { route: route.slice('/kimaki/'.length), input, signal }))
   // Before login: gateway-proxy replays missed messages right after READY.
   ingress.register(bot)
-  for (const stop of [startLoginKeepalive(bot), startAccountUsage(bot, { beside: besideLogins(bot) })]) cleanup.defer(async () => stop())
+  for (const stop of [startLoginKeepalive(bot), startAccountUsage(bot, { beside: besideLogins(bot) }), startSoon(bot), startOldFiles(async () => {
+    const { files, bytes } = await removeOldFiles({ dataDir: options.dataDir, has: bot.hubGateway && bot.discord.isReady() ? askHub(bot) : null, letGo: recorder.letGo })
+    if (files) logger.log(`${files} old files removed from ${options.dataDir}, ${Math.round(bytes / 1e6)} MB`)
+  })]) cleanup.defer(async () => stop())
   const stopTerminal = createTerminal().start(bot, { onSwitch: () => bot.features.queues.rehello() })
   cleanup.defer(async () => stopTerminal())
   const stopRenames = watchRenames(bot)
@@ -393,6 +400,11 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   cleanup.defer(async () => stopProjects())
   const stopSecretAsks = startSecretAsks(bot)
   cleanup.defer(async () => stopSecretAsks())
+  const stopFriendJobs = startFriendJobs(bot)
+  cleanup.defer(async () => stopFriendJobs())
+  cleanup.defer(startRooms(bot))
+  const stopFriendAnswers = startFriendAnswers(bot)
+  cleanup.defer(async () => stopFriendAnswers())
   const stopLive = bot.features.live.start(bot)
   cleanup.defer(async () => stopLive())
   const stopQueues = bot.features.queues.start(bot)
@@ -441,7 +453,6 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   if (iconHub && options.hubIconDataDirs) void syncHubIcons({ hubUrl: iconHub, hubToken: options.token, dataDirs: options.hubIconDataDirs })
   if (bot.hubUrl) await syncPeerChannels(bot)
   mirror.markReady()
-  cleanup.defer(await boards.start(bot))
   cleanup.defer(bot.features.items.start(bot))
   cleanup.defer(bot.features.jobs.start(bot))
   asks.start()

@@ -341,7 +341,7 @@ export function watchRoutines(bot: Bot): () => void {
   }
 }
 
-type PeerRoute = 'buttons' | 'upload-request' | 'upload' | 'mirror.echo' | 'mirror.channel' | 'mirror.message' | 'mirror.presences' | 'post' | 'choice.claim' | 'copy.settings' | 'copy.pairs' | 'job.set' | 'job.done' | 'job.remove' | 'secret.asked' | 'secret.stale' | 'sleep.changed' | 'queue.replacing' | 'session.archived'
+type PeerRoute = 'buttons' | 'upload-request' | 'upload' | 'mirror.echo' | 'mirror.channel' | 'mirror.message' | 'mirror.presences' | 'post' | 'choice.claim' | 'copy.settings' | 'copy.pairs' | 'job.set' | 'job.done' | 'job.remove' | 'secret.asked' | 'secret.stale' | 'sleep.changed' | 'queue.replacing' | 'session.archived' | 'session.wrote'
 
 export function fanOutToPeers(bot: Pick<Bot, 'peerDataDirs'>, route: PeerRoute, input: Record<string, unknown>): void {
   void tellPeers(bot, route, input)
@@ -495,8 +495,8 @@ export async function followPeerPrompt(bot: HubMirror & { effects: Pick<Bot['eff
   return { followed: await written }
 }
 
-export function watchHubStatus(bot: Pick<Bot, 'hubUrl' | 'discord' | 'store'>): () => void {
-  if (!bot.hubUrl) return () => undefined
+export function watchHubStatus(bot: Pick<Bot, 'hubGateway' | 'discord' | 'store'>): () => void {
+  if (!bot.hubGateway) return () => undefined
   let shown = ''
   let timer: ReturnType<typeof setTimeout> | null = null
   const update = (readyShard?: number) => {

@@ -10,8 +10,8 @@ import { wrapJsonSchema, type Goke } from 'goke'
 import dedent from 'string-dedent'
 
 import { callBot } from '../lock-server.ts'
-import { foundText } from '../thread-chat.ts'
-import { action, DATA_DIR_HELP, dataDirOrDefault, discordApi, fail, isThread, parseTarget, printJson, printRows, SESSION_HELP, targetOrEnv } from './shared.ts'
+import { foundText, LIMITED } from '../thread-chat.ts'
+import { action, DATA_DIR_HELP, dataDirOrDefault, discordApi, fail, isThread, parseTarget, printJson, printRows, resolveTarget, SESSION_HELP, targetOrEnv } from './shared.ts'
 import { pathToFileURL } from 'node:url'
 
 // From an agent shell the bot waits for this shell's tool line, so the UI posts after it.
@@ -109,8 +109,11 @@ export function registerDiscordCommands(cli: Goke) {
     .action(async (words, options) => {
       const found = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'thread.find', input: { words, sessionId: process.env['OPENCODE_SESSION_ID'] || undefined } })
       if (found instanceof Error) fail(found)
-      if (options.json) return printJson(found.data.threads)
-      process.stdout.write(`${foundText(found.data.threads)}\n`)
+      if (options.json) {
+        if (found.data.limited) process.stderr.write(`${LIMITED}\n`)
+        return printJson(found.data.threads)
+      }
+      process.stdout.write(`${foundText(found.data.threads, found.data)}\n`)
     })
 
   cli.command('thread list', 'List active and optionally archived threads in a channel')
@@ -140,6 +143,19 @@ export function registerDiscordCommands(cli: Goke) {
         } while (before)
       }
       printRows({ json: options.json, rows: threads, line: (thread) => `${thread.id} ${thread.name}` })
+    })
+
+  cli.command('thread files <message>', 'Save the files of a message again (Kimaki keeps them for a while only) and print where they are')
+    .option('--data-dir <path>', DATA_DIR_HELP)
+    .option('--thread <id>', 'Thread of the message (default: this session\'s)')
+    .action(async (message, options) => {
+      const of = options.thread ?? process.env['OPENCODE_SESSION_ID']
+      if (!of) fail(new Error('Pass --thread <id>'))
+      const { threadId } = await resolveTarget(of, options.dataDir)
+      if (!threadId) fail(new Error(`No Kimaki thread for ${of}`))
+      const again = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'thread.files', input: { threadId, messageId: message } })
+      if (again instanceof Error) fail(again)
+      process.stdout.write(again.data.files.length ? `${again.data.files.join('\n')}\n` : 'That message has no file that can still be fetched.\n')
     })
 
   cli.command('thread remove-user <thread>', 'Remove a user from a thread (thread ID, URL or session ID). Its answers then reach them only through the coordinator')

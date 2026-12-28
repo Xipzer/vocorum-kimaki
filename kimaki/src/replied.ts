@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-import { mask } from './board-mask.ts'
+import { mask } from './mask-secrets.ts'
 import { attribute, saidIn, type ChatMessage } from './thread-chat.ts'
 
 const WORDS = 160

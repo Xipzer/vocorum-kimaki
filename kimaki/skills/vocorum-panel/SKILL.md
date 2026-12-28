@@ -7,6 +7,7 @@ description: Only for Kimaki Discord sessions and their Vocorum peers. Put a pag
 The Vocorum Workspace opens next to the chat. Use it when a result reads badly as chat text:
 
 - **A page** (one `.html` file you write): a wide or long table, a dashboard, a chart, a comparison, a form, a mockup, a small tool.
+- **Several things compared**, with pictures and facts of each: a ready page from a small `.json`, see "Several things compared".
 - **A document**: a report or brief (`.md`, `.pdf`), data (`.csv`, `.json`), an image, audio or video.
 
 A short answer stays in the chat. Say in one line what you published; do not repeat its content.
@@ -25,6 +26,25 @@ kimaki_workspace({op:"put", id:"deploy-dash", file:"out/dash.html", title:"Deplo
 - A session that is also on Discord gets the item there as one message with the file attached, edited in place for each version and deleted on close. Do not upload the file to the chat as well.
 - A file or title that holds what looks like a key, token or password is refused whole. Remove the secret (show a masked form) and publish again.
 - From a shell: `kimaki workspace put|show|close <id> [file] [--title <t>] [--show] [--bind|--unbind]`, `kimaki workspace site <id> --port <n> [--path /] [--title <t>] [--show]`, `kimaki workspace list`. Pass `--session` only outside the owning agent shell.
+
+## Several things compared
+
+Two to eight things the person would otherwise look up one by one, with pictures and several facts each (flats, hotels, phones, cars, designs): write one small `.json` and put it, and the page is made from it. Pictures are fetched and made smaller for you. Not for one thing, two facts or a list that reads well in the chat; and where the ready page does not fit, write your own as before.
+
+```
+kimaki_workspace({op:"put", id:"flats", file:"flats.json", title:"Three flats in Lyon"})
+{"title": "Three flats in Lyon", "note": "Rent with heating in it.",
+ "facts": [{"name": "A month", "best": "low"}, {"name": "Metro", "best": "low"}, {"name": "Size", "best": "high"}, "Pets"],
+ "things": [
+  {"name": "Rue Garibaldi", "pick": true, "pictures": {"Living room": "adverts/garibaldi/1.jpg", "Kitchen": ["adverts/garibaldi/3.jpg", "adverts/garibaldi/4.jpg"]}, "place": "12 Rue Garibaldi, 69003 Lyon", "at": [45.7601, 4.8532],
+   "facts": {"A month": "€1,150", "Metro": "3 min, line B", "Size": "64 m²", "Pets": "Yes"},
+   "good": "Best for the price, and the quietest.", "bad": "The kitchen is old.", "links": [{"label": "Advert", "url": "https://…"}]}]}
+```
+
+- `facts` in the order they matter: the first four are what a phone shows at one look, so keep those to one to three words. `best` marks the lowest or highest number. It reads the first number only, so begin with it and use one unit for all: "70 min" and "45 min", not "1 h 10 min". Facts that are the same for all step back by themselves; one you do not know is left out and reads "Not said".
+- `pictures`: files or `https://` addresses under what they show, in the same words for each thing, so that kitchen stands next to kitchen; or just a folder. Up to 12 of each, the best first. `place` gives a Google Maps button. With `at` (north, east) on two or more, the page has a picture of the area; leave it out for the home of the person or of someone they know: OpenStreetMap is asked for that area.
+- `good` and `bad` are your own words, one short line each: what speaks for it, what against it or has to be asked first. `pick` marks the one you would take. In the chat: your pick and why, nothing the page says already.
+- Leave out `kind`; with `kind: "doc"` the file stays a document. What could not be used of your file is in the answer to `put`; there is no need to open the page yourself.
 
 ## An email you are not sure of
 

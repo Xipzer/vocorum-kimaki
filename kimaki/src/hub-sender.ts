@@ -19,6 +19,10 @@ export function transient(status: number) {
   return status === 408 || status === 425 || status === 429 || status >= 500
 }
 
+export function hubReason(body: Record<string, unknown> | null): string | undefined {
+  return [body?.['reason'], body?.['error'], body?.['message']].find((part): part is string => typeof part === 'string' && part.length < 300)
+}
+
 export function createHubSender() {
   const lanes = new Map<string, Lane>()
   let generation = 0

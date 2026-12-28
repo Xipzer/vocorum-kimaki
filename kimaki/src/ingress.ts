@@ -26,7 +26,7 @@ import { planNotice } from './plan-notice.ts'
 import { setTimeout as sleep } from 'node:timers/promises'
 import fs from 'node:fs'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   ChannelType,
   Events,
@@ -43,9 +43,9 @@ import {
 } from 'discord.js'
 import * as errore from 'errore'
 
-import { isCoordinatorChannel, oc, projectOf, workingDirectory, type Bot, type PromptFile } from './bot.ts'
+import { fetchConversation, isCoordinatorChannel, oc, projectOf, workingDirectory, type Bot, type PromptFile } from './bot.ts'
 import { asSubtext, button, buttonRow, formatError, NOTIFY_MESSAGE_FLAGS, SILENT_MESSAGE_FLAGS } from './format-parts.ts'
-import type { InteractionRoutes } from './interaction-context.ts'
+import { resolveTarget, type InteractionRoutes } from './interaction-context.ts'
 import { ConfigError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import { parseInput, sendInput } from './lock-routes.ts'
@@ -61,7 +61,9 @@ import { isVoiceAttachment, notePcm, parseVoiceMessage, transcribe, voiceFailure
 import { MARKS_MS, placeMarks, readVoiceMarks } from './voice-marks.ts'
 import { spelledByHub } from './voice-names.ts'
 import { attachmentName, type VoiceNote } from './voice-note.ts'
-import { createDeliveries, withDelivery, type Capture, type Obligation } from './delivery.ts'
+import { createDeliveries, readStart, withDelivery, type Capture, type Obligation, type Start } from './delivery.ts'
+import { pickedModel } from './commands/preference-commands.ts'
+import { noteOrigin } from './old-files.ts'
 import { obligationReceipt, type Receipt } from './obligation.ts'
 import { forgetTaken, takeRelay, takenBefore } from './remote-wait.ts'
 import { isPost, routePostReply } from './post-relay.ts'
@@ -116,7 +118,7 @@ export function memberCanUseKimaki(bot: Pick<Bot, 'allowAllUsers'>, member: Guil
 
 // Attachments are saved under <dataDir>/attachments/<messageId>/ and sent as
 // file:// URIs; OpenCode reads them into the prompt (images are resized there).
-async function saveAttachments({
+export async function saveAttachments({
   dataDir,
   messageId,
   attachments,
@@ -154,6 +156,7 @@ async function saveAttachment({ attachment, messageId, hub, file }: { attachment
   const written = await Promise.all([fs.promises.writeFile(file, bytes), small && fs.promises.writeFile(beside, small)])
     .catch((e) => new AttachmentError({ file: attachment.name, cause: e }))
   if (written instanceof Error) return written
+  if (hub) await noteOrigin(file, attachment.url, bytes)
   return { uri: pathToFileURL(file).href, name: attachment.name, source, ...(small && { small: pathToFileURL(beside).href }) }
 }
 
@@ -400,6 +403,12 @@ async function handleKeptEnvelope(bot: Bot, { message, obligation, answer }: { m
   forgetTaken(bot, message.id)
 }
 
+async function startModel(bot: Bot, channelId: string, start: Start) {
+  const target = await resolveTarget(bot, channelId)
+  const picked = target instanceof Error ? target : await pickedModel(bot, { target, given: start })
+  return picked instanceof Error ? picked : picked.model
+}
+
 // `statusMessage`: set when a Retry click handles a voice message again.
 async function handleMessage(bot: Bot, { message, statusMessage = null, captured = {} }: { message: Message; statusMessage?: Message | null; captured?:Capture }) {
   const receipt = obligationReceipt(bot,captured.obligation,message.id,message.channelId)
@@ -521,11 +530,15 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
   const startedNote = (result: { threadId: string }) =>
     route.kind === 'fork' ? `Session forked! Continue in <#${result.threadId}>` : `Started a new session in <#${result.threadId}>`
 
+  const start = thread ? null : captured.start ?? (captured.again && bot.hubGateway ? readStart(await bot.discord.rest.get(Routes.channelMessage(message.channelId, message.id)).catch(() => null)) : null)
+  const picked = start && await startModel(bot, channelId, start)
+  if (picked instanceof Error) return reportError(picked)
+
   // Coordinator: the channel is the conversation of one long session.
   if (coordinator && channel.type === ChannelType.GuildText) {
-    // A spoken agent is for a new thread: the coordinator keeps its own agent and model.
-    const result = route.kind === 'new-session' || (route.kind === 'steer' && route.agent && !btw)
-      ? await startSession(bot, { ...input, channelId, directory: project.directory, route: { kind: 'steer', text: route.text, ...(route.agent && { agent: route.agent }) }, startMessageId: null })
+    const own = route.kind === 'steer' && picked && !btw ? { model: picked, showInput: Boolean(voice) } : null
+    const result = route.kind === 'new-session' || (route.kind === 'steer' && (route.agent || own) && !btw)
+      ? await startSession(bot, { ...input, channelId, directory: project.directory, route: { kind: 'steer', text: route.text, ...(route.agent && { agent: route.agent }) }, ...(own ?? { startMessageId: null }) })
       : bot.store.getState().roots[channel.id]
         ? await dispatch(bot, { ...input, conversation: channel, route, btw: btw ?? undefined })
         : await startCoordinator(bot, {
@@ -537,7 +550,7 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
     if (forking) bot.features.queues.forked(forking, message.id, result && !(result instanceof Error) ? result.threadId : null)
     if (result instanceof Error) return reportError(result)
     receipt(result?.sessionId ?? sessionId ?? null)
-    if (!result || result.threadId === channel.id) return
+    if (!result || result.threadId === channel.id || own) return
     await message.reply({ content: asSubtext(startedNote(result)), allowedMentions: { repliedUser: false }, flags: SILENT_MESSAGE_FLAGS }).catch(() => undefined)
     return
   }
@@ -552,6 +565,7 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
       route: first,
       ...input,
       showInput: Boolean(voice),
+      ...(picked && { model: picked }),
     })
     if (started instanceof Error) return reportError(started)
     receipt(started.sessionId)
@@ -583,6 +597,19 @@ export type Ingress = ReturnType<typeof createIngress>
 
 // Messages of one channel are handled in arrival order: a text sent while a voice
 // message is transcribed waits for it (voice-attachments.e2e.test.ts). A Retry click joins the same chain.
+export async function filesAgain(bot: Bot, { threadId, messageId }: { threadId: string; messageId: string }): Promise<Error | string[]> {
+  const thread = await fetchConversation(bot, threadId)
+  if (thread instanceof Error) return thread
+  const places = [thread, ...(thread.isThread() && thread.parent?.isTextBased() ? [thread.parent] : [])]
+  for (const place of places) {
+    const message = 'messages' in place ? await place.messages.fetch(messageId).catch(() => null) : null
+    if (!message) continue
+    const saved = await saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId, attachments: [...message.attachments.values()] })
+    return saved instanceof Error ? saved : saved.flatMap((file) => (file.missing ? [] : [fileURLToPath(file.uri)]))
+  }
+  return new ConfigError({ reason: `Message ${messageId} is neither in this thread nor where it began` })
+}
+
 export function createIngress() {
   const deliveries = createDeliveries()
   const chains = new Map<string, Promise<void>>()
@@ -651,7 +678,7 @@ export function createIngress() {
         await handleMessage(bot,{message,captured})
       }})
     }
-    deliveries.watch(bot.discord,owed,()=>{ if (bot.hubGateway) for (const {messageId,channelId,obligation} of takenBefore(bot)) owed(channelId,messageId,{obligation}) })
+    deliveries.watch(bot.discord,owed,()=>{ if (bot.hubGateway) for (const {messageId,channelId,obligation} of takenBefore(bot)) owed(channelId,messageId,{obligation,again:true}) })
     const hasMirrorSource = async (message: Pick<Message, 'id' | 'channelId' | 'attachments'>) => {
       if (!bot.peerDataDirs.length) return false
       const roots = bot.store.getState().roots
@@ -701,11 +728,11 @@ export function createIngress() {
   }
 
   function retry(bot: Bot, { message, status }: { message: Message; status: Message }) {
-    serialize({ bot, channelId: message.channelId, task: () => handleMessage(bot, { message, statusMessage: status }) })
+    serialize({ bot, channelId: message.channelId, task: () => handleMessage(bot, { message, statusMessage: status, captured: { again: true } }) })
   }
 
   function redeliver(bot: Bot, message: Message) {
-    const captured = {delivery:deliveries.of(message.id)}
+    const captured: Capture = {delivery:deliveries.of(message.id),again:true}
     serialize({ bot, channelId: message.channelId, task: () => handleMessage(bot, { message,captured }), message })
   }
 

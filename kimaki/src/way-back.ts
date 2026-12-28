@@ -23,12 +23,12 @@ const ROUNDS_MS = 60 * MINUTE
 const LONG_TOKENS = 400_000
 const STILL_MS = 60 * MINUTE
 
-type Owed = { threadId: string; sessionId: string; prompt: string; to: string; at: number; wake?: number; idleSince?: number }
+type Owed = { threadId: string; sessionId: string; prompt: string; to: string; asker?: string; at: number; wake?: number; idleSince?: number }
 
 const BY_ITSELF = '-# Sent by Kimaki, as its run ended without a message to you.'
 const more = (threadId: string) => `${BY_ITSELF} All of it: kimaki session read ${threadId}`
 
-export const asks = (text: string) => !text.includes(BY_ITSELF) && /\S\?(?=[\s"'”’)\]*_]|$)/.test(text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|https?:\/\/\S+/g, ' '))
+export const asks = (text: string) => !text.includes(BY_ITSELF) && /\S\?(?=[\s"'”’)\]*_]|$)/.test(text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|https?:\/\/\S+|"[^"\n]{1,40}\?"|“[^”\n]{1,40}\?”/g, ' '))
 
 const POLITE = new Set('ok okay thanks thank you so very much thx noted understood received acknowledged got it that this all great perfect good will do for the answer reply update info'.split(' '))
 export const onlyThanks = (text: string) => {
@@ -91,7 +91,7 @@ export function createWayBack() {
     }))
   }
 
-  function passed(b: Bot, { from, to, text, prompt, sessionId, wake, quiet = false, waits = false }: { from: string; to: string; text: string; prompt?: string; sessionId?: string; wake?: number | null; quiet?: boolean; waits?: boolean }): { asks: boolean; answers: boolean } {
+  function passed(b: Bot, { from, to, text, prompt, asker, sessionId, wake, quiet = false, waits = false }: { from: string; to: string; text: string; prompt?: string; asker?: string; sessionId?: string; wake?: number | null; quiet?: boolean; waits?: boolean }): { asks: boolean; answers: boolean } {
     if (from === to) return { asks: false, answers: false }
     const spoken = recent(from, to)
     if (spoken.at(-1)?.from !== from) turns.set(pair(from, to), [...spoken, { from, at: Date.now() }])
@@ -99,8 +99,14 @@ export function createWayBack() {
     const answers = asked.delete(`${to} ${from}`)
     if (quiet || answers || !asks(text)) return { asks: false, answers }
     asked.set(`${from} ${to}`, Date.now())
-    if (prompt && sessionId && !waits && !isCoordinatorChannel(b, from)) put(prompt, { threadId: to, sessionId, prompt, to: from, at: Date.now(), ...(wake && { wake }) })
+    if (prompt && sessionId && !waits && !isCoordinatorChannel(b, from)) put(prompt, { threadId: to, sessionId, prompt, to: from, ...(asker && { asker }), at: Date.now(), ...(wake && { wake }) })
     return { asks: !waits, answers }
+  }
+
+  function wroteElsewhere(b: Bot, { sessionId, to, asker, text, quiet }: { sessionId: string; to: string; asker?: string; text: string; quiet?: boolean }) {
+    const from = b.store.getState().sessionThreads[sessionId]
+    if (from) passed(b, { from, to, text, quiet })
+    for (const [id, entry] of owed) if (entry.sessionId === sessionId && asker && entry.asker === asker) put(id)
   }
 
   const waitsFor = (view: ThreadView) =>
@@ -153,6 +159,7 @@ export function createWayBack() {
     isQuestion: ({ from, to, text }: { from: string; to: string; text: string }) => asks(text) && !asked.has(`${to} ${from}`),
     known,
     passed,
+    wroteElsewhere,
     observe(view: ThreadView, event: ThreadEvent) {
       if (!bot || isKimakiEvent(event) || Reflect.get(event.data, 'sessionID') !== view.sessionId) return
       if (event.type === 'session.inbox.delivered') {

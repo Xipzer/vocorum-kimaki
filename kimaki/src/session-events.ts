@@ -92,6 +92,11 @@ export function createEventRecorder({ dataDir, workspace = false }: { dataDir: s
       entry.bytes += Buffer.byteLength(line)
       entry.stream.write(line)
     },
+    async letGo(threadId: string): Promise<void> {
+      const entry = streams.get(threadId)
+      streams.delete(threadId)
+      if (entry) await new Promise<void>((resolve) => entry.stream.end(() => resolve()))
+    },
     async close(): Promise<void> {
       steps?.close()
       await Promise.all(

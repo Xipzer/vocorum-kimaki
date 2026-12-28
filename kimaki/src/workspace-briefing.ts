@@ -28,7 +28,7 @@ import { choiceNote, closeChoice, freeReceipt, freeReceipts, holdReceipt, keepRe
 const logger = createLogger('BRIEFING')
 const refuse = (reason: string) => new ConfigError({ reason })
 
-const IMAGE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }
+export const IMAGE_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }
 const KEYS = ['id', 'title', 'subtitle', 'send', 'stats', 'callouts', 'sections', 'timeline']
 const PICTURE_BYTES = Math.floor((BRIEFING_CAPS.picture - 64) * 3 / 4)
 const PLACEHOLDER = 'data:image/png;base64,AA=='
@@ -52,11 +52,11 @@ const PILLOW = [
   'im.thumbnail((side, side))',
   'im.save(out, "JPEG", quality=82)',
 ].join('\n')
-async function shrink(absolute: string): Promise<Buffer | null> {
-  const out = path.join(os.tmpdir(), `kimaki-briefing-${process.pid}-${Date.now()}.jpg`)
+export async function shrink(absolute: string, sides = SIDES, most = PICTURE_BYTES): Promise<Buffer | null> {
+  const out = path.join(os.tmpdir(), `kimaki-picture-${crypto.randomUUID()}.jpg`)
   const source = /\.gif$/i.test(absolute) ? `${absolute}[0]` : absolute
   try {
-    for (const side of SIDES) {
+    for (const side of sides) {
       const tries: [string, string[]][] = [
         ...(process.platform === 'darwin' ? [['sips', ['-Z', String(side), '-s', 'format', 'jpeg', '-s', 'formatOptions', '82', absolute, '--out', out]] as [string, string[]]] : []),
         ['python3', ['-c', PILLOW, absolute, out, String(side)]],
@@ -66,7 +66,7 @@ async function shrink(absolute: string): Promise<Buffer | null> {
       for (const [command, args] of tries) {
         if (!(await run(command, args, { timeout: 60_000 }).then(() => true, () => false))) continue
         const bytes = await fs.promises.readFile(out).catch(() => null)
-        if (bytes && bytes.length <= PICTURE_BYTES) return bytes
+        if (bytes && bytes.length <= most) return bytes
         if (bytes) break
       }
     }

@@ -13,6 +13,7 @@ export const SECRET_PATTERNS: Record<string, RegExp> = {
   telegram_bot_token: /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/g,
   private_key_block: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g,
   vocorum_pass: /vocorum-pass:[A-Za-z0-9_-]{40,600}/g,
+  vocorum_connect: /vocorum:\/\/connect\/[A-Za-z0-9_-]{40,800}/g,
   jwt: /(?<!eyJ[A-Za-z0-9_-]*?)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   env_secret: new RegExp(`^(?:[A-Z]${NAME_PART}(?:KEY|PASS|SEED)${NAME_PART}|(?=[A-Z])${SECRET_NAME})\\s*=\\s*\\S{8,}`, 'gm'),
 }
@@ -53,4 +54,9 @@ export function secretsOf(text: string): Array<{ kind: string; start: number; en
     return marked
   })
   return found
+}
+
+export function secretSpans(text: string): Array<{ kind: string; start: number; end: number }> {
+  const found = secretsOf(text).map(({ kind, start, end }) => ({ kind, start, end }))
+  return found.filter((f) => !found.some((o) => o !== f && o.start <= f.start && o.end >= f.end && o.end - o.start > f.end - f.start)).sort((a, b) => a.start - b.start)
 }

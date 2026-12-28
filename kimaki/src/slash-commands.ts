@@ -56,7 +56,7 @@ import {
 
 import { agentUiRoutes } from './agent-ui.ts'
 import { postRoutes } from './post-relay.ts'
-import { boardActionRoutes } from './workspace-board.ts'
+import { oldBoardRoutes } from './old-boards.ts'
 import { oc, projectOf, type Bot, type ModelChoice } from './bot.ts'
 import { createLoginRoutes } from './commands/login-commands.ts'
 import { mcpRoutes } from './commands/mcp-commands.ts'
@@ -163,7 +163,7 @@ export function createInteractionRegistry(): InteractionRegistry {
     taskRoutes,
     agentUiRoutes,
     postRoutes,
-    boardActionRoutes,
+    oldBoardRoutes,
     permissionRoutes,
     createQuestionHandlers(),
     voiceRetryRoutes,

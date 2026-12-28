@@ -10,9 +10,9 @@ export const SECRETS_INSTRUCTION_KEY = 'kimaki-secrets'
 export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/
 const NAMES_FRESH_MS = 5 * 60_000
 
-export async function callPeer(bot: Bot, route: string, input: Record<string, unknown>): Promise<Record<string, unknown> | null> {
+export async function callPeer(bot: Bot, route: string, input: Record<string, unknown>, timeoutMs = 20_000): Promise<Record<string, unknown> | null> {
   for (const dataDir of bot.peerDataDirs) {
-    const answer = await callPeerBot({ dataDir, route, input, timeoutMs: 20_000 })
+    const answer = await callPeerBot({ dataDir, route, input, timeoutMs })
     if (!answer) continue
     if (!answer.ok) throw new ConfigError({ reason: answer.said ?? `the hub-side Kimaki did not answer: ${answer.reason}` })
     if (answer.data && typeof answer.data === 'object') return answer.data as Record<string, unknown>

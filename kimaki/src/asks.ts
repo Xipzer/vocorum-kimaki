@@ -1,7 +1,7 @@
 import { ChannelType } from 'discord.js'
 import * as orm from 'drizzle-orm'
 
-import { mask } from './board-mask.ts'
+import { mask } from './mask-secrets.ts'
 import { oc, type Bot } from './bot.ts'
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError } from './errors.ts'

@@ -21,7 +21,6 @@ import type { EventLoop } from './event-loop.ts'
 import type { Ingress } from './ingress.ts'
 import type { HubQueues } from './hub-queues.ts'
 import type { HubLive } from './hub-live.ts'
-import type { WorkspaceBoards } from './workspace-board.ts'
 import type { WorkspaceItems } from './workspace-items.ts'
 import type { QueueMerge } from './queue-merge.ts'
 import type { Askers } from './askers.ts'
@@ -68,7 +67,6 @@ export type BotFeatures = {
   voiceCalls: VoiceCalls
   coordinatorNotes: CoordinatorNotes
   ingress: Ingress
-  boards: WorkspaceBoards
   items: WorkspaceItems
   queueMerge: QueueMerge
   jobs: Jobs

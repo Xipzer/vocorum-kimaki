@@ -18,7 +18,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { notByAgents } from './lent-list.ts'
-import { reservedBoardFile } from './board-document.ts'
 import crypto from 'node:crypto'
 import { Events, MessageFlags, type Message } from 'discord.js'
 import * as errore from 'errore'
@@ -833,8 +832,6 @@ export async function send(
   input: SendInput,
   { localOnly = false, task, shownIn, messageId: given, clicked, buttons, username, person = false, back = false }: { localOnly?: boolean; task?: ScheduledRun; shownIn?: string; messageId?: string; clicked?: boolean; buttons?: string; username?: string; person?: boolean; back?: boolean } = {},
 ) {
-  const reserved = reservedBoardFile(input.files)
-  if (reserved) return reserved
   if (input.worktree !== undefined && (input.cwd || input.threadId || input.sessionId || input.notifyOnly)) {
     return new ConfigError({ reason: '--worktree requires a new session without --cwd or --notify-only.' })
   }
@@ -893,7 +890,7 @@ export async function send(
       if (held) return held
     }
     const gone = <T extends object>(result: T, here?: { prompt: string; sessionId: string; wake: number | null }) => {
-      const passed = agents && bot.features.wayBack.passed(bot, { ...agents, ...here, quiet: input.fyi === true, waits: input.wait !== undefined && Reflect.get(result, 'sessionId') !== null })
+      const passed = agents && bot.features.wayBack.passed(bot, { ...agents, ...here, asker: input.senderSessionId ?? input.sourceSessionId, quiet: input.fyi === true, waits: input.wait !== undefined && Reflect.get(result, 'sessionId') !== null })
       if (passed?.answers && here) void handOver(bot, { threadId: agents!.to, after: 0 }).then((handed) => { if (handed instanceof Error) logger.warn(`an answer waits in thread ${agents!.to}`, handed) })
       const own = Reflect.get(result, 'note'), note = [typeof own === 'string' ? own : passed && passed.asks && 'Its answer comes here as a message by itself: go on, or end your turn.', agents && !back && agents.text.length > LONG_MESSAGE && `${agents.text.length.toLocaleString('en')} characters, and all of them stay in its context: next time about 500, the rest in a file.`].filter(Boolean).join(' ')
       return input.senderSessionId && note ? { ...result, note } : result
@@ -1033,8 +1030,6 @@ export async function send(
 // `kimaki upload-to-discord`: posts local files into the session's thread (or the voice channel chat),
 // after the output already queued there. Answers once Discord has them.
 export async function upload(bot: Bot, { id, files }: { id: string; files: Array<{ path: string; name: string }> }, signal?: AbortSignal) {
-  const reserved = reservedBoardFile(files)
-  if (reserved) return reserved
   const { sessionThreads, roots } = bot.store.getState()
   const sessionThread = sessionThreads[id] ?? (roots[id] ? id : undefined)
   // Voice calls have no session: they upload into the text chat of the voice channel.

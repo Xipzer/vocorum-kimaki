@@ -4,7 +4,7 @@ import path from 'node:path'
 import { Events } from 'discord.js'
 
 import { oc, type Bot } from './bot.ts'
-import { mask } from './board-mask.ts'
+import { mask } from './mask-secrets.ts'
 import { formatToolFailed, formatToolLine, type ToolInput } from './format-parts.ts'
 import { hubJson } from './hub-sender.ts'
 import { createLogger } from './logger.ts'

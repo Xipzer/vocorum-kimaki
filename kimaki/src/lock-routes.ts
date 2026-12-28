@@ -35,17 +35,19 @@ import { findThreads, pointedNote, readThread } from './thread-reading.ts'
 import { fanOutToPeers, followPeerPrompt, markReplaced, mirrorChannel, sendToPeers, tellPeers } from './mirror.ts'
 import { createLogger } from './logger.ts'
 import { mirrorDiscordMessage } from './discord-follow.ts'
+import { filesAgain } from './ingress.ts'
 import { linkRemote, linkSessions, listLinks, resolveLinkTarget, unlinkSessions } from './session-links.ts'
 import { channelForDirectory, channelForSession, fork, resume, sessionCwd } from './sessions.ts'
 import { createSleep, sleepLength } from './sleeps.ts'
 import { btwOf, conversationTyping, isBusy, sameQuestion, turnTexted, workersTyping } from './thread-reducer.ts'
 import { whenIdle } from './when-idle.ts'
 import { worktreeName } from './worktrees.ts'
-import { boardInput, chooseInput } from './workspace-board.ts'
 import { claimPost, post, relayOn, setRelay } from './post-relay.ts'
 import { unansweredThreads } from './unanswered.ts'
 import { mirrorPresences } from './discord-presence.ts'
 import { askSecrets, showAsked } from './secret-asks.ts'
+import { callFriend, FRIEND_JOB_ID } from './friend-jobs.ts'
+import { runInRoom } from './friend-answers.ts'
 import { HUB_SECRET_NAME } from './secret-name.ts'
 import { hubAsksForSecrets, secretAccess, SECRET_NAME, staleSecretNames, useSecrets } from './secrets.ts'
 import { applyCopySettings, copyOf, knownCopies, parseCopySettings, readCopySettings, runOurs, sendCopies } from './discord-copy.ts'
@@ -409,13 +411,9 @@ async function openCodeWarmingMs(bot: Bot, directory: string): Promise<number | 
 const loginField = z.string({ error: 'Login fields must be non-empty strings' }).min(1, { error: 'Login fields must be non-empty strings' }).optional()
 
 export const lockRoutes = {
-  panel: route({ input: boardInput, run: (bot, input) => bot.features.boards.change(bot, input) }),
   workspace: route({ input: itemInput, run: (bot, input) => bot.features.items.change(bot, input) }),
   'workspace.copy': route({ input: itemInput, run: (bot, input) => bot.features.items.copy(bot, input) }),
   'workspace.list': route({ input: z.object({}).strict(), run: (bot) => bot.features.items.list(bot) }),
-  'panel.pull': route({ input: z.object({ sessionId: text('sessionId') }).strict(), run: (bot, { sessionId }) => bot.features.boards.pull(bot, sessionId) }),
-  'panel.choose': route({ input: chooseInput, run: (bot, input) => bot.features.boards.choose(bot, input) }),
-  'panel.copy': route({ input: z.object({ sessionId: text('sessionId') }).strict(), run: (bot, { sessionId }) => bot.features.boards.copy(bot, sessionId) }),
   send: route({
     input: sendRoute,
     run: async (bot, { sendAt, preRun, allowConcurrency, ...input }) => {
@@ -438,6 +436,13 @@ export const lockRoutes = {
   'thread.chat': route({
     input: z.object({ id: text('id').regex(/^\d{17,20}$/, { error: 'id must be a thread ID' }), sessionId: text('sessionId').optional(), from: text('from').optional(), message: z.string().regex(/^\d{17,20}$/, { error: '--message takes the ID of a message' }).optional(), before: z.string().regex(/^\d{17,20}$/, { error: '--before takes the ID of a message' }).optional(), limit: z.number().int().min(0).max(100).optional(), forwarded: z.boolean().optional(), timeoutMs: z.number().optional() }),
     run: (bot, input) => readThread(bot, input),
+  }),
+  'thread.files': route({
+    input: z.object({ threadId: text('threadId'), messageId: z.string().regex(/^\d{1,20}$/, { error: 'messageId must be a message ID' }) }),
+    run: async (bot, input) => {
+      const files = await filesAgain(bot, input)
+      return files instanceof Error ? files : { files }
+    },
   }),
   'thread.find': route({
     input: z.object({ words: text('words'), sessionId: text('sessionId').optional(), from: text('from').optional(), forwarded: z.boolean().optional() }),
@@ -655,6 +660,30 @@ export const lockRoutes = {
       if (!thread) return new ConfigError({ reason: 'Run it from an agent shell (the card opens in its thread)' })
       return fromBtw(bot, input.sessionId) ?? askSecrets(bot, { ...input, threadId: thread })
     },
+  }),
+  'friend.call': route({
+    input: z.object({
+      call: z.discriminatedUnion('do', [
+        z.object({ do: z.literal('list') }),
+        z.object({ do: z.enum(['ask', 'question']), friend: text('friend'), folder: text('folder'), words: z.string().trim().min(1).max(2000, { error: 'At most 2,000 letters' }) }),
+        z.object({ do: z.enum(['show', 'end']), job: z.string().regex(FRIEND_JOB_ID) }),
+        z.object({ do: z.literal('run'), job: z.string().regex(FRIEND_JOB_ID), command: z.string().min(1).max(100_000), key: z.string().min(8).max(100) }),
+        z.object({ do: z.literal('wait'), job: z.string().regex(FRIEND_JOB_ID), n: z.number().int().positive() }),
+      ]),
+      threadId: text('threadId').optional(),
+      sessionId: text('sessionId').optional(),
+      forwarded: z.boolean().optional(),
+    }),
+    run: async (bot, { call, threadId, ...input }) => {
+      const thread = threadId ?? (input.sessionId ? bot.store.getState().sessionThreads[input.sessionId] : undefined)
+      if (!thread) return new ConfigError({ reason: 'Run it from an agent shell' })
+      const side = call.do === 'ask' || call.do === 'question' ? fromBtw(bot, input.sessionId) : null
+      return side ?? callFriend(bot, { call, ...input, threadId: thread })
+    },
+  }),
+  'friend.room': route({
+    input: z.object({ sessionId: text('sessionId'), command: z.string().min(1).max(20_000) }),
+    run: async (bot, input) => runInRoom(bot, input),
   }),
   'secret.asked': route({
     input: z.object({ sessionId: text('sessionId'), names: z.array(z.string().regex(HUB_SECRET_NAME)).min(1).max(12), why: z.string().optional(), url: z.string().optional() }),
@@ -1023,6 +1052,14 @@ export const lockRoutes = {
       const thread = await fetchConversation(bot, target.threadId)
       if (thread instanceof Error) return thread
       return sessionCwd(bot, { conversation: thread, directory: input.directory })
+    },
+  }),
+  'session.wrote': route({
+    input: z.object({ sessionId: text('sessionId'), to: text('to'), asker: text('asker').optional(), text: z.string(), quiet: z.boolean().optional(), mirrored: z.boolean().optional() }),
+    run: async (bot, { mirrored, ...said }) => {
+      bot.features.wayBack.wroteElsewhere(bot, said)
+      if (!mirrored) await tellPeers(bot, 'session.wrote', { ...said, mirrored: true }, 3_000)
+      return {}
     },
   }),
   'session.links': route({

@@ -7,7 +7,14 @@ const CHOICES = ['queue', 'fork', 'add'] as const
 export type Delivery = (typeof CHOICES)[number]
 export type Obligation = { id:string; revision:number }
 export type Spoken = { unheard: string[]; line?: true }
-export type Capture = { delivery?:Delivery; obligation?:Obligation; spoken?:Spoken; replied?:Replied }
+export type Start = { model: string; variant: string | null }
+export type Capture = { delivery?:Delivery; obligation?:Obligation; spoken?:Spoken; replied?:Replied; start?:Start; again?:true }
+
+export function readStart(raw: unknown): Start | null {
+  const start = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)['start'] : undefined
+  const { model, variant } = (start && typeof start === 'object' ? start : {}) as Record<string, unknown>
+  return typeof model === 'string' && model ? { model, variant: typeof variant === 'string' && variant ? variant : null } : null
+}
 
 const KEEP = 1000
 
@@ -21,6 +28,8 @@ export function createDeliveries() {
         const { id, delivery, obligation, talk } = packet.d as { id?: unknown; delivery?: unknown; obligation?: Obligation & { with?: { unheard?: unknown; line?: unknown } }; talk?: unknown }
         if (typeof id !== 'string') return
         const captured: Capture = {}
+        const start = readStart(packet.d)
+        if (start) captured.start = start
         const choice = CHOICES.find((known) => known === delivery)
         if (choice) captured.delivery = choice
         if (typeof obligation?.id === 'string' && obligation.id && Number.isSafeInteger(obligation.revision) && obligation.revision>=0) {
@@ -30,7 +39,7 @@ export function createDeliveries() {
           const unheard = obligation?.with?.unheard
           captured.spoken = { unheard: Array.isArray(unheard) ? unheard.filter((from): from is string => typeof from === 'string').slice(-8).map((from) => from.slice(0, 100)) : [], ...(obligation?.with?.line === true && { line: true }) }
         }
-        if (!captured.delivery && !captured.obligation && !captured.spoken) { byMessage.delete(id); return }
+        if (!captured.delivery && !captured.obligation && !captured.spoken && !captured.start) { byMessage.delete(id); return }
         byMessage.set(id, captured)
         const channelId = (packet.d as {channel_id?:unknown}).channel_id
         if (captured.obligation && typeof channelId === 'string') onOwed?.(channelId,id,captured)

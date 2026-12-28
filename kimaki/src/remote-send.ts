@@ -10,7 +10,6 @@
 // (sendWithoutBot). Light imports only: the CLI loads this file.
 
 import crypto from 'node:crypto'
-import { reservedBoardFile } from './board-document.ts'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -36,8 +35,6 @@ export function promptFilePath(file: { uri: string }): string {
 }
 
 export function remoteEnvelope(input: SendInput, limit = 2000) {
-  const reserved = reservedBoardFile(input.files)
-  if (reserved) return reserved
   const requestId = crypto.randomBytes(8).toString('hex')
   // A session of this machine means nothing to the receiving bot.
   const { files, prompt, senderSessionId: _sender, ...options } = input

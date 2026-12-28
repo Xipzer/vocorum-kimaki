@@ -12,6 +12,7 @@ import { loginKnown } from './login-keepalive.ts'
 import {
   accountId, apart, ASK_EVERY_MS, askLogin, atFullWindow, createReporter, isRecord, keyHasCredit, keyRow, PROVIDERS, providerThreads, text, type AccountUsage,
 } from './plan-report.ts'
+import { BUTTON_FEATURE, SIGN_IN_FEATURE, startSignIns } from './sign-ins.ts'
 
 const logger = createLogger('USAGE')
 
@@ -69,7 +70,7 @@ export type Beside = {
 }
 
 const reports = () => process.env['KIMAKI_PLAN_REPORT'] !== '0'
-export const accountFeatures = (): string[] => (reports() ? ['plan-account'] : [])
+export const accountFeatures = (): string[] => (reports() ? ['plan-account', SIGN_IN_FEATURE, BUTTON_FEATURE] : [])
 
 export function startAccountUsage(bot: Bot, { firstMs = FIRST_MS, tickMs = TICK_MS, askEveryMs = ASK_EVERY_MS, beside }: { firstMs?: number; tickMs?: number; askEveryMs?: number; beside?: Beside } = {}): () => void {
   if (!bot.hubGateway || !reports()) return () => undefined
@@ -182,6 +183,10 @@ export function startAccountUsage(bot: Bot, { firstMs = FIRST_MS, tickMs = TICK_
     })()
   }
   bot.discord.on(Events.Raw, onRaw)
+  const endSignIns = startSignIns(bot, {
+    report: () => tick({ now: true }),
+    idOf: (credentialID) => ((row) => row && { id: accountId(row), account: row.account })(lastRows.find((row) => row.id === credentialID)),
+  })
 
   const first = setTimeout(() => void tick(), firstMs)
   const timer = setInterval(() => void tick(), tickMs)
@@ -191,5 +196,6 @@ export function startAccountUsage(bot: Bot, { firstMs = FIRST_MS, tickMs = TICK_
     clearTimeout(first)
     clearInterval(timer)
     bot.discord.off(Events.Raw, onRaw)
+    endSignIns()
   }
 }
