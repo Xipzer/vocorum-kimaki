@@ -4,6 +4,7 @@
 
 import { createLocationLists, type LocationLists } from './location-lists.ts'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -456,10 +457,18 @@ async function putInstructions(
   if (put instanceof Error) return put
 }
 
+const AWAY_MS = 8 * 60_000
+
 export type PluginWait = (directory: string, waiting?: () => void) => Promise<ConfigError | OpenCodeUnavailableError | OpenCodeError | void>
 
 function waitingForPlugin(conversation: Conversation) {
   void conversation.send({ content: '-# OpenCode is starting. Your message is queued and will run automatically.', allowedMentions: { parse: [] } }).catch((error:Error)=>logger.warn('plugin wait notice',error))
+}
+
+function folderGone(directory: string): ConfigError | undefined {
+  if (fs.existsSync(directory)) return
+  const shown = directory.startsWith(os.homedir() + path.sep) ? `~${directory.slice(os.homedir().length)}` : directory
+  return new ConfigError({ reason: `The project folder is missing: ${shown}. Bring it back there, then send your message again.` })
 }
 
 export function createPluginWait(bot: Pick<Bot, 'opencode'>): PluginWait {
@@ -469,16 +478,35 @@ export function createPluginWait(bot: Pick<Bot, 'opencode'>): PluginWait {
     const timer = waiting ? setTimeout(waiting,10_000) : undefined
     using notice = { [Symbol.dispose]() { clearTimeout(timer) } }
     let delay = 200
+    let awaySince: number | null = null
+    const comesBack = async (error: OpenCodeUnavailableError | OpenCodeError) => {
+      const away = !bot.opencode.connected || (error instanceof OpenCodeError && error.cause instanceof Error && Reflect.get(error.cause, 'reason') === 'Transport')
+      awaySince ??= Date.now()
+      if (!waiting || !away || Date.now() - awaySince > AWAY_MS) return false
+      await sleep(1_000)
+      return true
+    }
     while (waiting || Date.now() < deadline) {
       const endpoint = bot.opencode.endpoint
-      if (!endpoint) return new OpenCodeUnavailableError({ reason: 'not connected' })
+      if (!endpoint) {
+        const error = new OpenCodeUnavailableError({ reason: 'not connected' })
+        if (await comesBack(error)) continue
+        return error
+      }
       // The integration catalog waits for activations OpenCode already started; plugin.list does not.
       const activated = await endpoint.client.integration.list({ location })
         .catch((cause) => new OpenCodeError({ operation: 'integration.list', cause }))
-      if (activated instanceof Error) return activated
+      if (activated instanceof Error) {
+        if (await comesBack(activated)) continue
+        return folderGone(directory) ?? activated
+      }
       const plugins = await endpoint.client.plugin.list({ location })
         .catch((cause) => new OpenCodeError({ operation: 'plugin.list', cause }))
-      if (plugins instanceof Error) return plugins
+      if (plugins instanceof Error) {
+        if (await comesBack(plugins)) continue
+        return plugins
+      }
+      awaySince = null
       if (bot.opencode.endpoint !== endpoint) continue
       if (plugins.data.some((plugin) => plugin.id === PLUGIN_NAME && plugin.state.status === 'active')) return
       // A plugin that fails to load has no ID: find the shim directory by its path.

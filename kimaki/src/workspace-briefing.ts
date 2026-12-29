@@ -17,6 +17,7 @@ import {
   type Answer, type Briefing, type Item, type Pick, type Picks,
 } from './briefing.ts'
 import { ConfigError, OpenCodeError } from './errors.ts'
+import { keptState, saveState } from './fork-state.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { pressedLate } from './late-press.ts'
 import { createLogger } from './logger.ts'
@@ -151,14 +152,10 @@ function forms(dataDir: string): Map<string, Kept> {
   if (all) return all
   all = new Map()
   kept.set(dataDir, all)
-  try {
-    const saved: unknown = JSON.parse(fs.readFileSync(keptFile(dataDir), 'utf8'))
-    for (const [key, entry] of saved && typeof saved === 'object' ? Object.entries(saved) : []) {
-      const { form, v, message, at } = (entry ?? {}) as Partial<Kept>
-      const checked = checkBriefing(form)
-      if ('briefing' in checked && typeof v === 'number' && typeof message === 'string') all.set(key, { form: checked.briefing, v, message, ...(typeof at === 'number' && { at }) })
-    }
-  } catch {
+  for (const [key, entry] of Object.entries(keptState(keptFile(dataDir)))) {
+    const { form, v, message, at } = (entry ?? {}) as Partial<Kept>
+    const checked = checkBriefing(form)
+    if ('briefing' in checked && typeof v === 'number' && typeof message === 'string') all.set(key, { form: checked.briefing, v, message, ...(typeof at === 'number' && { at }) })
   }
   return all
 }
@@ -172,9 +169,7 @@ function keep(dataDir: string, key: string, entry: Kept | null) {
   else if (!all.delete(key)) return
   for (const draft of [...drafts.keys()]) if (draft.startsWith(`${key}/`)) drafts.delete(draft)
   try {
-    const temp = `${keptFile(dataDir)}.${process.pid}.tmp`
-    fs.writeFileSync(temp, JSON.stringify(Object.fromEntries(all)), { mode: 0o600 })
-    fs.renameSync(temp, keptFile(dataDir))
+    saveState(keptFile(dataDir), Object.fromEntries(all))
   } catch (error) {
     logger.warn('could not keep the Briefings posted', error)
   }
@@ -204,11 +199,9 @@ function fromFile<T>(file: string): Record<string, T> {
   }
 }
 export function endedBriefing(dataDir: string, key: string, ended: Ended) {
-  const { [key]: _, ...others } = fromFile<Ended>(endedFile(dataDir))
+  const { [key]: _, ...others } = keptState(endedFile(dataDir)) as Record<string, Ended>
   try {
-    const temp = `${endedFile(dataDir)}.${process.pid}.tmp`
-    fs.writeFileSync(temp, JSON.stringify(Object.fromEntries([...Object.entries(others), [key, ended]].slice(-ENDED))), { mode: 0o600 })
-    fs.renameSync(temp, endedFile(dataDir))
+    saveState(endedFile(dataDir), Object.fromEntries([...Object.entries(others), [key, ended]].slice(-ENDED)))
   } catch (error) {
     logger.warn('could not keep how a Briefing ended', error)
   }
@@ -267,7 +260,7 @@ export const lastTry = (bot: Bot, version: Version) => choiceNote<Try>(bot, { ..
 export function settleTry(bot: Bot, version: Version, tried: Try) {
   if (lastTry(bot, version)?.messageId === tried.messageId) saveTry(bot, version, tried)
 }
-export const saveTry = (bot: Bot, version: Version, tried: Try) => saveChoiceNote(bot, { ...briefingChoice(version), kind: TRY }, tried)
+export const saveTry = (bot: Bot, version: Version, tried: Try | undefined) => saveChoiceNote(bot, { ...briefingChoice(version), kind: TRY }, tried)
 
 async function whichArrived(bot: Bot, sessionId: string, tried: Try): Promise<Try | false | Error> {
   const text = await arrived(bot, { sessionId, messageId: tried.messageId, since: tried.at ?? 0 })
@@ -436,7 +429,7 @@ function picked(c: Context, values: readonly string[], kind: 'choice' | 'boxes')
   else change(c, { ticked: c.ask.multi.filter((_, n) => values.includes(`m${n}`)) })
 }
 
-function refused(bot: Bot, version: Version, answers: string): string {
+export function refused(bot: Bot, version: Version, answers: string): string {
   const other = lastTry(bot, version)
   const done = receiptDone(bot, briefingChoice(version))
   if (other?.answers === answers) return done ? 'The agent already has these answers.' : 'The agent is getting these answers now.'

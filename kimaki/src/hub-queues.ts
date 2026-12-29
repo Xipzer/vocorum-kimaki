@@ -4,10 +4,13 @@ import type { V2Event } from '@opencode/client'
 import { isCoordinatorChannel, rootSession, type Bot } from './bot.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { LENT_FEATURE } from './lent-models.ts'
+import { noAnswer } from './opencode-server.ts'
 import { createLogger } from './logger.ts'
 import { firstId } from './merged-prompt.ts'
 import { cancelQueuedPrompt } from './prompt.ts'
+import { wasTaken } from './late-press.ts'
 import { STILL } from './queue-lines.ts'
+import { actionsWith, saveAction } from './delivery-store.ts'
 import { changeQueue, findSent, resubmission } from './queue-plan.ts'
 import { discordMessageId, sentSince, waitingItems, type PendingInput } from './queue.ts'
 import { oc } from './bot.ts'
@@ -15,7 +18,7 @@ import { syncCopies } from './discord-copy.ts'
 import { accountFeatures } from './account-usage.ts'
 import { extraFeatures } from './extras.ts'
 import { ALIVE_MOST, hubJson, hubSender, transient } from './hub-sender.ts'
-import { activityProducer } from './hub-activity.ts'
+import { activityProducer, AGENT_NOW_FEATURE } from './hub-activity.ts'
 import { PLAN_FEATURE } from './first-plan.ts'
 import { ASKS_FEATURE } from './hub-asks.ts'
 import { BACKGROUND_FEATURE } from './thread-background.ts'
@@ -33,6 +36,9 @@ import { MAY_FEATURE, QUESTIONS_FEATURE } from './thread-questions.ts'
 import { readPeerDb } from './peer-db.ts'
 
 const logger = createLogger('QUEUES')
+const PRESSED = 'queue-press:'
+type Pressed = { action: 'remove' | 'first'; threadId: string; inboxID: string; at?: number }
+const PRESS_FOR_MS = 60 * 60_000
 
 export const QUEUE_ACTION_PREFIX = 'queue:'
 const FLUSH_MS = 300
@@ -263,7 +269,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     const node = await nodeForHello()
     const channels = await channelsSaid()
     if (!channels) return false
-    const response = await call('POST', '/hub/hello', { features: ['delivery', FRIEND_JOBS_FEATURE, FRIEND_ANSWERS_FEATURE, ...roomFeatures(), 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'start-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, ASKS_FEATURE, PLAN_FEATURE, SOON_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...accountFeatures(), ...terminalFeatures(), ...extraFeatures()] , system: process.platform, ...(node && { node }), ...channels })
+    const response = await call('POST', '/hub/hello', { features: ['delivery', FRIEND_JOBS_FEATURE, FRIEND_ANSWERS_FEATURE, ...roomFeatures(), 'delivery-add', 'delivery-v1', 'relay-v1', 'live', 'jobs', 'job-cancel', 'job-cancel-hook', 'send-once', 'activity-v1', 'machine-stats', 'machine-log', 'machine-services', 'thread-steps', 'voice-marks', 'new-session-model', 'start-model', 'projects', 'projects-bind', 'projects-coordinator', READS_THREADS_FEATURE, QUESTIONS_FEATURE, MAY_FEATURE, LENT_FEATURE, SECRET_ASK_FEATURE, BACKGROUND_FEATURE, AGENT_NOW_FEATURE, ASKS_FEATURE, PLAN_FEATURE, SOON_FEATURE, ...(bot?.mentions ? ['mention-links-v1'] : []), ...accountFeatures(), ...terminalFeatures(), ...extraFeatures()] , system: process.platform, ...(node && { node }), ...channels })
     if (!response || transient(response.status)) return false
     if (!response.ok) {
       if (response.status !== 404) return false
@@ -277,7 +283,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     if (!answer) return false
     saidProjects = channels.projects.join()
     bot?.mentions?.update(answer.mentionLinks)
-    activity?.start(Array.isArray(answer.features) && answer.features.includes('activity-v1') && answer.activityEpoch, Array.isArray(answer.features) && answer.features.includes(BACKGROUND_FEATURE))
+    activity?.start(Array.isArray(answer.features) && answer.features.includes('activity-v1') && answer.activityEpoch, Array.isArray(answer.features) && answer.features.includes(BACKGROUND_FEATURE), Array.isArray(answer.features) && answer.features.includes(AGENT_NOW_FEATURE))
     bot!.outbox?.setSendOnce(Array.isArray(answer.features) && answer.features.includes('send-once'))
     on = true
     bot!.features.live.setOn(on && Array.isArray(answer?.features) && answer.features.includes('live'))
@@ -369,10 +375,10 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     if (thread) changed(thread)
   }
 
-  async function answer(interaction: ButtonInteraction, outcome?: 'started' | 'gone') {
-    await interaction.client.rest.post(Routes.interactionCallback(interaction.id, interaction.token), {
+  function answer(interaction: ButtonInteraction, outcome?: 'started' | 'gone'): Promise<boolean> {
+    return wasTaken(interaction.client.rest.post(Routes.interactionCallback(interaction.id, interaction.token), {
       body: { type: 6, ...(outcome && { data: { outcome } }) }, auth: false,
-    }).catch((error: Error) => logger.warn(`queue action answer`, error))
+    }))
   }
 
   async function moveFirst(b: Bot, threadId: string, id: string) {
@@ -442,15 +448,23 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
       return changed(threadId)
     }
     if (!queued) return answer(interaction, started ? 'started' : 'gone')
-    await answer(interaction)
-    if (action === 'remove') {
-      const result = await cancelQueuedPrompt(b, { threadId, inboxID: queued.inboxID })
-      if (result instanceof Error) logger.warn(`remove ${id} from ${threadId}`, result)
-      return
-    }
-    if (action !== 'first') return
-    const result = await whileMoving(threadId, () => moveFirst(b, threadId, id))
-    if (result instanceof Error) logger.warn(`move ${id} first in ${threadId}`, result)
+    if (action !== 'remove' && action !== 'first') return void (await answer(interaction))
+    const pressed: Pressed = { action, threadId, inboxID: queued.inboxID, at: Date.now() }
+    saveAction(b, `${PRESSED}${interaction.id}`, pressed)
+    if (await answer(interaction)) press(b, `${PRESSED}${interaction.id}`, pressed)
+    else saveAction(b, `${PRESSED}${interaction.id}`)
+  }
+
+  function press(b: Bot, key: string, { action, threadId, inboxID, at = Date.now() }: Pressed) {
+    let warned = false
+    hubSender(b).submit(key, { most: ALIVE_MOST, send: async () => {
+      const result = await (action === 'remove' ? cancelQueuedPrompt(b, { threadId, inboxID }) : whileMoving(threadId, () => moveFirst(b, threadId, itemIdOf(inboxID)))).catch((error: Error) => error)
+      if (result instanceof Error && !warned) logger.warn(`${action} ${itemIdOf(inboxID)} in ${threadId}`, result)
+      warned = result instanceof Error
+      if (result instanceof Error && noAnswer(result) && Date.now() - at < PRESS_FOR_MS) return false
+      saveAction(b, key)
+      return true
+    } })
   }
 
   return {
@@ -490,6 +504,9 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     },
     rehello() {
       if (bot && hubUrl) void hello()
+    },
+    recover(b: Bot) {
+      for (const { id, value } of actionsWith<Pressed>(b, PRESSED)) press(b, id, value)
     },
     whileMoving,
     settingChanged(threadId: string) {

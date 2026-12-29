@@ -10,7 +10,7 @@ import { Client, Events, GatewayIntentBits, Partials } from 'discord.js'
 import * as errore from 'errore'
 import { Agent } from 'undici'
 
-import { createAgentUi } from './agent-ui.ts'
+import { createAgentUi, resumePresses } from './agent-ui.ts'
 import type { Analytics } from './analytics.ts'
 import { HUB_TEXT_LIMIT, oc, type Bot, type WarmupTimers } from './bot.ts'
 import type { PromptSection } from './builtin-skills.ts'
@@ -37,9 +37,9 @@ import { retryRefused } from './refused-retry.ts'
 import { recoverQueue } from './queue-plan.ts'
 import { loadPeerBindings } from './peer-bindings.ts'
 import { closeJournal } from './delivery-store.ts'
-import { createQueueLines } from './queue-lines.ts'
+import { askedBefore, createQueueLines } from './queue-lines.ts'
 import { hubSender } from './hub-sender.ts'
-import { createOutbox } from './hub-outbox.ts'
+import { createOutbox, outboxSent } from './hub-outbox.ts'
 import { singleCreates } from './single-create.ts'
 import { mentionLinks } from './mention-links.ts'
 import { createScheduler, systemClock, type Clock } from './scheduler.ts'
@@ -245,6 +245,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const effects = createEffectsRunner({
     discord,
     queueLines,
+    ...(outbox && { outboxSent: (threadId: string) => outboxSent(options, threadId) }),
     copyOf: (threadId) => copyGate.copyOf(threadId),
     runOurs: (threadId) => runOurs({ store }, threadId),
     stopRun: async (sessionId) => {
@@ -304,6 +305,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     ownOnly: (threadId) => copyGate.copyOf(threadId) === 'own',
     observe: (view, event) => { asks.observe(view, event); askers.observe(view, event); threadQuestions.observe(view, event); wayBack.observe(view, event); compacted(event); lostCommands.observe(event) },
     waitedBefore: queueLines.threads,
+    askedBefore: (threadId) => askedBefore(options, threadId),
     backgroundRuns: lostCommands.connected,
     catalogChanged: () => catalogChanged(),
     loginChanged: () => loginResume?.changed(),
@@ -329,7 +331,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const shim = await installShim({ dataDir: options.dataDir, argv: options.kimakiArgv })
   if (shim instanceof Error) return shim
   // The features that non-interaction code reaches through bot.features.
-  const agentUi = createAgentUi({ store, eventLoop, opencode, dataDir: options.dataDir })
+  const agentUi = createAgentUi({ store, eventLoop, opencode, dataDir: options.dataDir, peerDataDirs: options.peerDataDirs ?? [] })
   cleanup.defer(() => agentUi.stop())
   const ingress = createIngress()
   const bot: Bot = {
@@ -464,6 +466,8 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   askers.start(bot)
   cleanup.defer(() => { hubSender(bot).stop(); closeJournal(bot) })
   recoverQueue(bot)
+  bot.features.queues.recover(bot)
+  void resumePresses(bot).catch((error: Error) => logger.error('presses from before this start not looked at', error))
   cleanup.defer(bot.features.queueMerge.start(bot))
   cleanup.defer(bot.features.siteRelay.start(bot))
   cleanup.defer(bot.features.remoteWaits.start(bot))
@@ -478,7 +482,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   cleanup.defer(answerThreadBackground(bot))
   cleanup.defer(answerAsks(bot))
   cleanup.defer(startRestartReport(bot))
-  void catchUpEndedRuns(bot).catch((error: Error) => logger.warn('missed runs not caught up', error)).finally(() => bot.features.agentUi.resumeHeld())
+  void catchUpEndedRuns(bot).catch((error: Error) => logger.warn('missed runs not caught up', error)).finally(() => bot.features.agentUi.resumeHeld(effects.findLines).catch((error: Error) => logger.error('questions from before this start not looked at', error)))
   const stopRoutines = watchRoutines(bot)
   cleanup.defer(stopRoutines)
   const stopStatus = watchHubStatus(bot)

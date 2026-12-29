@@ -8,7 +8,7 @@
 //   permission.replied ─▶ buttons removed, decision shown
 
 import { ButtonStyle, MessageFlags, type ButtonInteraction } from 'discord.js'
-import type { PermissionRequest } from '@opencode/client'
+import { isPermissionNotFoundError, type PermissionRequest } from '@opencode/client'
 
 import { oc, type Bot } from './bot.ts'
 import { pressedLate } from './late-press.ts'
@@ -135,7 +135,7 @@ async function handlePermissionButton(bot: Bot, interaction: ButtonInteraction):
   const result = await oc(bot, 'permission.reply', (client) =>
     client.permission.reply({ sessionID: request.sessionId, requestID, decision }),
   )
-  if (!(result instanceof Error)) return
+  if (!(result instanceof Error) || isPermissionNotFoundError(result.cause) || !bot.store.getState().threads[interaction.channelId]?.permissions[requestID]) return
   logger.warn(`reply ${requestID} failed`, result)
   await interaction.followUp({ content: 'This did not reach the agent. Press again.', flags: MessageFlags.Ephemeral })
 }

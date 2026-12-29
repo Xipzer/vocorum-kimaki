@@ -76,6 +76,8 @@ import { cancelQueued, deliverQueued, FYI, replacingQueued, enqueueInput, hydrat
 
 export type RunEnd = { how: 'finished' | 'stopped' | 'failed' | 'waiting'; at: number }
 
+export type RunsOn = { model: ModelRef; tokens?: number | null; percent?: number; at: number }
+
 export type Turn = {
   startedAt: number
   model: ModelRef | null
@@ -184,6 +186,7 @@ export type ThreadView = {
   ended: RunEnd | null
   waiting: Waiting | null
   recentModels: readonly string[]
+  runsOn?: RunsOn
   // Questions and permission requests waiting for the user (root and children).
   forms: Readonly<Record<string, PendingForm>>
   permissions: Readonly<Record<string, PendingPermission>>
@@ -225,7 +228,7 @@ export type SessionSnapshot = {
 // Internal events produced by the event loop, folded through the same path.
 export type KimakiEvent =
   | { type: 'kimaki.agent-ui'; prompt: AgentPrompt }
-  | { type: 'kimaki.agent-ui-dismiss'; id: string; result?: string; away?: true }
+  | { type: 'kimaki.agent-ui-dismiss'; id: string; result?: string; away?: true; asked?: string }
   // `kimaki sleep` planned a wake of the root session (sleeps.ts).
   | { type: 'kimaki.sleep' }
   // Kimaki is about to run an OpenCode command (prompt.ts). Prompts without
@@ -290,6 +293,7 @@ export function emptyView({
   home = null,
   btws = [],
   origin,
+  asked = [],
 }: {
   sessionId: string
   channelId: string
@@ -300,6 +304,7 @@ export function emptyView({
   // btw sessions bound to this thread earlier (store `btws`).
   btws?: readonly string[]
   origin?: Origin
+  asked?: readonly AgentPrompt[]
 }): ThreadView {
   return {
     sessionId,
@@ -312,7 +317,7 @@ export function emptyView({
     bannerPending: isNew,
     turn: null,
     tools: {},
-    agentUi: [],
+    agentUi: asked,
     children: {},
     shells: {},
     lastKind: null,
@@ -493,6 +498,11 @@ function showCompacted(context: Context, size: { tokens: number | null; percent:
 function endCompaction(context: Context) {
   if (context.draft.compacted && context.draft.turn?.model) showCompacted(context, { tokens: null, percent: null })
   context.draft.compacted = false
+}
+
+function nowOn({ draft, prefs }: Context, { model, tokens, at }: { model: ModelRef; tokens?: number | null; at: number }) {
+  const percent = tokens ? contextPercent({ tokens, limit: modelContextLimit({ model, prefs }) }) : null
+  draft.runsOn = { model, at, ...(tokens !== undefined && { tokens }), ...(percent !== null && { percent }) }
 }
 
 function modelContextLimit({ model, prefs }: { model: ModelRef | null; prefs: Prefs }): number | null {
@@ -698,6 +708,7 @@ function applyRoot(context: Context & { event: V2Event }) {
       const { model, previous } = event.data
       const same = previous && previous.providerID === model.providerID && previous.id === model.id && previous.variant === model.variant
       if (draft.bannerPending || same) return
+      nowOn(context, { model: { providerID: model.providerID, id: model.id, ...(model.variant && { variant: model.variant }) }, tokens: draft.runsOn?.tokens, at: event.created })
       emit({ type: 'send', text: formatModelSwitched({ name: prefs.models[`${model.providerID}/${model.id}`]?.name ?? `${model.providerID}/${model.id}`, variant: model.variant }) }, inOwnRun(draft))
       return
     }
@@ -711,6 +722,8 @@ function applyRoot(context: Context & { event: V2Event }) {
       const { providerID, id, variant } = event.data.model
       draft.turn ??= newTurn(event.created)
       draft.turn.model = { providerID, id, ...(variant && { variant }) }
+      const on = draft.runsOn
+      if (on && (on.model.providerID !== providerID || on.model.id !== id || on.model.variant !== variant)) nowOn(context, { model: { ...draft.turn.model }, tokens: on.tokens, at: event.created })
       const ref = `${providerID}/${id}`
       if (draft.recentModels[0] !== ref) draft.recentModels = [ref, ...draft.recentModels.filter((m) => m !== ref)].slice(0, 8)
       draft.turn.agent = event.data.agent
@@ -722,6 +735,8 @@ function applyRoot(context: Context & { event: V2Event }) {
       if (!draft.turn) return
       const { tokens } = event.data
       draft.turn.tokens = tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write
+      const stepModel = draft.runsOn?.model ?? draft.turn.model
+      if (stepModel) nowOn(context, { model: { ...stepModel }, tokens: draft.turn.tokens, at: event.created })
       if (draft.compacted) {
         const prompt = tokens.input + tokens.cache.read + tokens.cache.write
         showCompacted(context, { tokens: prompt, percent: contextPercent({ tokens: prompt, limit: modelContextLimit({ model: draft.turn.model, prefs }) }) })
@@ -818,6 +833,7 @@ function applyRoot(context: Context & { event: V2Event }) {
       draft.cached = null
       // Its size is only known when the next step reads it.
       draft.compacted = true
+      if (draft.runsOn) nowOn(context, { model: { ...draft.runsOn.model }, tokens: null, at: event.created })
       return
     case 'session.compaction.failed':
       return toolLine(context, formatError(`compaction failed: ${event.data.error.message}`))
@@ -1061,12 +1077,13 @@ function releaseHeldPrompts({ draft, emit }: Pick<Context, 'draft' | 'emit'>) {
   }
 }
 
-function dismissAgentPrompts({ draft, emit, ids, result = 'dismissed', ours }: Pick<Context, 'draft' | 'emit'> & { ids: readonly string[]; result?: string; ours?: boolean }) {
+function dismissAgentPrompts({ draft, emit, ids, result = 'dismissed', ours, asked }: Pick<Context, 'draft' | 'emit'> & { ids: readonly string[]; result?: string; ours?: boolean; asked?: string }) {
   if (ids.length === 0) return
+  const words = new Map(draft.agentUi.map((prompt) => [prompt.id, prompt.prompt]))
   draft.agentUi = draft.agentUi.filter((prompt) => !ids.includes(prompt.id))
   const held = new Set(draft.heldUi ?? [])
   draft.heldUi = (draft.heldUi ?? []).filter((id) => !ids.includes(id))
-  for (const id of ids) if (!held.has(id)) emit({ type: 'edit', key: `agent:${id}`, messages: [textOnly(asSubtext(result))] }, ours)
+  for (const id of ids) if (!held.has(id)) emit({ type: 'edit', key: `agent:${id}`, messages: [textOnly([words.get(id) ?? asked, asSubtext(result)].filter(Boolean).join('\n'))] }, ours)
 }
 
 function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEvent }) {
@@ -1075,7 +1092,7 @@ function applyKimaki({ draft, event, prefs, emit }: Context & { event: KimakiEve
       if (draft.turn && event.prompt.buttons) draft.turn.showedButtons = true
       return showAgentPrompt({ draft, emit, prompt: event.prompt })
     case 'kimaki.agent-ui-dismiss':
-      return dismissAgentPrompts({ draft, emit, ids: [event.id], result: event.result, ...(event.away && { ours: !draft.origin }) })
+      return dismissAgentPrompts({ draft, emit, ids: [event.id], result: event.result, ...(event.asked && { asked: event.asked }), ...(event.away && { ours: !draft.origin }) })
     case 'kimaki.sleep':
       if (draft.turn) draft.turn.slept = true
       return

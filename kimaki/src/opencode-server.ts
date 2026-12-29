@@ -18,6 +18,7 @@
 //   on error: backoff 0.5s -> 30s, retry
 
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
@@ -26,7 +27,7 @@ import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
-import { OpenCode, type OpenCodeClient, type V2Event } from '@opencode/client'
+import { ClientError, OpenCode, type OpenCodeClient, type V2Event } from '@opencode/client'
 import { Service } from '@opencode/client/service'
 import * as errore from 'errore'
 import { parse as parseJsonc } from 'jsonc-parser'
@@ -48,6 +49,9 @@ function parseVersion(version: string): number[] {
     .split('.')
     .map((part) => Number.parseInt(part, 10) || 0)
 }
+
+export const noAnswer = (error: Error): boolean =>
+  error instanceof OpenCodeUnavailableError || (error instanceof OpenCodeError && error.cause instanceof ClientError)
 
 // Dev builds report 0.0.0-dev-<n> and are always accepted.
 export function isSupportedVersion(version: string): boolean {
@@ -114,10 +118,12 @@ export async function resolveOpencodeBinary(): Promise<OpenCodeV1Error | OpenCod
 
 // Startup preflight, before Discord onboarding. 'missing': nothing runs and no
 // binary exists, so the caller may install OpenCode 2.
-export async function checkOpencode({ serviceFile }: { serviceFile?: string }): Promise<OpenCodeV1Error | OpenCodeVersionError | 'ready' | 'missing'> {
-  const discovered = await discoverService({ file: serviceFile, waitMs: BUSY_MS }).catch(() => null)
+export async function checkOpencode({ serviceFile, waitMs = BUSY_MS }: { serviceFile?: string; waitMs?: number }): Promise<OpenCodeV1Error | OpenCodeVersionError | OpenCodeUnavailableError | 'ready' | 'missing'> {
+  let silent: number | undefined
+  const discovered = await discoverService({ file: serviceFile, waitMs, onSilent: (pid) => (silent = pid) }).catch(() => null)
   if (discovered) return 'ready'
   const binary = await findOpencodeBinary()
+  if (binary === null && silent !== undefined) return new OpenCodeUnavailableError({ reason: `it runs as process ${silent} and does not answer; end it, then start Kimaki again` })
   if (binary === null) return 'missing'
   return binary instanceof Error ? binary : 'ready'
 }
@@ -158,9 +164,35 @@ const versionAt = (root: string): string => {
   const version: unknown = Reflect.get(Object(manifest), 'version')
   return typeof version === 'string' ? version : ''
 }
+function pluginSum(entry: string): string {
+  const sum = createHash('sha256'), seen = new Set<string>(), base = path.dirname(path.dirname(entry)), root = pluginPlace(entry)?.root ?? base
+  const read = (file: string) => errore.try(() => fs.readFileSync(file, 'utf8'), () => null)
+  const add = (file: string) => {
+    if (seen.has(file)) return
+    seen.add(file)
+    const text = read(file) ?? ''
+    sum.update(`${path.relative(base, file)}\n${typeof text === 'string' ? text : ''}\n`)
+    if (typeof text === 'string') for (const [, , to] of text.matchAll(/\b(from|import)\s*\(?\s*["'](\.[^"']+)["']/g)) add(path.resolve(path.dirname(file), to!))
+  }
+  add(entry)
+  const manifest: unknown = errore.try(() => JSON.parse(String(read(path.join(root, 'package.json')))), () => null)
+  sum.update(JSON.stringify(Reflect.get(Object(manifest), 'dependencies') ?? null))
+  const skills = errore.try(() => fs.readdirSync(path.join(root, 'skills')).sort(), (): string[] => [])
+  for (const id of skills instanceof Error ? [] : skills) sum.update(`${id}\n${read(path.join(root, 'skills', id, 'SKILL.md'))}\n`)
+  return sum.digest('hex').slice(0, 16)
+}
 export function pluginShimSource({ entry }: { entry: string }): string {
   const version = versionAt(pluginPlace(entry)?.root ?? '')
-  return `${GENERATED} on bot start. Loads the plugin of the running Kimaki install${version && ` (${version})`}.\nexport { default } from ${JSON.stringify(pathToFileURL(entry).href)}\n`
+  return `${GENERATED} on bot start. Loads the plugin of the running Kimaki install${version && ` (${version})`}.\n// Files: ${pluginSum(entry)}\nexport { default } from ${JSON.stringify(pathToFileURL(entry).href)}\n`
+}
+const loadedBy = (shim: string) => {
+  const target = /^export \{ default \} from "(file:[^"]+)"/m.exec(shim)?.[1], entry = target ? errore.try(() => fileURLToPath(target)) : null
+  return { entry: typeof entry === 'string' ? entry : null, files: /^\/\/ Files: (\w+)$/m.exec(shim)?.[1] }
+}
+function loadsTheSame(current: string, source: string): boolean {
+  const there = loadedBy(current), ours = loadedBy(source)
+  return current.startsWith(GENERATED) && there.files !== undefined && there.files === ours.files && there.entry !== null && fs.existsSync(there.entry) &&
+    pluginPlace(there.entry)?.root === pluginPlace(ours.entry ?? '')?.root
 }
 
 // Local plugin targets of the global opencode.json / opencode.jsonc, resolved
@@ -208,9 +240,8 @@ async function isKimakiPluginDirectory({ target, directory }: { target: string; 
 async function shimOwner({ configDir, name }: { configDir: string; name: string }): Promise<'none' | 'gone' | 'ours' | 'theirs' | 'written'> {
   const text = await fs.promises.readFile(path.join(configDir, 'plugins', name, 'index.js'), 'utf8').catch(() => null)
   if (text === null) return 'none'
-  const target = /^export \{ default \} from "(file:[^"]+)"/m.exec(text)?.[1]
-  const entry = target ? errore.try(() => fileURLToPath(target)) : null
-  if (!entry || entry instanceof Error || !text.startsWith(GENERATED)) return 'written'
+  const { entry } = loadedBy(text)
+  if (!entry || !text.startsWith(GENERATED)) return 'written'
   if (!fs.existsSync(entry)) return 'gone'
   const root = pluginPlace(entry)?.root ?? entry
   if (root === packageRoot()) return 'ours'
@@ -226,7 +257,7 @@ async function installShim({ configDir, name, entry }: { configDir: string; name
   // Any other file (server.*, index.ts, package.json of an older layout)
   // could win the entry resolution over index.js.
   const extra = names.filter((child) => child !== 'index.js')
-  if (current === source && extra.length === 0) return { file, written: false }
+  if (current !== null && (current === source || loadsTheSame(current, source)) && extra.length === 0) return { file, written: false }
   const written = await (async () => {
     await fs.promises.mkdir(directory, { recursive: true })
     for (const child of extra) await fs.promises.rm(path.join(directory, child), { recursive: true, force: true })
@@ -319,7 +350,7 @@ function usualPort(): number {
 }
 
 const BUSY_MS = 5 * 60_000, BUSY_READ_MS = 20_000
-export async function discoverService({ file, waitMs }: { file?: string; waitMs: number }): Promise<Awaited<ReturnType<typeof Service.discover>> | null> {
+export async function discoverService({ file, waitMs, onSilent }: { file?: string; waitMs: number; onSilent?: (pid: number) => void }): Promise<Awaited<ReturnType<typeof Service.discover>> | null> {
   const from = file ?? path.join(process.env['XDG_STATE_HOME'] || path.join(os.homedir(), '.local', 'state'), 'opencode', 'service.json')
   const began = Date.now()
   let refused = 0, told = false
@@ -335,6 +366,7 @@ export async function discoverService({ file, waitMs }: { file?: string; waitMs:
     if (refused > 3) return null
     if (Date.now() - began > waitMs) {
       logger.warn(`OpenCode (process ${info.pid}) has said nothing for ${Math.round((Date.now() - began) / 1000)} s`)
+      onSilent?.(Number(info.pid))
       return null
     }
     if (!told && state !== 'answers') logger.log(`OpenCode is ${state === 'starting' ? 'starting' : 'busy'}, waiting for it`)

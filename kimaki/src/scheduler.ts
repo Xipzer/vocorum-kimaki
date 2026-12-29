@@ -17,6 +17,7 @@ import path from 'node:path'
 import { CronExpressionParser } from 'cron-parser'
 import {
   ButtonStyle,
+  ChannelType,
   ComponentType,
   MessageFlags,
   SlashCommandBuilder,
@@ -37,7 +38,8 @@ import { createLogger } from './logger.ts'
 import type { SendInput } from './lock-routes.ts'
 import { namedModel } from './commands/preference-commands.ts'
 import { plansChanged } from './plans-changed.ts'
-import { send } from './prompt.ts'
+import { action, saveAction } from './delivery-store.ts'
+import { arrived, send } from './prompt.ts'
 import { PRE_RUN_HEAD } from './queue.ts'
 import { mayWrite } from './thread-questions.ts'
 import { liveProject, projectAt } from './sessions.ts'
@@ -343,6 +345,30 @@ async function preRun({ row, job, signal }: { row: TaskRow; job: TaskJob; signal
   return { prompt: output ? `${prompt}${PRE_RUN_HEAD}${output}` : prompt }
 }
 
+type Begun = { messageId: string; at: number; threadId?: string; sent?: { threadId: string; sessionId: string } }
+const begunKey = (row: TaskRow) => `routine-run:${row.id}:${row.next_run_at.getTime()}`
+
+async function alreadyBegun(bot: Bot, row: TaskRow, job: TaskJob): Promise<Error | Begun | null> {
+  const begun = action<Begun>(bot, begunKey(row))
+  if (!begun) return null
+  const threadId = begun.threadId ?? job.send.threadId, sessionId = threadId && bot.store.getState().roots[threadId]
+  if (sessionId) {
+    const there = await arrived(bot, { sessionId, messageId: begun.messageId, since: begun.at })
+    if (there instanceof Error) return there
+    return { ...begun, ...(there !== null && { sent: { threadId, sessionId } }) }
+  }
+  if (job.send.threadId || !job.send.channelId) return begun
+  const channel = await bot.discord.channels.fetch(job.send.channelId).catch(() => null)
+  const threads = channel?.type === ChannelType.GuildText ? await channel.threads.fetchActive(false).catch((cause) => new DiscordError({ operation: 'look for the thread of a routine', cause })) : null
+  if (threads instanceof Error) return threads
+  const name = (job.send.name ?? job.send.prompt).replace(/\s+/g, ' ').trim()
+  for (const thread of threads?.threads.values() ?? []) {
+    const own = thread.id === threadId || (thread.ownerId === bot.discord.user?.id && Number(thread.createdTimestamp) >= begun.at - 5_000 && Boolean(thread.name) && name.startsWith(thread.name))
+    if (own && !bot.store.getState().roots[thread.id]) await thread.delete('its routine was cut off').catch((error: Error) => logger.warn(`thread ${thread.id} of a routine that was cut off stays`, error))
+  }
+  return { messageId: begun.messageId, at: begun.at }
+}
+
 async function execute(bot: Bot, row: TaskRow, signal: AbortSignal): Promise<Error | RunOutcome | 'stopped'> {
   const job = decodeTaskPayload(row.payload_json)
   if (job instanceof Error) return job
@@ -379,7 +405,12 @@ async function execute(bot: Bot, row: TaskRow, signal: AbortSignal): Promise<Err
     cwd: job.send.cwd || undefined,
     baseBranch: job.send.baseBranch || undefined,
   }
-  const sent = await send(bot, input, { localOnly: true, task })
+  const before = await alreadyBegun(bot, row, job)
+  if (before instanceof Error) return before
+  const run = before ?? { messageId: crypto.randomUUID(), at: bot.clock.now() }
+  saveAction(bot, begunKey(row), run)
+  const target = run.threadId ? { ...input, channelId: undefined, threadId: run.threadId, name: undefined, cwd: undefined, worktree: undefined, baseBranch: undefined, permissions: undefined } : input
+  const sent = run.sent ?? (await send(bot, target, { localOnly: true, task, messageId: run.messageId, onThreadCreated: (threadId) => saveAction(bot, begunKey(row), { ...run, threadId }) }))
   if (sent instanceof Error) return sent
   if (!job.send.threadId && sent.threadId) await markRoutineThread(bot, sent.threadId)
   return { kind: 'ran', threadId: sent.threadId, sessionId: sent.sessionId }
@@ -443,6 +474,7 @@ async function runTask(bot: Bot, { id, dueAt }: { id: number; dueAt: Date | null
   const outcome = await execute(bot, row, stopping.get(bot)?.signal ?? new AbortController().signal)
   if (outcome === 'stopped') return { kind: 'skipped', reason: `Kimaki stopped during its pre-run. ${row.next_run_at.getTime() <= time ? 'It runs again after the start.' : 'Run it again after the start.'}` }
   const finished = await finish(bot, { row, nextRunAt: nextRunOf({ row, now: time }), outcome })
+  if (!(finished instanceof Error)) saveAction(bot, begunKey(row))
   plansChanged(bot)
   if (finished instanceof Error) return finished
   return outcome

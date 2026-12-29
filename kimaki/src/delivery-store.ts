@@ -58,6 +58,10 @@ export function forgetUnsettled(owner: { dataDir: string }, id: string) {
   journal(owner).prepare("DELETE FROM receipts WHERE id=? AND result=''").run(id)
 }
 
+export function unsettled(owner: { dataDir: string }, id: string): boolean {
+  return !pending.get(owner)?.has(id) && journal(owner).prepare('SELECT result FROM receipts WHERE id=?').get(id)?.result === ''
+}
+
 export async function once<T>(owner: {dataDir:string}, id:string, run:()=>Promise<T>): Promise<T | OpenCodeError> {
   const entries = pending.get(owner) ?? new Map<string, Promise<unknown>>()
   pending.set(owner, entries)

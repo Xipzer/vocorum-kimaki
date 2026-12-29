@@ -23,7 +23,7 @@ import { API } from '@discordjs/core/http-only'
 
 import { agentShell } from './agent-shell.ts'
 import { OPENCODE_MISSING } from './edition.ts'
-import { ConfigError, DbError, DiscordError, OpenCodeMissingError, type OpenCodeV1Error, type OpenCodeVersionError } from './errors.ts'
+import { ConfigError, DbError, DiscordError, OpenCodeMissingError, type OpenCodeUnavailableError, type OpenCodeV1Error, type OpenCodeVersionError } from './errors.ts'
 import { NOTIFY_MESSAGE_FLAGS } from './format-parts.ts'
 import { createLogger } from './logger.ts'
 import { checkOpencode, findOpencodeBinary, installedOpencodeBinary, OPENCODE_INSTALL_COMMAND } from './opencode-server.ts'
@@ -90,7 +90,7 @@ export async function ensureOpencode({
   serviceFile,
 }: {
   serviceFile?: string
-}): Promise<OpenCodeMissingError | OpenCodeV1Error | OpenCodeVersionError | ConfigError | void> {
+}): Promise<OpenCodeMissingError | OpenCodeV1Error | OpenCodeVersionError | OpenCodeUnavailableError | ConfigError | void> {
   const checked = await checkOpencode({ serviceFile })
   if (checked instanceof Error) return checked
   if (checked === 'ready') return

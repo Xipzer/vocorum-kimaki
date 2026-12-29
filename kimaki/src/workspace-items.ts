@@ -9,6 +9,8 @@ import { oc, readMarker, type Bot } from './bot.ts'
 import { encodedRuns, maskSecrets } from './mask-secrets.ts'
 import { showsRun } from './discord-copy.ts'
 import { ConfigError } from './errors.ts'
+import { keptState, saveState } from './fork-state.ts'
+import { wasTaken } from './late-press.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { callPeerBot } from './lock-server.ts'
 import { createLogger } from './logger.ts'
@@ -169,8 +171,8 @@ type Target = { threadId: string; session: string; directory: string }
 const sitesFile = (bot: Pick<Bot, 'dataDir'>) => path.join(bot.dataDir, 'workspace-sites.json')
 export function publishedSites(bot: Pick<Bot, 'dataDir'>): Record<string, number> {
   try {
-    const saved: unknown = JSON.parse(fs.readFileSync(sitesFile(bot), 'utf8'))
-    return Object.fromEntries(Object.entries(saved && typeof saved === 'object' ? saved : {}).filter((entry): entry is [string, number] => Number.isInteger(entry[1]) && entry[1] > 0 && entry[1] < 65536))
+    const saved = keptState(sitesFile(bot))
+    return Object.fromEntries(Object.entries(saved).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isInteger(entry[1]) && entry[1] > 0 && entry[1] < 65536))
   } catch {
     return {}
   }
@@ -180,9 +182,7 @@ function keepSite(bot: Pick<Bot, 'dataDir'>, key: string, port: number | null) {
   if (port === null ? !(key in sites) : sites[key] === port) return
   if (port === null) delete sites[key]
   else sites[key] = port
-  const temp = `${sitesFile(bot)}.${process.pid}.tmp`
-  fs.writeFileSync(temp, JSON.stringify(sites), { mode: 0o600 })
-  fs.renameSync(temp, sitesFile(bot))
+  saveState(sitesFile(bot), sites)
 }
 export async function reservedPorts(bot: Pick<Bot, 'dataDir' | 'peerDataDirs' | 'opencode'>): Promise<Set<number>> {
   const ports = new Set<number>()
@@ -232,21 +232,21 @@ async function press(bot: Bot, interaction: ButtonInteraction) {
   const fields = asked && typeof asked === 'object' && !Array.isArray(asked) ? (asked as Record<string, unknown>) : null
   const name = fields && typeof fields['name'] === 'string' ? fields['name'] : null
   if (!fields || !name || fields['item'] !== item || String(fields['v']) !== version) return logger.warn(`action ${action} of item ${item} in thread ${interaction.channelId} could not be read`)
-  const acknowledge = () => interaction.deferUpdate().catch(() => undefined)
+  const acknowledge = () => wasTaken(interaction.deferUpdate())
   const user = fields['user'] && typeof fields['user'] === 'object' ? (fields['user'] as Record<string, unknown>) : {}
   const by = { ...(typeof user['id'] === 'string' && { user: user['id'] }), ...(typeof user['name'] === 'string' && user['name'] && { username: user['name'] }) }
   const answers = name === 'briefing' ? briefingTurn(item, fields['data']) : null
   const briefing = answers && fields['data'] && typeof fields['data'] === 'object' ? (fields['data'] as Record<string, unknown>)['briefing'] : null
   if (answers && typeof briefing === 'string') {
     const turn = { sessionId: bot.store.getState().roots[interaction.channelId]!, threadId: interaction.channelId, item, v: Number(version), briefing, prompt: answers, answers: answersKey((fields['data'] as Record<string, unknown>)['answers']), ...by }
-    if (!(await givePageAnswers(bot, turn, acknowledge))) logger.log(`item ${item} v${version} of thread ${interaction.channelId}: sent already from the other chat`)
+    if (!(await givePageAnswers(bot, turn, acknowledge))) logger.log(`item ${item} v${version} of thread ${interaction.channelId}: these answers were not taken`)
     return
   }
   if (name === 'email' && isMailDecision(fields['data'])) {
     const taken = await bot.features.items.mail.press(bot, { thread: interaction.channelId, item, v: Number(version) }, fields['data'], by, acknowledge)
     return void (taken || logger.warn(`the press on draft ${item} v${version} of thread ${interaction.channelId} is not for what is kept here`))
   }
-  await acknowledge()
+  if (!(await acknowledge())) return logger.warn(`action ${name} of item ${item} in thread ${interaction.channelId}: the page had stopped waiting, nothing was done`)
   const data = fields['data'] === null || fields['data'] === undefined ? '' : ` ${JSON.stringify(fields['data'])}`
   const result = await send(
     bot,
@@ -268,9 +268,9 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
     if (sent) return sent
     sent = new Map()
     try {
-      const saved: unknown = JSON.parse(fs.readFileSync(sentFile(bot), 'utf8'))
+      const saved = keptState(sentFile(bot))
       const oldest = Date.now() - 90 * 86_400_000
-      for (const [key, entry] of saved && typeof saved === 'object' ? Object.entries(saved) : []) {
+      for (const [key, entry] of Object.entries(saved)) {
         const { digest, v, title, at } = (entry ?? {}) as Partial<Sent>
         if (typeof digest === 'string' && typeof v === 'number' && typeof at === 'number' && at > oldest) sent.set(key, { digest, v, title: typeof title === 'string' ? title : null, at })
       }
@@ -283,9 +283,7 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
     if (entry) all.set(key, entry)
     else if (!all.delete(key)) return
     try {
-      const temp = `${sentFile(bot)}.${process.pid}.tmp`
-      fs.writeFileSync(temp, JSON.stringify(Object.fromEntries(all)), { mode: 0o600 })
-      fs.renameSync(temp, sentFile(bot))
+      saveState(sentFile(bot), Object.fromEntries(all))
     } catch (error) {
       logger.warn('could not keep what was sent', error)
     }
@@ -426,8 +424,8 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
     if (posted) return posted
     posted = new Map()
     try {
-      const saved: unknown = JSON.parse(fs.readFileSync(postedFile(bot), 'utf8'))
-      for (const [key, entry] of saved && typeof saved === 'object' ? Object.entries(saved) : []) {
+      const saved = keptState(postedFile(bot))
+      for (const [key, entry] of Object.entries(saved)) {
         const { message, digest, v, title } = (entry ?? {}) as Partial<Posted>
         if (typeof message === 'string' && /^\d{1,20}$/.test(message) && typeof digest === 'string' && typeof v === 'number') posted.set(key, { message, digest, v, title: typeof title === 'string' ? title : null })
       }
@@ -437,9 +435,7 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
   }
   const keepPosted = (bot: Pick<Bot, 'dataDir'>) => {
     try {
-      const temp = `${postedFile(bot)}.${process.pid}.tmp`
-      fs.writeFileSync(temp, JSON.stringify(Object.fromEntries(postedItems(bot))), { mode: 0o600 })
-      fs.renameSync(temp, postedFile(bot))
+      saveState(postedFile(bot), Object.fromEntries(postedItems(bot)))
     } catch (error) {
       logger.warn('could not keep what was posted', error)
     }
@@ -538,9 +534,7 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
   const boundFile = (bot: Pick<Bot, 'dataDir'>) => path.join(bot.dataDir, 'workspace-bound.json')
   const keepBound = (bot: Pick<Bot, 'dataDir'>) => {
     try {
-      const temp = `${boundFile(bot)}.${process.pid}.tmp`
-      fs.writeFileSync(temp, JSON.stringify(Object.fromEntries([...bound].map(([key, { session, directory, file }]) => [key, { session, directory, file }]))), { mode: 0o600 })
-      fs.renameSync(temp, boundFile(bot))
+      saveState(boundFile(bot), Object.fromEntries([...bound].map(([key, { session, directory, file }]) => [key, { session, directory, file }])))
     } catch (error) {
       logger.warn('could not keep which items are bound', error)
     }
@@ -689,8 +683,8 @@ export function createWorkspaceItems({ delayMs = 10_000, retryMs = 60_000 }: { d
     resumeTurns(bot)
     const stopMail = mail.start(bot)
     try {
-      const saved: unknown = JSON.parse(fs.readFileSync(boundFile(bot), 'utf8'))
-      for (const [key, entry] of saved && typeof saved === 'object' ? Object.entries(saved) : []) {
+      const saved = keptState(boundFile(bot))
+      for (const [key, entry] of Object.entries(saved)) {
         const { session, directory, file } = (entry ?? {}) as Partial<Bound>
         if (!/^\d{1,20}\/[a-z0-9-]{1,32}$/.test(key) || typeof session !== 'string' || typeof directory !== 'string' || typeof file !== 'string') continue
         arm(bot, key, { session, directory, file })

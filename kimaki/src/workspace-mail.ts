@@ -429,7 +429,7 @@ export function createWorkspaceMail({ retryMs = 15_000 }: { retryMs?: number } =
     if (done instanceof Error) logger.warn(`draft ${k.item} of thread ${k.thread} was not put before him again: ${done.message}`)
   }
 
-  async function press(bot: Bot, at: { thread: string; item: string; v: number }, data: unknown, by: Presser, acknowledge: () => Promise<unknown>): Promise<boolean> {
+  async function press(bot: Bot, at: { thread: string; item: string; v: number }, data: unknown, by: Presser, acknowledge: () => Promise<boolean>): Promise<boolean> {
     const began = performance.now()
     const asked = decision.safeParse(data)
     if (!asked.success) return false
@@ -440,15 +440,18 @@ export function createWorkspaceMail({ retryMs = 15_000 }: { retryMs?: number } =
       if (!now || now.hash !== asked.data.hash || now.v !== at.v) return false
       const from: Record<typeof asked.data.do, State[]> = { open: ['waiting'], send: ['waiting'], change: ['waiting'], refuse: ['waiting', 'changing'], 'was-sent': ['unsure'], 'not-sent': ['unsure'] }
       const went = asked.data.do === 'send' && startedBefore(bot.dataDir, now.hash) !== 'new'
+      const again = asked.data.do === 'change' ? now.state === 'changing' && now.words === (asked.data.words ?? '')
+        : now.state === 'over' && ((asked.data.do === 'refuse' && now.outcome === 'refused') || (asked.data.do === 'was-sent' && now.outcome === 'sent'))
+      if (again) return acknowledge()
       if (!from[asked.data.do].includes(now.state) && !went) return false
       now.by = by
       if (asked.data.do === 'send') {
-        await acknowledge()
+        if (!(await acknowledge())) return true
         void inLine(at, async () => { const mine = readKept(bot.dataDir, at.thread, at.item); if (mine?.hash === now.hash && (mine.state === 'waiting' || went)) await attempt(bot, { ...mine, by }, began) }).catch((error) => logger.error(`sending draft ${at.item} of thread ${at.thread} broke off`, error))
         return true
       }
       if (asked.data.do === 'open') {
-        await acknowledge()
+        if (!(await acknowledge())) return true
         void opened(bot, at).catch((error) => logger.warn(`draft ${at.item}`, error))
         return true
       }

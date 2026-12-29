@@ -46,7 +46,7 @@ import { createLogger } from './logger.ts'
 import { NO_CAPTION, OPENCODE_MAX_PROMPT_BYTES, byItself, mergeGroups, promptParts } from './merged-prompt.ts'
 import type { SendInput } from './lock-routes.ts'
 import { discordMessageId, formatEcho, FYI, sentSince, waitingItems, wasAdded } from './queue.ts'
-import { MERGED, NEWS, STILL, readAt } from './queue-lines.ts'
+import { MERGED, NEWS, STILL, askedBefore, readAt } from './queue-lines.ts'
 import { copyOf, showsRun } from './discord-copy.ts'
 import { replacing } from './mirror.ts'
 import { cameFrom } from './run-origin.ts'
@@ -126,7 +126,7 @@ export function promptIdForMessage(messageId: string): string {
 
 import { keepCleared, saidIn, tellCleared, type Cleared } from './put-back.ts'
 import { changeQueue, findSent, queueTurn, resubmission, type Submission } from './queue-plan.ts'
-import { forgetUnsettled, once } from './delivery-store.ts'
+import { forgetUnsettled, unsettled, once } from './delivery-store.ts'
 export async function prompt(
   bot: Bot,
   {
@@ -171,7 +171,7 @@ export async function prompt(
   },
 ): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
   const { attached, attachments } = await splitPromptFiles(files, bot.peerDataDirs.length > 0)
-  const dismissedButtons = sender ? [] : [...new Set((bot.store.getState().threads[threadId]?.agentUi ?? [])
+  const dismissedButtons = sender ? [] : [...new Set([...(bot.store.getState().threads[threadId]?.agentUi ?? []), ...askedBefore(bot, threadId)]
     .filter((pending) => pending.sessionId === sessionId && !/^User clicked: /.test(text))
     .flatMap((pending) => pending.buttons ? pending.buttons.map((item) => `button "${item.label}"`.slice(0, 80)) : ['file upload request']))]
     .slice(0, 10)
@@ -307,7 +307,12 @@ export async function steer(
     sender?: Sender
   },
 ): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
-  const work = await once(bot, interruptKey(input.sessionId, input.messageId), async () => {
+  const key = interruptKey(input.sessionId, input.messageId)
+  if (unsettled(bot, key)) {
+    const there = await arrived(bot, input)
+    if (there instanceof Error) return new OpenCodeError({ operation: 'look for a message that came again', cause: there })
+  }
+  const work = await once(bot, key, async () => {
     const work = runningWork(bot.store.getState().threads[input.threadId])
     const stopped = await makeWay(bot, { threadId: input.threadId, sessionId: input.sessionId })
     if (stopped instanceof Error) return stopped
@@ -844,7 +849,7 @@ export function layDown(bot: Bot, { sessionId, text, from, sender, echo }: { ses
 export async function send(
   bot: Bot,
   input: SendInput,
-  { localOnly = false, task, shownIn, messageId: given, clicked, buttons, username, person = false, back = false }: { localOnly?: boolean; task?: ScheduledRun; shownIn?: string; messageId?: string; clicked?: boolean; buttons?: string; username?: string; person?: boolean; back?: boolean } = {},
+  { localOnly = false, task, shownIn, messageId: given, clicked, buttons, username, person = false, back = false, onThreadCreated }: { onThreadCreated?: (threadId: string) => void;  localOnly?: boolean; task?: ScheduledRun; shownIn?: string; messageId?: string; clicked?: boolean; buttons?: string; username?: string; person?: boolean; back?: boolean } = {},
 ) {
   if (input.worktree !== undefined && (input.cwd || input.threadId || input.sessionId || input.notifyOnly)) {
     return new ConfigError({ reason: '--worktree requires a new session without --cwd or --notify-only.' })
@@ -983,6 +988,7 @@ export async function send(
       .create({ name: (input.name ?? input.prompt).replace(/\s+/g, ' ').slice(0, 100), autoArchiveDuration: 1440 })
       .catch((cause) => new DiscordError({ operation: 'create notification thread', cause }))
     if (thread instanceof Error) return thread
+    onThreadCreated?.(thread.id)
     const shown = await thread
       .send({
         content: input.prompt,
@@ -1026,6 +1032,7 @@ export async function send(
     members: userIds.slice(1),
     messageId,
     startMessageId: null,
+    onThreadCreated,
     threadName: input.name,
     files: input.files,
     permissions,

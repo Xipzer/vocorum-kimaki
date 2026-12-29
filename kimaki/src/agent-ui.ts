@@ -4,18 +4,21 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { ChannelType, FileUploadBuilder, LabelBuilder, ModalBuilder, MessageFlags, PermissionFlagsBits, type Attachment, type ButtonInteraction, type ModalSubmitInteraction } from 'discord.js'
 import { sessionDirectory, type Bot } from './bot.ts'
-import { ConfigError, DiscordError } from './errors.ts'
+import { ConfigError, DiscordError, OpenCodeUnavailableError } from './errors.ts'
+import { noAnswer } from './opencode-server.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
-import { send } from './prompt.ts'
+import { arrived, send } from './prompt.ts'
 import { sameQuestion, shellCallShown, type AgentButton, type AgentPrompt, type ThreadView } from './thread-reducer.ts'
 import { action, actionsWith, saveAction, closeJournal } from './delivery-store.ts'
-import { pressedLate } from './late-press.ts'
+import { pressedLate, tooLate } from './late-press.ts'
+import { createLogger } from './logger.ts'
 import { choiceKind } from './choice-kinds.ts'
 import { takeChoice, undoChoice, type Claim } from './mirror-choice.ts'
 import { askPeers, fanOutToPeers } from './mirror.ts'
-import { ASK_KEY, createQueueLines } from './queue-lines.ts'
+import { ASK_KEY, HELD, createQueueLines } from './queue-lines.ts'
 
 export function parseButton(value: string): ConfigError | AgentButton {
   const match = value.match(/:(white|blue|green|red)$/)
@@ -28,11 +31,17 @@ export function parseButton(value: string): ConfigError | AgentButton {
 
 type UploadResult = { paths: string[] } | { cancelled: true }
 
+const logger = createLogger('ASKED')
+const WAITS_MS = 6 * 60_000, OPENED_MS = 30 * 60_000
+export const filesSent = (count: number) => `${count} ${count === 1 ? 'file' : 'files'} sent`
+export const WAITS_NO_MORE = 'the agent no longer waits for files'
+const UPLOAD = 'upload:'
+
 // A `kimaki upload-request` call waiting for the user's files.
 type UploadWait = {
   mirrored: boolean
   resolve: (value: UploadResult) => void
-  timer: ReturnType<typeof setTimeout>
+  waits: (ms: number | null) => void
   controller: AbortController
 }
 
@@ -53,16 +62,16 @@ export type AgentUi = {
   // The upload modal: saves the files under <session cwd>/uploads/<id>/ and answers the waiting call.
   submitUpload: (bot: Bot, interaction: ModalSubmitInteraction) => Promise<unknown>
   finishUpload: (id: string, paths: string[]) => boolean
+  opened: (id: string) => void
   // Cancels the calls still waiting.
   stop: () => void
-  resumeHeld: () => void
+  resumeHeld: (find?: (threadId: string) => Promise<void>) => Promise<void>
 }
 
-const HELD = 'held:'
 const HELD_FOR_MS = 24 * 60 * 60_000
 
 function cancelUpload(pending: UploadWait) {
-  clearTimeout(pending.timer)
+  pending.waits(null)
   pending.controller.abort()
   pending.resolve({ cancelled: true })
 }
@@ -103,7 +112,7 @@ async function waitForShellCall(
 }
 
 // One per bot (bot.features.agentUi). The upload waits stay in this closure.
-export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' | 'dataDir'>): AgentUi {
+export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' | 'dataDir' | 'peerDataDirs'>): AgentUi {
   // Agent UI upload id -> the `kimaki upload-request` call waiting for files.
   const uploads = new Map<string, UploadWait>()
 
@@ -117,7 +126,12 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' 
         continue
       }
       held.delete(id)
-      saveAction(bot, `${HELD}${entry.threadId}:${id}`)
+      if (!view?.agentUi.some((prompt) => prompt.id === id)) saveAction(bot, `${HELD}${entry.threadId}:${id}`)
+    }
+    if (state.threads !== previous.threads) for (const [threadId, view] of Object.entries(previous.threads)) {
+      const now = state.threads[threadId]
+      if (!now || now.agentUi === view.agentUi) continue
+      for (const { id } of view.agentUi) if (!now.agentUi.some((prompt) => prompt.id === id) && action(bot, `${HELD}${threadId}:${id}`)) saveAction(bot, `${HELD}${threadId}:${id}`)
     }
     for (const [id, pending] of uploads) {
       if (!promptShown(previous.threads, id) || promptShown(state.threads, id)) continue
@@ -148,16 +162,26 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' 
     bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui', prompt })
     if (prompt.buttons) return { shown: true as const }
     return new Promise<UploadResult>((resolve) => {
-      const finish = (value: UploadResult) => {
+      const note = `${UPLOAD}${threadId}:${prompt.id}`
+      saveAction(bot, note, prompt)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const finish = (value: UploadResult, result = 'paths' in value ? filesSent(value.paths.length) : WAITS_NO_MORE) => {
         signal.removeEventListener('abort', abort)
+        clearTimeout(timer)
+        saveAction(bot, note, { ...prompt, result })
         resolve(value)
       }
-      const abort = () => {
-        bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id: prompt.id })
-        finish({ cancelled: true })
+      const over = (result: string) => {
+        bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id: prompt.id, result })
+        finish({ cancelled: true }, result)
       }
-      const timer = setTimeout(abort, 6 * 60_000)
-      uploads.set(prompt.id, { mirrored, resolve: finish, timer, controller: new AbortController() })
+      const abort = () => over(WAITS_NO_MORE)
+      const waits = (ms: number | null) => {
+        clearTimeout(timer)
+        timer = ms === null ? undefined : setTimeout(over, ms, 'the time to send files was over')
+      }
+      waits(WAITS_MS)
+      uploads.set(prompt.id, { mirrored, resolve: finish, waits, controller: new AbortController() })
       signal.addEventListener('abort', abort, { once: true })
       if (signal.aborted) abort()
     })
@@ -167,16 +191,32 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' 
     const pending = uploads.get(id)
     if (!pending || pending.mirrored) return false
     uploads.delete(id)
-    clearTimeout(pending.timer)
     pending.resolve({ paths })
     return true
   }
 
+  function opened(id: string) {
+    uploads.get(id)?.waits(OPENED_MS)
+  }
+
   async function submitUpload(owner: Bot, interaction: ModalSubmitInteraction) {
+    const id = interaction.customId.split(':')[1] ?? '', waiting = uploads.get(id)
+    if (!waiting) {
+      const names = [...interaction.fields.getUploadedFiles('files', true).values()].map(({ name }) => name).join(', ')
+      return tooLate(owner, interaction, `The agent no longer waits for files. Send them in the chat.`, `You picked: ${names}`)
+    }
+    waiting.waits(null)
+    try {
+      return await takeFiles(owner, interaction, id)
+    } finally {
+      if (uploads.get(id) === waiting) waiting.waits(OPENED_MS)
+    }
+  }
+
+  async function takeFiles(owner: Bot, interaction: ModalSubmitInteraction, id: string) {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral })
     const { channelId, guildId, user } = interaction
     if (!channelId) return interaction.editReply({ content: 'Use this upload in its session thread' })
-    const id = interaction.customId.split(':')[1] ?? ''
     const threadId = await askedIn(owner, { channelId, guildId, user }, id)
     const prompt = shownPrompt(bot, { id, threadId })
     const pending = uploads.get(id)
@@ -218,20 +258,41 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' 
       paths.push(destination)
     }
     const taken = pending.mirrored
-      ? await askPeers<Claim>(owner, 'choice.claim', { kind: 'upload', id, sessionId: prompt.sessionId, label: 'Uploaded', paths })
+      ? await askPeers<Claim>(owner, 'choice.claim', { kind: 'upload', id, sessionId: prompt.sessionId, label: filesSent(paths.length), paths })
       : { chosen: finishUpload(id, paths) }
     if (!taken) return { said: 'Could not hand the files to the agent. Try again.', keep: true }
     const threadId = bot.store.getState().sessionThreads[prompt.sessionId]
-    if (threadId) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id })
+    if (threadId) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id, result: taken.chosen ? filesSent(paths.length) : WAITS_NO_MORE })
     if (!taken.chosen) return { said: 'This request was answered already, or the agent stopped waiting.' }
     return { said: `Uploaded ${paths.length} file(s)`, keep: true }
   }
 
-  function resumeHeld() {
+  async function resumeHeld(find?: (threadId: string) => Promise<void>) {
+    const lines = createQueueLines(bot)
+    const live = (threadId: string, id: string) => uploads.has(id) || bot.store.getState().threads[threadId]?.agentUi.some((prompt) => prompt.id === id)
+    for (const threadId of new Set(lines.asked().map((one) => one.threadId))) if ([...lines.of(threadId)].some(([key, ids]) => key.startsWith(ASK_KEY) && !ids.length)) await find?.(threadId)
+    const standing = new Set(lines.asked().map(({ threadId, id }) => `${threadId}:${id}`))
+    for (const { threadId, id } of lines.asked()) {
+      const key = `buttons:${threadId}:${id}`, label = action<string>(bot, `${key}:label`)
+      if (action(bot, key) !== 'answered' || label === undefined || action(bot, `${PRESS}${threadId}:${id}`)) continue
+      bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id, result: closedLine(label) })
+      const sessionId = bot.store.getState().roots[threadId]
+      if (sessionId) fanOutToPeers(bot, 'choice.claim', { kind: 'buttons', sessionId, id, label })
+    }
+    for (const { id: key, value: prompt } of actionsWith<AgentPrompt & { result?: string }>(bot, UPLOAD)) {
+      const [threadId = '', id = ''] = key.slice(UPLOAD.length).split(':')
+      if (live(threadId, id)) continue
+      saveAction(bot, key)
+      if (standing.has(`${threadId}:${id}`)) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id, result: prompt?.result ?? WAITS_NO_MORE, asked: prompt?.prompt })
+    }
     for (const { id: key, value: at } of actionsWith<number>(bot, HELD)) {
       const [threadId = '', id = ''] = key.slice(HELD.length).split(':')
       const prompt = action<AgentPrompt | 'answered'>(bot, `buttons:${threadId}:${id}`)
       if (typeof prompt !== 'object' || !prompt.buttons || !(typeof at === 'number' && Date.now() - at <= HELD_FOR_MS)) {
+        saveAction(bot, key)
+        continue
+      }
+      if (lines.of(threadId).get(`${ASK_KEY}${id}`)?.some(Boolean)) {
         saveAction(bot, key)
         continue
       }
@@ -244,6 +305,7 @@ export function createAgentUi(bot: Pick<Bot, 'store' | 'eventLoop' | 'opencode' 
     request,
     submitUpload,
     finishUpload,
+    opened,
     resumeHeld,
     stop() {
       unsubscribe()
@@ -267,6 +329,58 @@ async function askedIn(bot: Bot, { channelId, guildId, user }: { channelId: stri
   return sees ? thread.id : channelId
 }
 
+type Press = { threadId: string; sessionId: string; btw?: string; id: string; label: string; user: string; shownIn: string; at: number }
+const PRESS = 'button-press:'
+const onTheirWay = new WeakMap<object, Set<string>>()
+const sending = (bot: object) => onTheirWay.get(bot) ?? onTheirWay.set(bot, new Set()).get(bot)!
+
+async function whetherArrived(bot: Bot, { sessionId, shownIn, at }: Press) {
+  for (let attempt = 0; ; attempt++) {
+    const there = await arrived(bot, { sessionId, messageId: shownIn, since: at })
+    if (!(there instanceof Error) || !noAnswer(there) || attempt >= 30) return there
+    await sleep(2_000, undefined, { ref: false })
+  }
+}
+
+async function give(bot: Bot, press: Press, again = false): Promise<Error | boolean | 'another'> {
+  const { threadId, sessionId, btw, id, label } = press, note = `${PRESS}${threadId}:${id}`, key = `buttons:${threadId}:${id}`
+  if (sending(bot).has(key)) return 'another'
+  if (!again) saveAction(bot, note, press)
+  sending(bot).add(key)
+  try {
+    const taken = await takeChoice(bot, { kind: 'buttons', sessionId, id, label, later: true })
+    const own = again && taken.label === label
+    if (!taken.chosen && !own) return false
+    const there = again ? await whetherArrived(bot, press) : null
+    const result = there instanceof Error ? there : there !== null ? true : await send(bot, { threadId, ...(btw && { sessionId: btw }), prompt: `User clicked: ${label}`, user: [press.user] }, { shownIn: press.shownIn, clicked: true, buttons: id })
+    const has = result instanceof Error && !(result instanceof OpenCodeUnavailableError) && !again ? await whetherArrived(bot, press) : null
+    if (result instanceof Error && typeof has !== 'string') {
+      if (taken.undo) taken.undo()
+      else {
+        reopenButtons(bot, { threadId, id })
+        undoChoice(bot, { kind: 'buttons', sessionId, id, label })
+      }
+      return result
+    }
+    if (taken.close) taken.close()
+    else {
+      closeButtons(bot, { threadId, copies: [id], label })
+      fanOutToPeers(bot, 'choice.claim', { kind: 'buttons', sessionId, id, label })
+    }
+    return true
+  } finally {
+    sending(bot).delete(key)
+    saveAction(bot, note)
+  }
+}
+
+export async function resumePresses(bot: Bot): Promise<void> {
+  for (const { value: press } of actionsWith<Press>(bot, PRESS)) {
+    const result = await give(bot, press, true).catch((error: Error) => error)
+    if (result instanceof Error) logger.warn(`the press on "${press.label}" in thread ${press.threadId} did not reach its agent: the question is open again`, result)
+  }
+}
+
 // Buttons of an agent prompt: an action button sends `User clicked: <label>`; the
 // upload button opens the file modal.
 async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
@@ -281,7 +395,7 @@ async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
     if(label==='') return pressedLate(interaction,`${line}: the agent took this question back`,{drop:`-# ${line}`})
     return pressedLate(interaction,line)
   }
-  if (stored==='answered') return late()
+  if (stored==='answered') return sending(bot).has(key) ? interaction.deferUpdate() : late()
   const prompt=live ?? stored
   if (interaction.customId.startsWith('action_button:')) {
     const component=interaction.component
@@ -293,17 +407,11 @@ async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
       return interaction.reply({content:'This button is not attached to its original session.',flags:MessageFlags.Ephemeral})
     }
     await interaction.deferUpdate()
-    const lines=createQueueLines(bot), old=!live && threadId===interaction.channelId
-    if(old) lines.forget(threadId,`${ASK_KEY}${id}`)
-    const taken=await takeChoice(bot,{kind:'buttons',sessionId,id,label})
-    if(!taken.chosen) return late()
-    const result=await send(bot,{threadId,...(btw && {sessionId:btw}),prompt:`User clicked: ${label}`,user:[interaction.user.id]},{shownIn:interaction.message.id,clicked:true,buttons:id})
-    if(result instanceof Error){
-      saveAction(bot,key,prompt)
-      undoChoice(bot,{kind:'buttons',sessionId,id,label})
-      if(old) lines.keep(threadId,`${ASK_KEY}${id}`,[interaction.message.id])
-      return interaction.followUp({content:result.message,flags:MessageFlags.Ephemeral})
-    }
+    const press: Press={threadId,sessionId,...(btw && {btw}),id,label,user:interaction.user.id,shownIn:interaction.message.id,at:Date.now()}
+    const result=await give(bot,press)
+    if(result==='another') return
+    if(result===false) return late()
+    if(result instanceof Error) return interaction.followUp({content:`This did not reach the agent. Press again. (${result.message})`,flags:MessageFlags.Ephemeral})
     if(!live || threadId!==interaction.channelId) await interaction.message.edit({content:`-# ${closedLine(label)}`,components:[],allowedMentions:{parse:[]}}).catch(()=>undefined)
     return
   }
@@ -314,7 +422,9 @@ async function clickAgentButton(bot: Bot, interaction: ButtonInteraction) {
       .setCustomId(`file_upload_modal:${id}`)
       .setTitle('Upload files')
       .addLabelComponents(new LabelBuilder().setLabel('Files').setFileUploadComponent(files))
-    return interaction.showModal(modal)
+    await interaction.showModal(modal)
+    bot.features.agentUi.opened(id)
+    return fanOutToPeers(bot, 'choice.claim', { kind: 'upload-open', id, label: '' })
   }
 }
 
@@ -329,7 +439,7 @@ function openIn(bot: Pick<Bot, 'store' | 'dataDir'>, threadId: string): Set<stri
   ])
 }
 
-export function claimButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, { sessionId, id, label, away }: { sessionId: string; id: string; label: string; away?: true }): { chosen: boolean; label: string; copies?: string[] } {
+export function claimButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, { sessionId, id, label, away }: { sessionId: string; id: string; label: string; away?: true }): { chosen: boolean; label: string; copies?: string[]; close?: () => void; undo?: () => void } {
   const threadId = bot.store.getState().sessionThreads[sessionId]
   if (!threadId) return { chosen: true, label }
   const key = `buttons:${threadId}:${id}`
@@ -337,13 +447,34 @@ export function claimButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, 
   const shown = bot.store.getState().threads[threadId]?.agentUi ?? []
   const asked = actionsWith<AgentPrompt | string>(bot, `buttons:${threadId}:`).flatMap(({ value }) => (value && typeof value === 'object' && value.buttons ? [value] : []))
   const open = sameQuestion(shown, id).filter((copy) => copy !== id)
-  const stands = openIn(bot, threadId)
-  for (const copy of new Set([id, ...sameQuestion(shown, id), ...sameQuestion(asked, id)])) {
+  const all = [...new Set([id, ...sameQuestion(shown, id), ...sameQuestion(asked, id)])]
+  const before = all.map((copy) => ({ copy, prompt: action<AgentPrompt>(bot, `buttons:${threadId}:${copy}`) ?? shown.find((prompt) => prompt.id === copy) }))
+  for (const copy of all) {
     saveAction(bot, `buttons:${threadId}:${copy}`, 'answered')
     saveAction(bot, `buttons:${threadId}:${copy}:label`, label)
+  }
+  saveAction(bot, `${WAS}${threadId}:${id}`, before)
+  return {
+    chosen: true, label, copies: open,
+    close: () => closeButtons(bot, { threadId, copies: all, label, ...(away && { away }) }),
+    undo: () => reopenButtons(bot, { threadId, id }),
+  }
+}
+
+const WAS = 'buttons-were:'
+function closeButtons(bot: Pick<Bot, 'store' | 'eventLoop' | 'dataDir'>, { threadId, copies, label, away }: { threadId: string; copies: readonly string[]; label: string; away?: true }) {
+  const stands = openIn(bot, threadId), kept = actionsWith<Array<{ copy: string }>>(bot, `${WAS}${threadId}:`).filter(({ id }) => copies.some((copy) => id.endsWith(`:${copy}`)))
+  for (const copy of new Set([...copies, ...kept.flatMap(({ value }) => value.map((one) => one.copy))])) {
     if (stands.has(copy)) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id: copy, result: closedLine(label), ...(away && { away }) })
   }
-  return { chosen: true, label, copies: open }
+  for (const { id } of kept) saveAction(bot, id)
+}
+function reopenButtons(bot: Pick<Bot, 'dataDir'>, { threadId, id }: { threadId: string; id: string }) {
+  for (const { copy, prompt } of action<Array<{ copy: string; prompt?: AgentPrompt }>>(bot, `${WAS}${threadId}:${id}`) ?? []) {
+    saveAction(bot, `buttons:${threadId}:${copy}`, prompt)
+    saveAction(bot, `buttons:${threadId}:${copy}:label`)
+  }
+  saveAction(bot, `${WAS}${threadId}:${id}`)
 }
 
 export async function takeBackButtons(bot: Bot, { sessionId, mirrored }: { sessionId: string; mirrored?: boolean }): Promise<ConfigError | number> {
@@ -360,9 +491,14 @@ export async function takeBackButtons(bot: Bot, { sessionId, mirrored }: { sessi
   return here + (there?.takenBack ?? 0)
 }
 
-choiceKind('buttons', (bot, { sessionId, id, label, away }) => {
-  const { copies = [], ...claim } = claimButtons(bot, { sessionId: sessionId ?? '', id, label, ...(away && { away }) })
-  for (const copy of copies) fanOutToPeers(bot, 'choice.claim', { kind: 'buttons', sessionId, id: copy, label })
+choiceKind('buttons', (bot, { sessionId, id, label, away, later }) => {
+  const { copies = [], close: closeHere, undo, ...claim } = claimButtons(bot, { sessionId: sessionId ?? '', id, label, ...(away && { away }) })
+  const close = () => {
+    closeHere?.()
+    for (const copy of copies) fanOutToPeers(bot, 'choice.claim', { kind: 'buttons', sessionId, id: copy, label })
+  }
+  if (later && claim.chosen) return { ...claim, close, ...(undo && { undo }) }
+  close()
   return claim
 })
 
@@ -374,6 +510,10 @@ export const agentUiRoutes: InteractionRoutes = {
 choiceKind('upload', (bot, { id, sessionId, label, paths }) => {
   const chosen = !paths || bot.features.agentUi.finishUpload(id, paths)
   const threadId = sessionId && bot.store.getState().sessionThreads[sessionId]
-  if (threadId) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id })
+  if (threadId) bot.eventLoop.dispatch(threadId, { type: 'kimaki.agent-ui-dismiss', id, result: label })
   return { chosen, label }
+})
+choiceKind('upload-open', (bot, { id }) => {
+  bot.features.agentUi.opened(id)
+  return { chosen: true, label: '' }
 })

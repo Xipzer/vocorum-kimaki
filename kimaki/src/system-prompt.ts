@@ -197,7 +197,7 @@ export function baseInstructions({
       ## requesting files from the user
 
       To ask the user to upload files from their device, write all visible text first, then run \`kimaki upload-request --prompt 'Send the files' --max-files 5\`. This shows a native file picker in Discord. Set the shell timeout to 600000 ms.
-      The request waits at most 6 minutes and returns the local paths (in the session folder under \`uploads/\`) or cancelled. A new user prompt cancels the request. Do not keep waiting after cancellation.
+      The request waits 6 minutes (30 once opened) and returns the local paths (in the session folder under \`uploads/\`) or cancelled. A new user prompt cancels the request. Do not keep waiting after cancellation.
       You MUST call it LAST, after ALL text.
     `],
     ['action-buttons', dedent`
@@ -743,11 +743,12 @@ export function localTimestamp(ms: number): string {
 }
 
 const FOR_THE_EAR = 'Write it for the ear, short, without formatting, links or code.'
+const BEFORE_THE_WORK = 'He hears only silence while you work: when his message needs tools, say in one short sentence what you will look at before the first of them, whatever you were told about text between tools, and in long work one more now and then with what you found. Then the answer.'
 const UP_TO_THE_LINE = 'Say it in one to three short sentences, about 35 words, 10 to 15 seconds: the result first, then only what he must know or decide. No list, path, code, link or formatting, and never his question again. Go longer, up to a minute, only when he asks for more or for an explanation; "shorter" or "more" holds until he says otherwise. What is long or for the eye goes under a line with only ---: it stands in the chat and is not read to him, so say its gist above. More that matters: offer it in half a sentence, not every time.'
 
 function spokenNote({ unheard, line }: { unheard: readonly string[]; line?: boolean }): string {
   const missed = unheard.map((from) => `- "${escapeAttribute(from.replace(/\s+/g, ' ').trim()).replaceAll('&quot;', "'")}"`)
-  return `[Said aloud in Talk: he hears your answer and is hands free. ${line ? UP_TO_THE_LINE : FOR_THE_EAR}${missed.length ? ` He has not heard or read these answers of yours, from the quoted words on:\n${missed.join('\n')}\nIf one holds something he needs now (a decision, a failure, a finished thing he waits for, a correction of what he heard), work it into this answer in one or two sentences${line ? ', within the same time' : ''}. Say nothing of the others, make no list, and never say that nothing important came.` : ''}]\n`
+  return `[Said aloud in Talk: he hears your answer and is hands free. ${line ? UP_TO_THE_LINE : FOR_THE_EAR} ${BEFORE_THE_WORK}${missed.length ? ` He has not heard or read these answers of yours, from the quoted words on:\n${missed.join('\n')}\nIf one holds something he needs now (a decision, a failure, a finished thing he waits for, a correction of what he heard), work it into this answer in one or two sentences${line ? ', within the same time' : ''}. Say nothing of the others, make no list, and never say that nothing important came.` : ''}]\n`
 }
 
 export function senderThread(metadata: unknown): { fromThread?: string; threadId?: string } {

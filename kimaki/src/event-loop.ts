@@ -43,6 +43,7 @@ import {
   type SessionSnapshot,
   type ThreadEvent,
   type ThreadView,
+  type AgentPrompt,
 } from './thread-reducer.ts'
 
 const logger = createLogger('EVENTS')
@@ -88,6 +89,7 @@ export function createEventLoop({
   adopt,
   observe,
   waitedBefore = () => [],
+  askedBefore = () => [],
   backgroundRuns,
   catalogChanged,
   loginChanged,
@@ -108,6 +110,7 @@ export function createEventLoop({
   adopt?: (sessionId: string, held: readonly ThreadEvent[]) => Promise<string | null>
   observe?: (view: ThreadView, event: ThreadEvent) => void
   waitedBefore?: () => readonly string[]
+  askedBefore?: (threadId: string) => readonly AgentPrompt[]
   backgroundRuns?: (jobs: readonly { id: string; sessionId: string }[]) => void
   catalogChanged?: () => void
   loginChanged?: () => void
@@ -302,7 +305,7 @@ export function createEventLoop({
       return
     }
     if (!store.getState().threads[threadId]) {
-      const view = emptyView({ sessionId, channelId: loaded.channelId, directory: loaded.directory, isNew: false, coordinator: threadId === loaded.channelId, home, btws: btwsOf(threadId), origin: loaded.origin })
+      const view = emptyView({ sessionId, channelId: loaded.channelId, directory: loaded.directory, isNew: false, coordinator: threadId === loaded.channelId, home, btws: btwsOf(threadId), origin: loaded.origin, asked: askedBefore(threadId) })
       commit({ threadId, update: (current) => ({ threads: { ...current.threads, [threadId]: view } }) })
     }
     for (const event of entry.events) fold(threadId, event)

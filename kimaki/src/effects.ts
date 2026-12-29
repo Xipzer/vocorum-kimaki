@@ -20,7 +20,7 @@ import { shownEffects, type Copy } from './discord-copy.ts'
 import { createThinkingLines } from './thinking-status.ts'
 import { createLogger } from './logger.ts'
 import { copiedEcho, echoPayloads, formatEcho, isCaptionlessUpload } from './queue.ts'
-import { QUEUE_KEY, isKept, noLongerQueued, type QueueLines } from './queue-lines.ts'
+import { ASK_KEY, QUEUE_KEY, isKept, isLine, noLongerQueued, type QueueLines } from './queue-lines.ts'
 import { markdownPayloads, segmentPayloads, type DiscordPayload } from './markdown/components.ts'
 import { DISCORD_TEXT_LIMIT, renderMarkdown } from './markdown/render-markdown.ts'
 import { DiscordError } from './errors.ts'
@@ -210,9 +210,10 @@ export type RecordBtwMessage = (input: { messageId: string; sessionId: string })
 
 export type MirrorPrompt = (threadId: string, prompt: MirroredPrompt) => Promise<boolean>
 
-export function createEffectsRunner({ discord, markViewed, recordBtwMessage, footerDefaults, footerModelLimit, mirrorPrompt, textLimit = DISCORD_TEXT_LIMIT, copyOf = () => 'all', runOurs = () => true, stopRun = async () => undefined, queueLines, sourceOf = () => null }: {
+export function createEffectsRunner({ discord, markViewed, recordBtwMessage, footerDefaults, footerModelLimit, mirrorPrompt, textLimit = DISCORD_TEXT_LIMIT, copyOf = () => 'all', runOurs = () => true, stopRun = async () => undefined, queueLines, outboxSent = async () => true, sourceOf = () => null }: {
   sourceOf?: (sessionId: string, threadId: string) => string | null
   queueLines?: QueueLines
+  outboxSent?: (threadId: string) => Promise<boolean>
   stopRun?: (sessionId: string) => Promise<Error | void>
   copyOf?: (threadId: string) => Copy
   runOurs?: (threadId: string) => boolean
@@ -270,6 +271,33 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
     const created: ThreadWorker = { queue: [], drained: Promise.resolve(), running: false, typing: null, generation: 0, prompts: new Map() }
     workers.set(threadId, created)
     return created
+  }
+
+  async function findLines(threadId: string) {
+    const lost = [...(queueLines?.of(threadId) ?? [])].flatMap(([key, ids]) => (isKept(key) && !ids.length && !workers.get(threadId)?.prompts.has(key) ? [key] : []))
+    if (!lost.length || !(await outboxSent(threadId))) return
+    const channel = await sendableChannel(threadId)
+    const messages = await channel?.messages.fetch({ limit: 100, cache: false }).catch((error: Error) => logger.warn(`lines of waiting prompts in thread ${threadId} not looked for`, error))
+    if (!messages) return
+    const known = new Set([...queueLines!.of(threadId).values(), ...(workers.get(threadId)?.prompts.values() ?? [])].flat())
+    const own = [...messages.values()].reverse().filter((message) => message.author.id === discord.user?.id && !known.has(message.id))
+    for (const key of lost.filter((one) => one.startsWith(ASK_KEY))) {
+      const card = own.find((message) => JSON.stringify(message.components.map((one) => one.toJSON())).includes(`:${key.slice(ASK_KEY.length)}`))
+      if (card) queueLines!.keep(threadId, key, [card.id])
+      else queueLines!.forget(threadId, key)
+      lost.splice(lost.indexOf(key), 1)
+    }
+    const lines = own.filter((message) => isLine(message.content))
+    const answered = (key: string) => lines.findIndex(({ reference }) => reference?.messageId && key.includes(reference.messageId))
+    for (const at of [answered, () => lines.findIndex(({ reference }) => !reference?.messageId)]) {
+      for (const key of [...lost]) {
+        const [line] = lines.splice(at(key) >>> 0, 1)
+        if (!line) continue
+        queueLines!.keep(threadId, key, [line.id])
+        lost.splice(lost.indexOf(key), 1)
+      }
+    }
+    for (const key of lost) queueLines!.forget(threadId, key)
   }
 
   async function sendableChannel(threadId: string) {
@@ -426,6 +454,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
     if (effect.type === 'edit') {
       if (effect.once && !thread.prompts.get(effect.once)?.length) return
       const line = isKept(effect.key)
+      if (line && !thread.prompts.has(effect.key)) await findLines(threadId)
       const ids = thread.prompts.get(effect.key) ?? (line ? queueLines?.of(threadId).get(effect.key) : undefined) ?? []
       thread.prompts.delete(effect.key)
       if (effect.ends && !effect.remove) {
@@ -461,6 +490,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
       return
     }
     if (effect.type === 'queue-now') {
+      await findLines(threadId)
       const left = [...(queueLines?.of(threadId) ?? [])].filter(([key]) => key.startsWith(QUEUE_KEY) && !effect.keys.includes(key) && !thread.prompts.has(key))
       const channel = left.length > 0 ? await sendableChannel(threadId) : null
       if (lifecycle.closed || !channel) return
@@ -481,6 +511,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
     }
     if (effect.type === 'show') {
       const ids: string[] = []
+      if (isKept(effect.key)) queueLines?.keep(threadId, effect.key, [])
       for (const [index, message] of effect.messages.entries()) {
         const replyTo = index === 0 ? effect.replyTo : null
         const last = index === effect.messages.length - 1
@@ -501,6 +532,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
       if (!ids.some(Boolean)) ids.length = 0
       thread.prompts.set(effect.key, ids)
       if (ids.length > 0 && isKept(effect.key)) queueLines?.keep(threadId, effect.key, ids)
+      else if (isKept(effect.key)) queueLines?.forget(threadId, effect.key)
       await refreshTyping(threadId)
       return
     }
@@ -611,6 +643,7 @@ export function createEffectsRunner({ discord, markViewed, recordBtwMessage, foo
 
   return {
     run,
+    findLines,
     posted: async (threadId: string): Promise<void> => workers.get(threadId)?.drained,
     async editEcho(messageId: string, text: string | null): Promise<boolean> {
       const echo = echoes.get(messageId)

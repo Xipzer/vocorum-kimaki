@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises'
 import { randomBytes } from 'node:crypto'
 import type { RESTOptions } from 'discord.js'
 import { journal, withoutWaiting } from './delivery-store.ts'
@@ -118,4 +119,10 @@ export function createOutbox(owner: {dataDir:string}, hub: string, token: string
     }
   }
   return {put, wrap, setSendOnce(value:boolean | undefined) { sendOnce=value; if (value !== undefined) sender.wake() }}
+}
+
+export async function outboxSent(owner: { dataDir: string }, threadId: string, waitMs = 30_000): Promise<boolean> {
+  const waits = () => journal(owner).prepare('SELECT 1 FROM outbox WHERE lane=? LIMIT 1').get(`out:${threadId}`)
+  for (const end = Date.now() + waitMs; waits(); await sleep(250)) if (Date.now() > end) return false
+  return true
 }

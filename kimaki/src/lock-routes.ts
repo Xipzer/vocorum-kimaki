@@ -15,7 +15,7 @@ import { Duration, Option, Schema } from 'effect'
 import { z } from 'zod'
 
 import { notByAgents } from './lent-list.ts'
-import { parseButton, takeBackButtons } from './agent-ui.ts'
+import { filesSent, parseButton, takeBackButtons, WAITS_NO_MORE } from './agent-ui.ts'
 import { claimHere } from './mirror-choice.ts'
 import { fetchConversation, isCoordinatorChannel, modelFlags, oc, parseModel, projectOf, type Bot, type ModelChoice } from './bot.ts'
 import { credential, loginCli } from './commands/login-commands.ts'
@@ -945,7 +945,7 @@ export const lockRoutes = {
       }
       const told = tellPeers(bot, 'upload-request', { sessionId, id, prompt, maxFiles, mirrored: true }, 15_000)
       const result = await bot.features.agentUi.request({ ...input, sessionId, id, content, signal })
-      void told.then(() => fanOutToPeers(bot, 'choice.claim', { kind: 'upload', id, sessionId, label: 'Closed' }))
+      void told.then(() => fanOutToPeers(bot, 'choice.claim', { kind: 'upload', id, sessionId, label: 'paths' in result ? filesSent(result.paths.length) : WAITS_NO_MORE }))
       return result
     },
   }),

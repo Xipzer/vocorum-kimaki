@@ -4,8 +4,9 @@ import { kinds } from './choice-kinds.ts'
 import { fanOutToPeers } from './mirror.ts'
 import { action, actionsWith, closeJournal, journal, saveAction } from './delivery-store.ts'
 
-export type ChoiceInput = { kind: string; id: string; label: string; sessionId?: string; user?: string; paths?: string[]; away?: true }
-export type Claim = { chosen: boolean; label: string }
+export type ChoiceInput = { kind: string; id: string; label: string; sessionId?: string; user?: string; paths?: string[]; away?: true
+  later?: true }
+export type Claim = { chosen: boolean; label: string; close?: () => void; undo?: () => void }
 
 export async function claimHere(bot: Bot, input: ChoiceInput): Promise<Claim> {
   const claim = kinds.get(input.kind)
@@ -75,8 +76,11 @@ export async function closeChoice(bot: Bot, input: ChoiceInput): Promise<void> {
 
 export async function takeChoice(bot: Bot, input: ChoiceInput): Promise<Claim> {
   if (bot.peerDataDirs.length === 0) return claimHere(bot, input)
+  const { later, ...said } = input
   const { chosen, label } = takeReceipt(bot, input)
-  const local = await claimHere(bot,{...input,label})
-  if (chosen && local.chosen) fanOutToPeers(bot,'choice.claim',input)
-  return { chosen:chosen && local.chosen,label:local.label }
+  const local = await claimHere(bot,{...said,label,...(chosen && later && {later})})
+  if (!chosen || !local.chosen) return { chosen: false, label: local.label }
+  const tell = () => fanOutToPeers(bot,'choice.claim',said)
+  if (!later) tell()
+  return { chosen: true, label: local.label, ...(later && { close: () => { local.close?.(); tell() }, undo: () => { local.undo?.(); undoChoice(bot, said) } }) }
 }

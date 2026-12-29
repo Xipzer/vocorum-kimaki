@@ -24,10 +24,10 @@ import {
   type ModalSubmitInteraction,
   type StringSelectMenuInteraction,
 } from 'discord.js'
-import type { FormInfo, JsonValue, V2Event } from '@opencode/client'
+import { isFormAlreadySettledError, isFormNotFoundError, type FormInfo, type JsonValue, type V2Event } from '@opencode/client'
 
 import { oc, type Bot } from './bot.ts'
-import { pressedLate } from './late-press.ts'
+import { pressedLate, tooLate } from './late-press.ts'
 import { createLogger } from './logger.ts'
 import { castDraft, type Draft } from 'immer'
 
@@ -228,9 +228,6 @@ async function acknowledge({
   await interaction.reply({ content, flags: MessageFlags.Ephemeral })
 }
 
-async function expired(interaction: StringSelectMenuInteraction | ModalSubmitInteraction) {
-  await pressedLate(interaction, 'No longer pending')
-}
 
 // The dropdown and "Other" modal handlers of question forms. One per bot.
 import {action,saveAction} from './delivery-store.ts'
@@ -268,19 +265,25 @@ export function createQuestionHandlers(): InteractionRoutes {
     const complete = form.fields.every((candidate) => answer[candidate.key] !== undefined)
     saveAction(bot,key,answer)
     const answered = answeredMessage({ field, label: form.label, answer: formatAnswer({ field, value }) })
-    await acknowledge({ interaction, content: answered.content })
-    if (!complete) return
+    if (!complete) return acknowledge({ interaction, content: answered.content })
+    await interaction.deferUpdate()
     const result = await oc(bot, 'session.form.reply', (client) =>
       client.session.form.reply({ sessionID: form.sessionId, formID, answer }),
     )
-    if (!(result instanceof Error)) {saveAction(bot,key);return}
+    if (!(result instanceof Error)) {
+      saveAction(bot, key)
+      await interaction.editReply({ content: answered.content, components: [] })
+      return
+    }
     logger.warn(`answer ${formID} failed`, result)
-    await interaction.followUp({ content: 'This answer did not reach the agent. Please write it in the chat.', flags: MessageFlags.Ephemeral })
+    const typed = interaction.isModalSubmit() ? ` You wrote: ${interaction.fields.getTextInputValue('answer').trim().slice(0, 1_800)}` : ''
+    const over = !bot.store.getState().threads[interaction.channelId ?? '']?.forms[formID] || isFormAlreadySettledError(result.cause) || isFormNotFoundError(result.cause)
+    await interaction.followUp({ content: `${over ? 'This question was answered already.' : 'This did not reach the agent. Choose again.'}${typed}`, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } })
   }
 
   async function select(bot: Bot, interaction: StringSelectMenuInteraction): Promise<void> {
     const pending = pendingField(bot, { threadId: interaction.channelId, customId: interaction.customId, prefix: FORM_SELECT_PREFIX })
-    if (!pending) return expired(interaction)
+    if (!pending) return void (await pressedLate(interaction, 'No longer pending'))
     const { formID, field } = pending
     const values = interaction.values.flatMap((value) => {
       const option = field.options[Number(value)]
@@ -307,8 +310,8 @@ export function createQuestionHandlers(): InteractionRoutes {
 
   async function other(bot: Bot, interaction: ModalSubmitInteraction): Promise<void> {
     const pending = pendingField(bot, { threadId: interaction.channelId ?? '', customId: interaction.customId, prefix: FORM_OTHER_PREFIX })
-    if (!pending) return expired(interaction)
     const text = interaction.fields.getTextInputValue('answer').trim()
+    if (!pending) return tooLate(bot, interaction, 'This question is closed.', `You wrote: ${text}`)
     const key = `other:${interaction.channelId}:${pending.formID}:${pending.field.key}`
     const picked = action<string[]>(bot,key) ?? []
     await record(bot, { interaction, ...pending, value: pending.field.type === 'multiselect' ? [...picked, text] : text })

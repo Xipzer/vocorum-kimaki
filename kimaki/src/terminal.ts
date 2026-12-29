@@ -9,6 +9,7 @@ import { Events } from 'discord.js'
 import WebSocket from 'ws'
 
 import type { Bot } from './bot.ts'
+import { writeWhole } from './fork-state.ts'
 import { createLogger } from './logger.ts'
 import { consoleBuild, endWindowsShell, ownOutput, powershells, powershellSetup, quietPty, windowsCrash, windowsEnvironment, windowsSays, windowsTry } from './terminal-windows.ts'
 
@@ -41,7 +42,7 @@ function readSwitch(): Switch | null {
 }
 function writeSwitch(next: Switch): void {
   fs.mkdirSync(path.dirname(switchFile()), { recursive: true, mode: 0o700 })
-  fs.writeFileSync(switchFile(), `${JSON.stringify(next)}\n`, { mode: 0o600 })
+  writeWhole(switchFile(), next)
 }
 export const terminalEnabled = (): boolean => readSwitch()?.enabled === true
 export const setTerminalEnabled = (enabled: boolean): void => writeSwitch({ ...readSwitch(), enabled })
@@ -88,7 +89,7 @@ export function nativePart({ find = () => createRequire(import.meta.url).resolve
     try {
       fs.mkdirSync(path.dirname(keptIn()), { recursive: true, mode: 0o700 })
       const others = Object.entries(kept()).filter(([other]) => other !== key).slice(-4)
-      fs.writeFileSync(keptIn(), `${JSON.stringify(Object.fromEntries([...others, [key, runs]]), null, 2)}\n`, { mode: 0o600 })
+      writeWhole(keptIn(), Object.fromEntries([...others, [key, runs]]))
     } catch (error) { logger.warn(`not kept whether a terminal can run here: ${error instanceof Error ? error.message : 'unknown'}`) }
     return runs
   }

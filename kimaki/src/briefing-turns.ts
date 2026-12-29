@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import { isSessionNotFoundError } from '@opencode/client'
 
 import type { Bot } from './bot.ts'
-import { briefingChoice, lastTry, saveTry, settleTry, whose, type Try } from './workspace-briefing.ts'
+import { briefingChoice, lastTry, refused, saveTry, settleTry, whose, type Try } from './workspace-briefing.ts'
 import { journal } from './delivery-store.ts'
 import { OpenCodeError, OpenCodeUnavailableError } from './errors.ts'
 import { asSubtext, formatError } from './format-parts.ts'
@@ -88,9 +88,17 @@ function schedule(bot: Bot, id: string, turn: Turn, at: number, { again }: { aga
   } })
 }
 
-export async function givePageAnswers(bot: Bot, turn: Turn, acknowledge: () => Promise<unknown>): Promise<boolean> {
+const saidNo = new Set<string>()
+
+export async function givePageAnswers(bot: Bot, turn: Turn, acknowledge: () => Promise<boolean>): Promise<boolean> {
   const choice = briefingChoice(turn)
-  if (!holdReceipt(bot, choice).chosen) return false
+  if (!holdReceipt(bot, choice).chosen) {
+    if (lastTry(bot, turn)?.answers === turn.answers) return acknowledge()
+    const key = JSON.stringify([choice.id, turn.answers])
+    if (!saidNo.has(key)) bot.effects.run(turn.threadId, [{ type: 'send', text: formatError(refused(bot, turn, turn.answers)), notify: true }])
+    saidNo.add(key)
+    return false
+  }
   const at = Date.now()
   let before: Try | undefined
   let id: string
@@ -104,7 +112,12 @@ export async function givePageAnswers(bot: Bot, turn: Turn, acknowledge: () => P
     freeReceipt(bot, choice)
     throw error
   }
-  await acknowledge()
+  if (!(await acknowledge())) {
+    turns(bot).prepare('DELETE FROM briefing_turns WHERE id=?').run(id)
+    saveTry(bot, turn, before)
+    freeReceipt(bot, choice)
+    return false
+  }
   schedule(bot, id, turn, at, { again: before !== undefined })
   return true
 }
