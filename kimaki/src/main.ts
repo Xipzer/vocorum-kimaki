@@ -55,6 +55,7 @@ import { createCommits } from './commits.ts'
 import { startThreadGone } from './thread-gone.ts'
 import { createJobs } from './jobs.ts'
 import { createSiteRelay } from './workspace-relay.ts'
+import { createLostCommands } from './lost-commands.ts'
 import { createRemoteWaits } from './remote-wait.ts'
 import { createThreadQuestions } from './thread-questions.ts'
 import { answerAsks } from './hub-asks.ts'
@@ -240,6 +241,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const hubUrl = (options.peerDataDirs?.length ?? 0) > 0 ? privateGateway : null
   const copyGate: { copyOf: (threadId: string) => Copy } = { copyOf: () => 'all' }
   const queueLines = createQueueLines(options)
+  const lostCommands = createLostCommands(options)
   const effects = createEffectsRunner({
     discord,
     queueLines,
@@ -300,8 +302,9 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
     home: options.home ?? null,
     besideHub: !privateGateway && (options.peerDataDirs?.length ?? 0) > 0,
     ownOnly: (threadId) => copyGate.copyOf(threadId) === 'own',
-    observe: (view, event) => { asks.observe(view, event); askers.observe(view, event); threadQuestions.observe(view, event); wayBack.observe(view, event); compacted(event) },
+    observe: (view, event) => { asks.observe(view, event); askers.observe(view, event); threadQuestions.observe(view, event); wayBack.observe(view, event); compacted(event); lostCommands.observe(event) },
     waitedBefore: queueLines.threads,
+    backgroundRuns: lostCommands.connected,
     catalogChanged: () => catalogChanged(),
     loginChanged: () => loginResume?.changed(),
     adopt: async (sessionId, held) => {
@@ -312,7 +315,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   const loaded = await eventLoop.load()
   if (loaded instanceof Error) return loaded
   // Before the service is used, so a service started by ensure() loads it at once.
-  const plugin = await installPluginShim({ configDir: options.opencodeConfigDir })
+  const plugin = await installPluginShim({ configDir: options.opencodeConfigDir, dataDir: options.dataDir })
   if (plugin instanceof Error) return plugin
   const opencode = watchOpencode({
     serviceFile: options.opencodeServiceFile,
@@ -464,6 +467,7 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   cleanup.defer(bot.features.queueMerge.start(bot))
   cleanup.defer(bot.features.siteRelay.start(bot))
   cleanup.defer(bot.features.remoteWaits.start(bot))
+  cleanup.defer(lostCommands.start(bot))
   cleanup.defer(threadQuestions.start(bot))
   cleanup.defer(wayBack.start(bot))
   cleanup.defer(lent.start(bot))

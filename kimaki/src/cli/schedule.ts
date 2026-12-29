@@ -1,7 +1,6 @@
 // `send`, `routine ...` and `sleep`: start, schedule and wake sessions through
 // the running bot. scheduler.ts is bot code: only `routine list` loads it, lazily.
 
-import { isSessionNotFoundError } from '@opencode/client'
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -99,6 +98,7 @@ export function registerSendCommand(cli: Goke) {
       if (wait === undefined) return
       const data = result.data
       if (data && typeof data === 'object' && 'waiting' in data) return
+      const { isSessionNotFoundError } = await import('@opencode/client')
       const client = await readClient()
       const to = data && typeof data === 'object' && 'sessionId' in data && typeof data.sessionId === 'string' ? data.sessionId : null
       if (!options.notifyOnly && (to === null || (await client.session.get({ sessionID: to }).then(() => false, isSessionNotFoundError)))) {

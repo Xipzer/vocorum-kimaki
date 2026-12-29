@@ -173,12 +173,18 @@ export function fileLog(dir = refreshDir()) {
   }
 }
 
+export function lastDead(dir = refreshDir()): number {
+  try {
+    return Math.max(0, ...fs.readdirSync(path.join(dir, 'dead')).map((name) => fs.statSync(path.join(dir, 'dead', name)).mtimeMs))
+  } catch { return 0 }
+}
+
 export function refreshDir(): string {
   const data = process.env['XDG_DATA_HOME'] || path.join(os.homedir(), '.local', 'share')
   return path.join(data, 'opencode', 'kimaki-anthropic')
 }
 
-export type LoginState = { integration: string; label: string; state: 'ok' | 'dead' | 'unreachable'; error?: string; id?: string; active?: boolean; ends?: number; estimated?: true }
+export type LoginState = { integration: string; label: string; state: 'ok' | 'dead' | 'unreachable'; error?: string; id?: string; active?: boolean; ends?: number; estimated?: true; unasked?: true }
 export function writeLoginStates(logins: readonly LoginState[], dir = refreshDir()) {
   try {
     writeAtomic(path.join(dir, 'logins.json'), { at: new Date().toISOString(), logins })

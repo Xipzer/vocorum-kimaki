@@ -2,13 +2,13 @@ import { Events } from 'discord.js'
 
 import type { Bot } from './bot.ts'
 import { ConfigError } from './errors.ts'
+import { FRIEND_JOB_ID } from './friend-job-id.ts'
 import { hubJson, hubReason, hubRequest, hubSender, transient } from './hub-sender.ts'
 import { callPeer } from './secrets.ts'
 import { tellOnce } from './tell-once.ts'
 
 export const FRIEND_JOBS_FEATURE = 'friend-jobs'
 const SETTLED = 'FRIEND_JOB_SETTLED'
-export const FRIEND_JOB_ID = /^[a-f0-9]{24}$/
 
 const able = new WeakMap<Bot['store'], boolean>()
 const theirs = (value: unknown, most = 80) => (typeof value === 'string' ? value : '').replace(/[<>`\p{C}\s]+/gu, ' ').trim().slice(0, most)

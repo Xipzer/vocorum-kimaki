@@ -1,12 +1,11 @@
 import { type Goke } from 'goke'
 
-import { setTerminalEnabled, setTerminalFromApp, switchFile, terminalEnabled, terminalFromApp, terminalMissingNow } from '../terminal.ts'
-
-export function registerTerminalCommands(cli: Goke, { missing = terminalMissingNow }: { missing?: (afresh: boolean) => string | null } = {}) {
+export function registerTerminalCommands(cli: Goke, { missing }: { missing?: (afresh: boolean) => string | null } = {}) {
   cli.command('terminal <state>', 'This machine\'s switch for the Vocorum Dashboard terminal: on, off, status, never-from-app or from-app (the hub has its own switch too)')
     .example('kimaki terminal status')
-    .action((state: string) => {
-      const why = missing(state === 'on')
+    .action(async (state: string) => {
+      const { setTerminalEnabled, setTerminalFromApp, switchFile, terminalEnabled, terminalFromApp, terminalMissingNow } = await import('../terminal.ts')
+      const why = (missing ?? terminalMissingNow)(state === 'on')
       if (state === 'on' && why) {
         console.error(why)
         process.exit(1)

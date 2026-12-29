@@ -27,6 +27,7 @@ export function startLoginKeepalive(bot: Bot, { firstMs = FIRST_MS, everyMs = EV
   const known = new Map<string, Login>()
   states.set(bot.dataDir, known)
   let unavailable = false
+  let told = ''
   let stopped = false
   const call = () => oc(bot, 'logins keepalive', (client) => client.rpc.call({ rpcID: 'kimaki-logins', method: 'keepalive', location: { directory: bot.dataDir }, input: { bot: bot.dataDir, stay: staysOnLogin() } }))
   const round = async () => {
@@ -42,6 +43,11 @@ export function startLoginKeepalive(bot: Bot, { firstMs = FIRST_MS, everyMs = EV
       return
     }
     unavailable = false
+    if (Array.isArray(result.output?.back)) {
+      const back = (result.output.back as Array<{ integration: string; why: string }>).map(({ integration, why }) => `${integration} (${why})`).join(', ')
+      if (back !== told) logger.log(back ? `saved logins are renewed only when used: ${back}` : 'saved logins are renewed in the background')
+      told = back
+    }
     const logins: Login[] = Array.isArray(result.output?.logins) ? result.output.logins : []
     for (const key of [...known.keys()]) if (!logins.some((login) => keyOf(login) === key)) known.delete(key)
     for (const login of logins) {

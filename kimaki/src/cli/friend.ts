@@ -1,7 +1,8 @@
 import crypto from 'node:crypto'
 import { type Goke } from 'goke'
 
-import { FRIEND_JOB_ID, type FriendCall } from '../friend-jobs.ts'
+import { FRIEND_JOB_ID } from '../friend-job-id.ts'
+import type { FriendCall } from '../friend-jobs.ts'
 import { callBot } from '../lock-server.ts'
 import { DATA_DIR_HELP, dataDirOrDefault, fail } from './shared.ts'
 

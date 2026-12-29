@@ -88,6 +88,7 @@ export function createEventLoop({
   adopt,
   observe,
   waitedBefore = () => [],
+  backgroundRuns,
   catalogChanged,
   loginChanged,
 }: {
@@ -107,6 +108,7 @@ export function createEventLoop({
   adopt?: (sessionId: string, held: readonly ThreadEvent[]) => Promise<string | null>
   observe?: (view: ThreadView, event: ThreadEvent) => void
   waitedBefore?: () => readonly string[]
+  backgroundRuns?: (jobs: readonly { id: string; sessionId: string }[]) => void
   catalogChanged?: () => void
   loginChanged?: () => void
 }) {
@@ -390,6 +392,7 @@ export function createEventLoop({
     }).catch((cause) => new OpenCodeError({ operation: 'sync running shells', cause }))
     if (shells instanceof Error) return shells
     const owners = shells.flatMap(({ owner }) => owner ?? [])
+    if (!threadIds) backgroundRuns?.(shells.flatMap(({ id, owner }) => (owner ? [{ id, sessionId: owner }] : [])))
     const unknown = [...new Set([...Object.keys(active), ...owners])].filter((id) => !store.getState().sessionThreads[id] && !ignoredSessions.has(id))
     const found = await Promise.all(unknown.map((sessionId) => findAncestorThread({ client, sessionId, signal })))
     if (signal.aborted) return new OpenCodeError({ operation: 'sync (superseded)' })

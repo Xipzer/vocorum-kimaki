@@ -1,6 +1,6 @@
 import type { Goke } from 'goke'
 import { callBot } from '../lock-server.ts'
-import { openDraft } from '../workspace-mail.ts'
+import type { openDraft as OpenDraft } from '../workspace-mail.ts'
 import { DATA_DIR_HELP, SESSION_HELP, dataDirOrDefault, fail, targetOrEnv } from './shared.ts'
 
 export function registerWorkspaceCommand(cli: Goke) {
@@ -29,7 +29,8 @@ export function registerWorkspaceCommand(cli: Goke) {
       if (operation === 'email-open') {
         const to = String(options.to ?? '').split(',').map((address) => address.trim()).filter(Boolean)
         if (!to.length && !options.conversation) fail(new Error('workspace email-open needs --to <addresses>.'))
-        let open: ReturnType<typeof openDraft>
+        const { openDraft } = await import('../workspace-mail.ts')
+        let open: ReturnType<typeof OpenDraft>
         try { open = openDraft(dataDirOrDefault(options.dataDir), { to, ...(options.conversation && { conversation: String(options.conversation) }) }) } catch (error) { fail(new Error(`The email drafts cannot be read: ${(error as Error).message}`)) }
         process.stdout.write(`${JSON.stringify(open)}\n`)
         return

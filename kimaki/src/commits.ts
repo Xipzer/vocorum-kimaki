@@ -82,7 +82,9 @@ export function createCommits({ db }: { db: KimakiDb }) {
     const ended = () => {
       if (!runs.has(run as Run)) return
       run.to ??= Date.now()
-      setTimeout(() => void settle(bot, run as Run).catch((error) => logger.warn('a commit was not written down', error)), SETTLES_MS).unref()
+      setTimeout(() => void settle(bot, run as Run).catch((error) => {
+        if (fs.existsSync((run as Run).folder)) logger.warn('a commit was not written down', error)
+      }), SETTLES_MS).unref()
       setTimeout(() => runs.delete(run as Run), KEPT_MS).unref()
     }
     socket.setEncoding('utf8')

@@ -12,12 +12,10 @@ import { agentShell } from '../agent-shell.ts'
 import { parseDuration } from '../duration.ts'
 import { onPath } from '../on-path.ts'
 import { callBot } from '../lock-server.ts'
-import { stripTurnContext } from '../system-prompt.ts'
+import { stripTurnContext } from '../turn-text.ts'
 import { BotNotRunningError, OpenCodeError } from '../errors.ts'
 import { editorsForFile, loadFileEditEvents } from '../file-edit-log.ts'
-import { readSessionBrief } from '../session-brief.ts'
 import { CHAT_CHARS, chatBrief, chatMarkdown, messageText, type ThreadChat } from '../thread-chat.ts'
-import { allMessages, allSessions, readSessionMarkdown, sessionActivity, sessionEventsFile, syncTranscripts, transcriptsDir } from '../session-events.ts'
 import {
   action,
   DATA_DIR_HELP,
@@ -49,6 +47,7 @@ export function registerSessionQueryCommands(cli: Goke) {
     .option('--json', 'Output as JSON')
     .action(async (options) => {
       const errorCode = options.active ? 64 : 1
+      const { allSessions, sessionActivity } = await import('../session-events.ts')
       const client = await readClient(errorCode)
       const directory = options.all ? undefined : await projectDirectory({ project: options.project, channel: undefined, dataDir: options.dataDir })
       // By project ID, not directory: sessions in linked worktrees of the same clone belong to the project too.
@@ -85,6 +84,7 @@ export function registerSessionQueryCommands(cli: Goke) {
       const days = options.all ? 0 : Number(options.days ?? 14)
       if (!Number.isFinite(days) || days < 0) fail(new Error('--days must be a non-negative number'))
       const dataDir = dataDirOrDefault(options.dataDir)
+      const { syncTranscripts, transcriptsDir } = await import('../session-events.ts')
       const result = await syncTranscripts({ client: await readClient(), dataDir, days, rebuild: Boolean(options.rebuild) })
       if (result instanceof Error) fail(result)
       if (result.failed > 0) process.exitCode = 1
@@ -319,6 +319,7 @@ export function registerSessionHistoryCommands(cli: Goke) {
     .action(async (id, options) => {
       const resolved = await resolveTarget(id, options.dataDir)
       if (!resolved.threadId) fail(new Error(`No Kimaki thread for ${id}. Pass a root session ID or thread ID.`))
+      const { sessionEventsFile } = await import('../session-events.ts')
       const file = sessionEventsFile({ dataDir: dataDirOrDefault(options.dataDir), threadId: resolved.threadId })
       if (!fs.existsSync(file)) fail(new Error(`No events recorded for thread ${resolved.threadId} yet (${file})`))
       await pipeline(fs.createReadStream(file), process.stdout)
@@ -342,6 +343,7 @@ export function registerSessionHistoryCommands(cli: Goke) {
       if (options.message) return readMessage(target, { ...options, message: options.message })
       const sessionId = target.sessionId ?? await readChat(target, options)
       if (!sessionId) return
+      const { allMessages, readSessionMarkdown } = await import('../session-events.ts')
       const client = await readClient()
       if (options.json) {
         const messages = await allMessages({ client, sessionId, outputs: true })
@@ -350,6 +352,7 @@ export function registerSessionHistoryCommands(cli: Goke) {
       }
       const whole = options.all || options.full || options.thinking || options.verbose
       if (!whole) {
+        const { readSessionBrief } = await import('../session-brief.ts')
         const brief = await readSessionBrief({ client, sessionId, dataDir: dataDirOrDefault(options.dataDir), before: options.before, find: options.find, whole: options.whole })
         if (brief instanceof Error) fail(brief)
         return void process.stdout.write(`${brief}\n`)

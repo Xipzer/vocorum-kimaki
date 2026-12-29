@@ -59,15 +59,15 @@ wrap(window,"fetch",(_,[to,how])=>sent(how?.method||to?.method));wrap(Navigator.
 wrap(XMLHttpRequest.prototype,"open",(ask,[how])=>asks.set(ask,how));wrap(XMLHttpRequest.prototype,"send",(ask)=>sent(asks.get(ask)));
 const kept=async()=>{const all=Uint8Array.from(atob(sessionStorage.getItem(PLACE)),(c)=>c.charCodeAt(0));return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:SEAL,iv:all.slice(0,12)},seal,all.slice(12))))};
 const fill=(el,to)=>{if(tick(el))return el.click();Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),"value").set.call(el,to);el.dispatchEvent(new Event("input",{bubbles:true}));if(el.options)el.dispatchEvent(new Event("change",{bubbles:true}))};
-const come=({href,scrolls,fields})=>new Promise((done)=>{from=href;rest=fields;const began=performance.now(),his=["pointerdown","wheel","keydown","touchstart"];let quiet=began,held=0,over;
+const come=({href,scrolls,fields})=>new Promise((done)=>{from=href;rest=fields;const began=performance.now(),his=["pointerdown","wheel","keydown","touchstart"];let quiet=began,held=0,met=0,moved=began,over;
 const end=()=>{over=true;watch.disconnect();for(const k of his)removeEventListener(k,end,true);done()};
 const watch=new MutationObserver(()=>{quiet=performance.now()});watch.observe(document,{childList:true,subtree:true});for(const k of his)addEventListener(k,end,true);
 const look=()=>{if(over)return;const at=performance.now();const late=at-began>4000;if(late)done();
 if(location.href===href&&document.readyState!=="loading"){if(at-quiet>500||late)rest=rest.filter(([to,kind,was,value])=>{const el=document.querySelector(to);if(!el)return true;
 if(field(el)&&el.type+"/"+el.name===kind&&!hides(el)&&!el.disabled&&!el.readOnly&&now(el)===was){typed.set(el,was);fill(el,value)}return false});
 let there=!rest.length;for(const[to,x,y]of scrolls){const el=to===":root"?document.scrollingElement:document.querySelector(to);if(el&&to!==":root")scrolled.add(el);
-if(el&&(Math.abs(el.scrollTop-y)>1||Math.abs(el.scrollLeft-x)>1))el.scrollTo({left:x,top:y,behavior:"instant"});if(!el||Math.abs(el.scrollTop-y)>1)there=false}
-held=there?held+1:0;if(held>2)return end()}if(document.readyState==="complete"&&at-quiet>1000){if(!rest.length)return end();done()}if(at-began>20000)return end();requestAnimationFrame(look)};look()});
+if(el&&(Math.abs(el.scrollTop-y)>1||Math.abs(el.scrollLeft-x)>1)){moved=at;el.scrollTo({left:x,top:y,behavior:"instant"})}if(!el||Math.abs(el.scrollTop-y)>1)there=false}
+held=there?held+1:0;if(held>2){met||=at;done();if(at-moved>600||at-met>3000)return end()}}if(!held&&document.readyState==="complete"&&at-quiet>1000){if(!rest.length)return end();done()}if(at-began>20000)return end();requestAnimationFrame(look)};look()});
 addEventListener("focusin",({target:el})=>{if(field(el)){hides(el);if(!before.has(el))before.set(el,now(el))}},true);
 for(const k of["input","change"])addEventListener(k,({target:el,isTrusted})=>{if(!isTrusted||!field(el)||(picks(el)?!sends(el)||el.options&&el.multiple:k==="change"))return;rest=rest.filter(([to])=>document.querySelector(to)!==el);if(!typed.has(el))typed.set(el,!tick(el)&&before.has(el)?before.get(el):first(el));save()},true);
 addEventListener("scroll",({target:el})=>{if(el instanceof Element)scrolled.add(el);save()},{capture:true,passive:true});

@@ -5,7 +5,7 @@ import { Events } from 'discord.js'
 
 import { cliContext, oc, type Bot } from './bot.ts'
 import { ConfigError } from './errors.ts'
-import { FRIEND_JOB_ID } from './friend-jobs.ts'
+import { FRIEND_JOB_ID } from './friend-job-id.ts'
 import { hubJson, hubReason, hubRequest, transient } from './hub-sender.ts'
 import { createLogger } from './logger.ts'
 import { ROOM_MARK, ROOM_RPC, ROOM_TOOL, type RoomRun } from './plugin/room.ts'

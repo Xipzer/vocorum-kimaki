@@ -29,7 +29,8 @@ import { Credential, Integration, Rpc } from '@opencode/plugin'
 import { Plugin } from '@opencode/plugin/effect'
 import { createFileCache, missingFileIds, type FileCache, type MessagesPayload } from './files.ts'
 import { endOf, loginEnd, takeOver } from './ends.ts'
-import { RefreshFailure, createRefresher, fileLog, readLoginStates, refreshDir, tokenHash, writeLoginStates, type LoginState, type Tokens } from './refresh.ts'
+import { lastSignIn, noteSignIn, standsBack, switchedOff, watch, type StandsBack, type Watch } from './others.ts'
+import { RefreshFailure, createRefresher, fileLog, lastDead, readLoginStates, refreshDir, tokenHash, writeLoginStates, type LoginState, type Tokens } from './refresh.ts'
 
 const CLIENT_ID = Buffer.from('OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl', 'base64').toString('utf8')
 const AUTHORIZE_URL = 'https://claude.ai/oauth/authorize'
@@ -92,7 +93,7 @@ const emailLabel = (credential: Credential.OAuth) => (typeof credential.metadata
 
 // OAuth callbacks fail by rejecting; OpenCode then ends the attempt.
 const tokenEffect = (input: { body: Record<string, string>; methodID: Integration.MethodID }) =>
-  Effect.promise(() => requestToken(input)).pipe(Effect.flatMap((result) => (result instanceof Error ? Effect.fail(result) : Effect.succeed(result))))
+  Effect.promise(() => requestToken(input)).pipe(Effect.flatMap((result) => (result instanceof Error ? Effect.fail(result) : Effect.sync(() => (noteSignIn(), result)))))
 
 // The user pastes the final redirect URL, `code#state`, or the bare code.
 export function parseAuthorizationInput(input: string) {
@@ -243,6 +244,8 @@ const KEEPALIVE_FIRST_MS = envMs('KIMAKI_KEEPALIVE_FIRST_MS', 20_000)
 const KEEPALIVE_EVERY_MS = envMs('KIMAKI_KEEPALIVE_EVERY_MS', 4 * 60_000)
 const KEEPALIVE_KEY = 'keepalive/last'
 const STAY_KEY = 'stay/'
+const WATCH_KEY = 'watch/'
+const SIGN_IN_MS = 5 * 60_000
 const KEEPALIVE_RPC_GAP_MS = Math.min(60_000, KEEPALIVE_EVERY_MS / 2)
 
 const OBJECT = { type: 'object' } as const
@@ -333,45 +336,61 @@ export default Plugin.define({
         })
       })
       yield* Effect.forkScoped(Effect.sync(() => refresher.prune()))
-      const round = (minGapMs: number, about?: unknown) =>
+      const round = (minGapMs: number, { login: about, look = about }: { login?: unknown; look?: unknown } = {}) =>
         Effect.gen(function* () {
           const last = yield* ctx.storage.get(KEEPALIVE_KEY)
           if (typeof last === 'number' && Date.now() - last < minGapMs) {
             const logins = readLoginStates()
-            if (!logins.some((login) => login.id === about && login.state === 'dead')) return { logins, ran: false }
+            if (!logins.some((login) => (login.id === about && login.state === 'dead') || (login.id === look && login.unasked))) return { logins, ran: false }
           }
           yield* ctx.storage.set(KEEPALIVE_KEY, Date.now())
           const integrations = yield* ctx.integration.list()
           const before = readLoginStates()
           const logins: LoginState[] = []
+          const back: Array<{ integration: string; why: StandsBack }> = []
           for (const integration of integrations.data) {
+            let why: StandsBack | undefined = switchedOff(integration.id) ? 'switched off' : undefined
+            if (integration.id === 'anthropic') {
+              const key = `${WATCH_KEY}${integration.id}`
+              const seen = watch({
+                kept: (yield* ctx.storage.get(key)) as Watch | undefined,
+                before: before.filter((login) => login.integration === integration.id),
+                now: integration.connections.flatMap((c) => (c.type === 'credential' && c.method === 'oauth' ? [{ id: c.id, label: c.label }] : [])),
+                signedIn: lastSignIn() > (typeof last === 'number' ? last : 0) - SIGN_IN_MS,
+              })
+              yield* ctx.storage.set(key, seen)
+              why ??= standsBack(seen)
+            }
+            if (why) back.push({ integration: integration.id, why })
             const inUse = ctx.integration.connection.active(integration.id).pipe(
               Effect.map((active) => (active?.type === 'credential' ? active.id : undefined)),
               Effect.catchCause(() => Effect.succeed(undefined)),
             )
             const own: LoginState[] = []
+            const refused = why && integration.id === 'anthropic' && lastDead() > (typeof last === 'number' ? last : 0) ? yield* inUse : undefined
             for (const connection of integration.connections) {
               if (connection.type !== 'credential' || connection.method !== 'oauth') continue
-              const { value, error } = yield* ctx.integration.connection.resolve(connection).pipe(
+              const unasked = why !== undefined && connection.id !== look && connection.id !== refused
+              const { value, error } = unasked ? { value: undefined, error: undefined } : yield* ctx.integration.connection.resolve(connection).pipe(
                 Effect.map((value) => ({ value, error: undefined })),
                 Effect.catchCause((cause) => Effect.succeed({ value: undefined, error: String(Cause.squash(cause)) })),
               )
-              const dead = error !== undefined && /invalid_grant|invalid_client|unauthorized_client/.test(error)
-              if (dead) yield* ctx.integration.connection.status({ integrationID: integration.id, connection, status: { status: 'needs_auth', message: 'This login can no longer renew its token. Sign in again.' } }).pipe(Effect.ignore)
+              const dead = unasked ? connection.status?.status === 'needs_auth' : error !== undefined && /invalid_grant|invalid_client|unauthorized_client/.test(error)
+              if (unasked) {  } else if (dead) yield* ctx.integration.connection.status({ integrationID: integration.id, connection, status: { status: 'needs_auth', message: 'This login can no longer renew its token. Sign in again.' } }).pipe(Effect.ignore)
               else if (error === undefined && connection.status?.status === 'needs_auth') yield* ctx.integration.connection.status({ integrationID: integration.id, connection, status: undefined }).pipe(Effect.ignore)
               own.push({
                 integration: integration.id,
                 id: connection.id,
                 label: connection.label,
                 ...loginEnd({ integration: integration.id, id: connection.id, ends: value ? (value.type === 'oauth' ? value.metadata?.['ends'] : undefined) : before.find((login) => login.id === connection.id && !login.estimated)?.ends }),
-                state: error === undefined ? 'ok' : dead ? 'dead' : 'unreachable', ...(error !== undefined && { error: error.slice(0, 300) }),
+                state: dead ? 'dead' : error === undefined ? 'ok' : 'unreachable', ...(error !== undefined ? { error: error.slice(0, 300) } : dead && { error: before.find((login) => login.id === connection.id)?.error }), ...(unasked && { unasked }),
               })
             }
             const active = yield* inUse
             for (const login of own) login.active = login.id === active
             const stays = (yield* ctx.storage.scan({ prefix: STAY_KEY })).entries.some((entry) => entry.value === true)
-            const next = stays ? undefined : takeOver(own)
             const left = own.find((login) => login.active)
+            const next = stays || (why && left?.state !== 'dead') ? undefined : takeOver(own)
             if (next?.id && left?.id && (left.state === 'dead' || !(yield* ctx.storage.get(`left/${left.id}`)))) {
               const moved = yield* ctx.credential.activate({ credentialID: Credential.ID.make(next.id) }).pipe(Effect.as(true), Effect.catchCause(() => Effect.succeed(false)))
               if (moved) {
@@ -384,7 +403,7 @@ export default Plugin.define({
             logins.push(...own)
           }
           yield* Effect.sync(() => writeLoginStates(logins))
-          return { logins, ran: true }
+          return { logins, ran: true, back }
         }).pipe(
           Effect.catchCause((cause) =>
             Effect.sync(() => {
@@ -393,10 +412,10 @@ export default Plugin.define({
             }),
           ),
         )
-      const asked = (input: { login?: unknown; bot?: unknown; stay?: unknown }) =>
+      const asked = (input: { login?: unknown; look?: unknown; bot?: unknown; stay?: unknown }) =>
         Effect.gen(function* () {
           if (typeof input.bot === 'string' && typeof input.stay === 'boolean') yield* ctx.storage.set(`${STAY_KEY}${tokenHash(input.bot)}`, input.stay)
-          return yield* round(KEEPALIVE_RPC_GAP_MS, input.login)
+          return yield* round(KEEPALIVE_RPC_GAP_MS, input)
         })
       yield* ctx.rpc.register(LoginsRpc, { keepalive: (input) => asked(input as Record<string, unknown>) }).pipe(Effect.ignore)
       yield* Effect.forkScoped(

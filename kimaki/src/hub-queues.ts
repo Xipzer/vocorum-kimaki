@@ -142,8 +142,15 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     return [...open]
   }
 
+  function unsaid(threadId: string): string[] {
+    const listed = new Set(listOf(threadId).map((item) => item.id))
+    return [...sent.get(threadId)?.items.keys() ?? []].filter((id) => !listed.has(id) && !outcomes.has(id) && !merging.has(id))
+  }
+  const comes = (id: string) => Date.now() - (kept.get(id) ?? 0) < KEPT_MS
+
   function reportOf(threadId: string): Report {
-    const items = listOf(threadId)
+    const coming = unsaid(threadId).filter(comes)
+    const items = [...listOf(threadId), ...coming.map((id) => sent.get(threadId)!.items.get(id)!)]
     const ids = new Set(items.map((i) => i.id))
     const gone = [...(sent.get(threadId)?.items.values() ?? [])].filter((i) => !ids.has(i.id))
     const out = [...(left.get(threadId) ?? [])]
@@ -164,7 +171,11 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
   }
 
   function remember(threadId: string, report: Report, body: string) {
-    for (const entry of report.left) if (entry.messageId) chosen.delete(entry.messageId)
+    for (const { messageId, outcome } of report.left) {
+      if (!messageId) continue
+      chosen.delete(messageId)
+      if (outcome === 'dropped') bounded(chosen, messageId, threadId)
+    }
     sent.set(threadId, { items: new Map(report.items.map((i) => [i.id, i])), body })
     const pending = left.get(threadId)?.filter(item => !report.left.includes(item))
     if (pending?.length) left.set(threadId, pending)
@@ -188,14 +199,10 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
   async function reportThread(threadId: string) {
     if (moving.has(threadId)) return true
     if (folding(threadId).length) return true
-    const unsaid = () => {
-      const listed = new Set(listOf(threadId).map((item) => item.id))
-      return [...sent.get(threadId)?.items.keys() ?? []].filter((id) => !listed.has(id) && !outcomes.has(id) && !merging.has(id))
-    }
-    const comes = () => unsaid().some((id) => Date.now() - (kept.get(id) ?? 0) < KEPT_MS) && (changed(threadId, KEPT_LOOK_MS), true)
-    if (comes()) return true
-    if (unsaid().length) await recheck(threadId)
-    if (moving.has(threadId) || folding(threadId).length || comes()) return true
+    const waits = () => unsaid(threadId).some(comes) && (changed(threadId, KEPT_LOOK_MS), true)
+    if (waits()) return true
+    if (unsaid(threadId).length) await recheck(threadId)
+    if (moving.has(threadId) || folding(threadId).length || waits()) return true
     const report = reportOf(threadId)
     const body = JSON.stringify({ items: report.items, sleep: report.sleep, merge_auto: report.merge_auto ?? false })
     if (report.left.length === 0 && sent.get(threadId)?.body === body) return true
@@ -289,6 +296,8 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
 
   async function sweep() {
     if (moving.size) return false
+    if ([...sent.keys()].some((threadId) => unsaid(threadId).length)) await recheck()
+    if (moving.size) return false
     const state = bot!.store.getState()
     const threads = new Set([...Object.keys(state.threads), ...sleeps.keys(), ...forks.keys(), ...undelivered.keys(), ...left.keys()])
     const reports = [...threads].map((thread) => ({ thread, report: reportOf(thread) }))
@@ -308,6 +317,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
         continue
       }
       remember(thread, report, JSON.stringify({ items: report.items, sleep: report.sleep, merge_auto: report.merge_auto ?? false }))
+      if (unsaid(thread).length) changed(thread, KEPT_LOOK_MS)
     }
     logger.log(`hub queues: hello accepted, ${reports.length} thread(s) reported`)
     return true

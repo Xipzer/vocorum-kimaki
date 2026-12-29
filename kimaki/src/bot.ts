@@ -8,7 +8,8 @@
 
 import fs from 'node:fs'
 import type { JsonValue, SessionMetadata } from '@opencode/client'
-import { ChannelType, type Client, type TextChannel, type ThreadChannel } from 'discord.js'
+import type { Client, TextChannel, ThreadChannel } from 'discord.js'
+import { ChannelType } from 'discord-api-types/v10'
 
 import type { AgentUi } from './agent-ui.ts'
 import type { Analytics } from './analytics.ts'

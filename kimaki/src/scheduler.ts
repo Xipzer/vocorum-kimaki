@@ -539,7 +539,7 @@ export async function createTask(bot: Bot, { send: input, options }: { send: Sen
   plansChanged(bot)
   const routineId = inserted[0]!.id
   logger.log(`scheduled routine ${routineId} (${when.kind}) for ${new Date(nextRunAt).toISOString()}`)
-  return { routineId, schedule: when.kind === 'cron' ? when.cronExpr : 'once', nextRunAt: new Date(nextRunAt).toISOString() }
+  return { routineId, schedule: when.kind === 'cron' ? when.cronExpr : 'once', nextRunAt: new Date(nextRunAt).toISOString(), forTheUser: `<t:${Math.floor(nextRunAt / 1000)}:f>` }
 }
 
 export async function editTask(bot: Bot, edit: TaskEdit) {

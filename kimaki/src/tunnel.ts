@@ -49,12 +49,11 @@ export function routeName({ name, tuistorySessionId }: { name?: string; tuistory
   return toRouteLabel(tuistorySessionId ?? '') || crypto.randomBytes(8).toString('hex')
 }
 
-// Parses `netstat -ano` output on Windows: `TCP  0.0.0.0:5173  0.0.0.0:0  LISTENING  1234`.
 export function parseNetstatListeningPids({ stdout, port }: { stdout: string; port: number }): number[] {
   const pids = new Set<number>()
   for (const line of stdout.split('\n')) {
-    const [protocol, local, , state, pid] = line.trim().split(/\s+/)
-    if (protocol !== 'TCP' || state !== 'LISTENING' || !local?.endsWith(`:${port}`)) continue
+    const parts = line.trim().split(/\s+/), [protocol, local, foreign] = parts, pid = parts.at(-1)
+    if (protocol !== 'TCP' || (foreign !== '0.0.0.0:0' && foreign !== '[::]:0') || !local?.endsWith(`:${port}`)) continue
     const parsed = Number(pid)
     if (Number.isInteger(parsed) && parsed > 0) pids.add(parsed)
   }

@@ -1,10 +1,3 @@
-// Helpers shared by the CLI command modules. Commands exit through `fail` on
-// errors, so their bodies read top to bottom without error plumbing.
-// Never import bot modules (main.ts, onboarding.ts, scheduler.ts) here:
-// every CLI process loads this file at startup. SQLite (drizzle) and
-// discord.js are imported lazily too: loading them costs ~0.4s and ~250 MB per
-// CLI call, and most commands only talk to the bot over the lock port.
-
 import os from 'node:os'
 import path from 'node:path'
 import type { OpenCodeClient, SessionMetadata } from '@opencode/client'
@@ -14,9 +7,7 @@ import { BotNotRunningError, ConfigError, DbError } from '../errors.ts'
 import { canonicalPath } from '../file-edit-log.ts'
 import type { LockRouteInput, LockRouteName } from '../lock-routes.ts'
 import { callBot } from '../lock-server.ts'
-import { resolveOpencode } from '../opencode-server.ts'
-import { readSessionBrief } from '../session-brief.ts'
-import { followedThread, readersNotice, resolveSession, waitForSessions, type WaitStatus } from '../session-events.ts'
+import type { WaitStatus } from '../session-events.ts'
 import { threadRef } from '../thread-refs.ts'
 
 export const DATA_DIR_HELP = 'Data directory (default: ~/.kimaki)'
@@ -72,6 +63,7 @@ export function printRows<T>({ json, rows, line }: { json: boolean | undefined; 
 }
 
 export async function readClient(errorCode = 1): Promise<OpenCodeClient> {
+  const { resolveOpencode } = await import('../opencode-server.ts')
   const endpoint = await resolveOpencode({ ensure: false, serviceFile: process.env['KIMAKI_OPENCODE_SERVICE_FILE'] })
   if (endpoint instanceof Error) fail(endpoint, errorCode)
   return endpoint.client
@@ -87,6 +79,7 @@ export async function resolveTarget(value: string, dataDir: string | undefined):
 export async function findTarget(value: string, dataDir: string | undefined): Promise<{ sessionId: string; threadId: string | null } | { sessionId: null; threadId: string; missing: Error }> {
   const target = parseTarget(value)
   if (target instanceof Error) fail(target)
+  const { resolveSession } = await import('../session-events.ts')
   const opened = await openCliDb(dataDir)
   const result = await resolveSession({ db: opened.db, id: target.sessionId ?? target.threadId })
   opened.close()
@@ -119,6 +112,7 @@ export async function waitAndPrintSessions({ client, sessionIds, dataDir, signal
   signal?: AbortSignal
   timeout: string
 }): Promise<boolean> {
+  const [{ waitForSessions }, { readSessionBrief }] = await Promise.all([import('../session-events.ts'), import('../session-brief.ts')])
   const statuses = await waitForSessions({ client, sessionIds, signal })
   if (statuses instanceof Error) fail(statuses)
   // Buttons live in the bot's memory. Without a bot nothing can show them.
@@ -145,6 +139,7 @@ export async function waitAndPrintSessions({ client, sessionIds, dataDir, signal
 // Whether the thread's followers still read it, asked from Discord through the bot when the answer
 // is printed. No bot or a failed check: no notice, so the reader may repeat the answer but never drops it.
 async function readersNoticeOf({ dataDir, metadata }: { dataDir: string | undefined; metadata: SessionMetadata | undefined }): Promise<string | null> {
+  const { followedThread, readersNotice } = await import('../session-events.ts')
   const followed = followedThread(metadata)
   if (!followed) return null
   const readers = await callBot({ dataDir: dataDirOrDefault(dataDir), route: 'thread.readers', input: followed })

@@ -12,6 +12,8 @@ import { POINTED_HEAD } from './plugin/pointed.ts'
 import { RepliedSchema, repliedLine } from './replied.ts'
 import type { PromptSection } from './builtin-skills.ts'
 
+export { stripTurnContext } from './turn-text.ts'
+
 export const INSTRUCTION_KEY = 'kimaki'
 
 export type InstructionAgent = { name: string; description: string }
@@ -391,7 +393,7 @@ export function baseInstructions({
       kimaki send --channel ${channelId} --prompt 'Reminder: review open PRs' --send-at '2026-03-01T09:00:00Z' --agent <current_agent>${parentArg}${userArg}
       kimaki send --channel ${channelId} --prompt 'Run weekly test suite and summarize failures' --send-at '0 9 * * 1' --agent <current_agent>${parentArg}
 
-      ALL scheduling is in UTC. Dates must be UTC ISO format ending with \`Z\`. Cron expressions also fire in UTC (e.g. \`0 9 * * 1\` means 9:00 UTC every Monday). When the user gives a time without a timezone, ask them to confirm their timezone or the UTC equivalent. Never guess the user's timezone.
+      ALL scheduling is in UTC. Dates must be UTC ISO format ending with \`Z\`. Cron expressions also fire in UTC (e.g. \`0 9 * * 1\` means 9:00 UTC every Monday). A time the user gives without a timezone is one of theirs: ask which, never guess. A time you tell them: \`<t:UNIX:f>\`, UNIX from \`date\`.
 
       \`--send-at\` works with these options:
       - \`--notify-only\`: reminder thread without starting a session (channel targets only)
@@ -694,11 +696,6 @@ function scheduledTaskSection(task: ScheduledRun): string {
 
 export function escapeAttribute(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;')
-}
-
-// Prompts stored before turnContext() moved to metadata end with the block; display paths strip it.
-export function stripTurnContext(text: string): string {
-  return text.replace(/\n\n(<local-files>\n[\s\S]*?<\/local-files>\n)?<discord-user [^\n]*\/>$/, '')
 }
 
 const PromptAttachmentSchema = z.object({ name: z.string(), path: z.string(), inline: z.boolean(), missing: z.boolean().optional() })

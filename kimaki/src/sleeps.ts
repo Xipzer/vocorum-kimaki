@@ -75,6 +75,7 @@ export function shortReason(reason: string | null): string {
 export function sleepOutput({ wakeAt, reason, texted }: { wakeAt: number; reason: string | null; texted: boolean }): string {
   return [
     `Sleeping until ${utcLabel(wakeAt)}.${reason ? ` Reason: ${reason}.` : ''}`,
+    `To name the time to the user, write <t:${Math.floor(wakeAt / 1000)}:f>: it shows in their own timezone.`,
     'This result is not a wake. Do not continue the waited work. Do not run more commands.',
     texted
       ? 'Your text from this turn is shown in Discord. If it does not answer the user yet, write what is missing now. Then write one short line that you are waiting until that time, and stop.'
