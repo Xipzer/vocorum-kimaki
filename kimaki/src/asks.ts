@@ -6,7 +6,7 @@ import { oc, type Bot } from './bot.ts'
 import type { KimakiDb } from './db.ts'
 import { ConfigError, DbError } from './errors.ts'
 import { createLogger } from './logger.ts'
-import { record } from './merged-prompt.ts'
+import { firstId, record } from './merged-prompt.ts'
 import { ASKS_HEAD } from './plugin/asks.ts'
 import { stripQueueSuffix } from './routes.ts'
 import * as schema from './schema.ts'
@@ -42,7 +42,7 @@ export function isPrivate(bot: Pick<Bot, 'discord'>, threadId: string): boolean 
   return type !== ChannelType.PublicThread && type !== ChannelType.AnnouncementThread && type !== ChannelType.GuildText
 }
 
-const sourceOf = (promptId: string) => promptId.replace(/^msg_discord_/, '').replace(/_f\d+$/, '')
+const sourceOf = (promptId: string) => firstId(promptId).replace(/^msg_discord_/, '')
 
 export function askOf({ text, metadata }: { text: string; metadata: unknown }) {
   const { discord: raw, sender: from, merged, corrects } = record(metadata)

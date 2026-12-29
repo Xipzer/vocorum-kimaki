@@ -7,7 +7,7 @@ import path from 'node:path'
 import { REGISTRIES } from './door.ts'
 import { RoomError } from './files.ts'
 import { proveRoom, type RoomProof } from './prove.ts'
-import { chatFolder, type Ran, Room, roomsFolder, sharedFolder } from './room.ts'
+import { chatFolder, type Ran, Room, roomsFolder, sharedFolder, sweepLeft } from './room.ts'
 
 /** A room closes by itself here too, should the hub be gone: later than the hub would (connect-jobs.ts). */
 const LAST_MS = 65 * 60_000, WAIT_MS = 20_000, ID = /^[a-f0-9]{24}$/
@@ -42,6 +42,7 @@ export class RoomHost {
     if (op === 'shared') return sharedFolder(String(q['folder'] ?? ''), list(q['show']))
     // After a restart: nothing is open, and what nobody waits for any more goes.
     if (op === 'sweep') {
+      await sweepLeft(this.name)
       const known = new Set(list(q['known']).map((id) => `room-${id}`))
       for (const name of await fs.promises.readdir(this.keep)) if (/^(room|try|chat)-/.test(name) && !known.has(name.replace(/^chat-/, 'room-')) && !this.open.has(name.replace(/^\w+-/, '')) && !(name.startsWith('try-') && this.proof)) await Room.remove(path.join(this.keep, name))
       return {}

@@ -242,6 +242,16 @@ const ANSWERED = /\x1b(?:\[(?:[?>]?[\d;]*(?:[cnRt]|\$y)|\?\d*u|[IO]|<[\d;]+[Mm]|
 export const typed = (data: Buffer) => data.toString('latin1').replace(ANSWERED, '') !== ''
 
 
+const FOLDER = 'vocorum-terminal-'
+export function clearTerminals({ dir = os.tmpdir(), now = Date.now() } = {}): void {
+  const runs = (pid: number) => { try { return process.kill(pid, 0) } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM' } }
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    if (!name.startsWith(FOLDER)) continue
+    const its = path.join(dir, name), pid = Number(/^(\d+)-.{6}$/.exec(name.slice(FOLDER.length))?.[1])
+    try { if (pid ? !runs(pid) : now - fs.lstatSync(its).mtimeMs > 7 * 24 * 60 * 60_000) fs.rmSync(its, { recursive: true, force: true }) } catch {  }
+  }
+}
+
 type Why = { code?: number; error?: string }
 type Session = {
   number: number
@@ -293,7 +303,7 @@ export function createTerminal({ spawnPty, idleMs = IDLE_MS, totalMs = TOTAL_MS,
     }
     for (const other of [...sessions.values()]) other.end({ error: 'replaced' })
     held?.end({}, true)
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vocorum-terminal-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${FOLDER}${process.pid}-`))
     const log = path.join(dir, 'lines')
     fs.writeFileSync(log, '', { mode: 0o600 })
     const unit = `vocorum-terminal-${process.pid}-${crypto.randomBytes(6).toString('hex')}`

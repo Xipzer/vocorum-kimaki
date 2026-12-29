@@ -68,6 +68,7 @@ import { ConfigError, DiscordError } from './errors.ts'
 import { asSubtext } from './format-parts.ts'
 import { interactionCanUseKimaki, voiceRetryRoutes } from './ingress.ts'
 import { queueActionRoutes } from './hub-queues.ts'
+import { putBackRoutes } from './put-back.ts'
 import { runResumeRoutes } from './run-resume-press.ts'
 import { itemActionRoutes } from './workspace-items.ts'
 import { briefingRoutes } from './workspace-briefing.ts'
@@ -168,6 +169,7 @@ export function createInteractionRegistry(): InteractionRegistry {
     createQuestionHandlers(),
     voiceRetryRoutes,
     queueActionRoutes,
+    putBackRoutes,
     runResumeRoutes,
     itemActionRoutes,
     briefingRoutes,

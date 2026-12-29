@@ -1,13 +1,3 @@
-// Provider login: /login (Discord wizard) and `kimaki login` (lock server).
-// Credentials are stored by OpenCode, never by Kimaki.
-//
-//   /login ─▶ provider select ─▶ method select ─▶ API key modal | OAuth link + code/check buttons
-//                                              └▶ activate a saved credential
-//
-// Wizard state lives in the createLoginRoutes closure under a short hash (custom IDs max 100 chars).
-// /transcription-key lives here too: provider logins and audio keys are
-// secrets of the whole bot, so only the server owner or an administrator may use them.
-
 import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import * as errore from 'errore'
@@ -28,15 +18,15 @@ import type { IntegrationInfo } from '@opencode/client'
 
 import { oc, type Bot } from '../bot.ts'
 import { ConfigError, DbError } from '../errors.ts'
-import { button, buttonRow, paginate, SELECT_PAGE_SIZE, selectedPage, selectRow } from '../format-parts.ts'
+import { button, buttonRow, linkButton, paginate, SELECT_PAGE_SIZE, selectedPage, selectRow } from '../format-parts.ts'
 import { tokenProfile, type Profile } from '../login-account.ts'
 import { loginFinished } from '../login-finished.ts'
-import { everywhereButton, EVERYWHERE } from '../sign-ins.ts'
+import { everywhereButton, EVERYWHERE, wrongAnswer } from '../sign-ins.ts'
 import { watchSignIn, whoAnswers } from '../signed-in.ts'
 import { replyError, resolveTarget, type InteractionRoutes } from '../interaction-context.ts'
 import { handleTranscriptionKeyModal, TRANSCRIPTION_KEY_MODAL, transcriptionKeyModal } from '../voice.ts'
 
-type LoginWizard = { userId: string; directory: string; provider: IntegrationInfo | null; expires: number; attempt?: string }
+type LoginWizard = { userId: string; directory: string; provider: IntegrationInfo | null; expires: number; attempt?: string; url?: string; left?: Left; close?: () => Promise<unknown> }
 
 const TTL = 10 * 60_000
 // Fills the first page (SELECT_PAGE_SIZE): common logins, then high-usage model providers.
@@ -71,30 +61,67 @@ function textModal({ customId, title, inputId, label }: { customId: string; titl
   return new ModalBuilder().setCustomId(customId).setTitle(title).addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input))
 }
 
+const PLANS: Record<string, string> = { anthropic: 'Claude', openai: 'ChatGPT', xai: 'Grok' }
+const known = ({ id, name }: { id: string; name: string }) => (PLANS[id] ? `${PLANS[id]} (${name})` : name)
+
+const plan = ({ id, name }: { id: string; name: string }) => PLANS[id] ?? name
+const FIRST_PLANS = ['anthropic', 'openai']
+
+type Kind = 'page' | 'address' | 'code'
+const KINDS: Record<string, Kind> = {
+  'claude-pro-max': 'page',
+  'claude-pro-max-headless': 'address',
+  'chatgpt-token-sharing': 'page',
+  'chatgpt-browser': 'page',
+  'chatgpt-headless': 'code',
+}
+type Left = { methodID: string; paste: boolean }
+
 async function providers(bot: Bot, directory: string) {
   const result = await oc(bot, 'integration.list', (client) => client.integration.list({ location: { directory } }))
   if (result instanceof Error) return result
   const rank = (key: string) => (POPULAR.includes(key) ? POPULAR.indexOf(key) : 100)
   return [...result.data]
     .sort((a, b) => rank(a.id) - rank(b.id) || a.name.localeCompare(b.name))
-    .map((provider) => ({ label: (provider.id === 'xai' ? 'xAI (Grok)' : provider.name).slice(0, 100), value: provider.id }))
+    .map((provider) => ({ label: known(provider).slice(0, 100), value: provider.id }))
 }
 
-function methods(provider: IntegrationInfo) {
-  const options = provider.methods.flatMap((method) => {
-    if (method.type === 'key') return [{ label: method.label ?? 'API key', value: 'key' }]
-    if (method.type === 'oauth') return [{ label: method.label, value: `oauth:${method.id}` }]
-    return []
-  })
+export function methods(provider: Pick<IntegrationInfo, 'id' | 'name' | 'methods' | 'connections'>, left?: Left) {
+  const ways = planWays(provider), name = plan(provider)
+  const own = (left ? otherWays(ways, left) : ways).filter((way) => left || !KINDS[way.id]).map((way) => ({ label: wayLabel(way, { name, left }), value: `oauth:${way.id}` }))
+  const press = !left && ways.some((way) => KINDS[way.id]) ? [{ label: `With my ${name} plan`, value: 'plan' }] : []
   const credentials = provider.connections.flatMap((connection) =>
     connection.type === 'credential' ? [{ label: `Use ${connection.label}`.slice(0, 100), value: `credential:${connection.id}` }] : [],
   )
-  return [...options, ...credentials]
+  const keys = provider.methods.flatMap((method) => (method.type === 'key' ? [{ label: 'With an API key', value: 'key' }] : []))
+  return [...press, ...own, ...credentials, ...keys]
 }
 
-function signInMethod(provider: IntegrationInfo) {
-  const oauth = provider.methods.filter((method) => method.type === 'oauth')
-  return oauth.find((method) => method.id.endsWith('-headless')) ?? oauth[0]
+const onlyKey = (ways: Array<{ value: string }>) => ways.length === 1 && ways[0]!.value === 'key'
+
+function otherWays(ways: Way[], left: Left) {
+  const seen = new Set<Kind | undefined>([KINDS[left.methodID], ...(left.paste ? ['address' as const] : [])])
+  return ways.filter((way) => {
+    const kind = KINDS[way.id]
+    if (way.id === left.methodID || (kind && seen.has(kind))) return false
+    seen.add(kind)
+    return true
+  })
+}
+
+function wayLabel(way: Way, { name, left }: { name: string; left?: Left | undefined }) {
+  const kind = KINDS[way.id]
+  if (kind === 'code') return `With a code to type on ${name}'s page`
+  if (kind === 'address') return 'With the address of the page it ends on'
+  if (kind === 'page') return left && KINDS[left.methodID] === 'code' ? 'Without a code' : 'In a browser on the computer your agent runs on'
+  return way.label
+}
+
+type Way = Extract<IntegrationInfo['methods'][number], { type: 'oauth' }>
+function planWays(provider: Pick<IntegrationInfo, 'methods'>): Way[] {
+  const oauth = provider.methods.filter((method): method is Way => method.type === 'oauth')
+  const last = (method: Way) => (/legacy/i.test(method.label) ? 2 : method.id.endsWith('-headless') ? 1 : 0)
+  return [...oauth].sort((a, b) => last(a) - last(b))
 }
 
 class LoginFinishedError extends ConfigError {
@@ -133,9 +160,9 @@ async function overWith(bot: Bot, input: Parameters<typeof statusText>[1]) {
 }
 
 async function statusText(bot: Bot, { provider, channelId, directory, status }: { provider: IntegrationInfo; channelId: string; directory: string; status: { status: string; message?: string } }) {
-  if (status.status === 'complete') return `Signed in to ${provider.name}. ${await whoAnswers(bot, { channelId, directory, provider })}`
-  if (status.status === 'failed') return status.message ?? 'Login failed'
-  return 'Login expired. Run /login again.'
+  if (status.status === 'complete') return `Signed in to ${known(provider)}. ${await whoAnswers(bot, { channelId, directory, provider })}`
+  if (status.status === 'failed') return [`${plan(provider)} did not accept the sign-in. Begin again with /login.`, ...(status.message ? [`-# ${status.message.replace(/\s+/g, ' ').slice(0, 300)}`] : [])].join('\n')
+  return 'This sign-in has run out. Begin again with /login.'
 }
 
 export async function credential(bot: Bot, input: { id: string; operation: 'activate' | 'remove' | 'label'; label?: string }) {
@@ -348,8 +375,14 @@ export function createLoginRoutes(): InteractionRoutes {
       await replyError(interaction, new ConfigError({ reason: 'Login page no longer exists. Run /login again.' }))
       return null
     }
-    await interaction.editReply({ components: [selectRow({ customId: interaction.customId, placeholder: `Page ${page + 1}`, options: paginate(all, page) })] })
+    const row = selectRow({ customId: interaction.customId, placeholder: `Page ${page + 1}`, options: paginate(all, page) })
+    await interaction.editReply({ components: [...(interaction.customId.startsWith('login_provider:') ? planRow(id, all) : []), row] })
     return null
+  }
+
+  const planRow = (id: string, all: Array<{ value: string }>) => {
+    const plans = FIRST_PLANS.filter((one) => all.some((option) => option.value === one))
+    return plans.length ? [buttonRow(plans.map((one) => button({ customId: `login_plan:${id}:${one}`, label: PLANS[one]! })))] : []
   }
 
   async function loginCommand(bot: Bot, interaction: ChatInputCommandInteraction) {
@@ -360,8 +393,8 @@ export function createLoginRoutes(): InteractionRoutes {
     if (options instanceof Error) return replyError(interaction, options)
     const id = remember({ userId: interaction.user.id, directory: target.directory, provider: null, expires: Date.now() + TTL })
     await interaction.editReply({
-      content: 'Which AI plan do you have? If you have a key instead, choose who it is from. Your login stays on the computer your agent runs on.',
-      components: [selectRow({ customId: `login_provider:${id}`, placeholder: 'Choose your AI', options: paginate(options, 0) })],
+      content: 'Which AI plan do you have? Your login stays on the computer your agent runs on.',
+      components: [...planRow(id, options), selectRow({ customId: `login_provider:${id}`, placeholder: 'Another AI, or a key', options: paginate(options, 0) })],
     })
   }
 
@@ -374,17 +407,52 @@ export function createLoginRoutes(): InteractionRoutes {
       client.integration.get({ integrationID: value, location: { directory: wizard.directory } }),
     )
     if (provider instanceof Error) return replyError(interaction, provider)
-    wizards.set(id, { ...wizard, provider: provider.data })
-    const options = methods(provider.data)
-    if (!options.length) return replyError(interaction, new ConfigError({ reason: `${provider.data.name} has no sign-in here: it takes its key from a variable on that computer.` }))
+    const { left: _left, ...fresh } = wizard
+    return showWays(interaction, { id, wizard: fresh, provider: provider.data })
+  }
+
+  async function showWays(interaction: StringSelectMenuInteraction | ButtonInteraction, { id, wizard, provider }: { id: string; wizard: LoginWizard; provider: IntegrationInfo }) {
+    const { attempt: _attempt, url: _url, close: _close, ...rest } = wizard
+    wizards.set(id, { ...rest, provider })
+    const options = methods(provider, wizard.left)
+    if (!options.length) return replyError(interaction, new ConfigError({ reason: `${known(provider)} has no sign-in here: it takes its key from a variable on that computer.` }))
     await interaction.editReply({
-      content: `How do you want to sign in to ${provider.data.name}?`,
+      content: `How do you want to sign in to ${known(provider)}?`,
       components: [selectRow({ customId: `login_method:${id}`, placeholder: 'Choose a way', options: paginate(options, 0) })],
     })
   }
 
+  async function providerWithPlan(bot: Bot, { integrationID, directory }: { integrationID: string; directory: string }) {
+    for (let poll = 0; ; poll++) {
+      const found = await oc(bot, 'integration.get', (client) => client.integration.get({ integrationID, location: { directory } }))
+      const there = !(found instanceof Error) && planWays(found.data).length > 0
+      if (there || poll >= COMPLETE_POLLS) return found instanceof Error ? found : found.data
+      await sleep(COMPLETE_POLL_MS)
+    }
+  }
+
+  async function planClick(bot: Bot, interaction: ButtonInteraction) {
+    const [, id = '', integrationID = ''] = interaction.customId.split(':')
+    const wizard = lookup({ id, userId: interaction.user.id })
+    if (wizard instanceof Error) return replyError(interaction, wizard)
+    await interaction.deferUpdate()
+    const provider = await providerWithPlan(bot, { integrationID, directory: wizard.directory })
+    if (provider instanceof Error) return replyError(interaction, provider)
+    return startPlan(bot, interaction, { id, wizard, provider })
+  }
+
+  async function waysClick(bot: Bot, interaction: ButtonInteraction) {
+    const found = await attemptOf(interaction)
+    if (!found) return
+    await interaction.deferUpdate()
+    told.add(found.request.attemptID)
+    await oc(bot, 'integration.oauth.cancel', (client) => client.integration.oauth.cancel(found.request))
+    const wizard = wizards.get(found.id)
+    if (wizard) return showWays(interaction, { id: found.id, wizard, provider: found.provider })
+  }
+
   async function methodSelect(bot: Bot, interaction: StringSelectMenuInteraction) {
-    const picked = await selected({ interaction, options: async (wizard) => (wizard.provider ? methods(wizard.provider) : []) })
+    const picked = await selected({ interaction, options: async (wizard) => (wizard.provider ? methods(wizard.provider, wizard.left) : []) })
     if (!picked) return
     const { id, wizard, value } = picked
     const provider = wizard.provider
@@ -396,46 +464,81 @@ export function createLoginRoutes(): InteractionRoutes {
         return replyError(interaction, new ConfigError({ reason: 'Unknown credential' }))
       }
       const result = await credential(bot, { id: credentialId, operation: 'activate' })
-      const method = result instanceof LoginFinishedError && signInMethod(provider)
-      if (method) return startOAuth(bot, interaction, { id, wizard, provider, methodID: method.id })
+      if (result instanceof LoginFinishedError && planWays(provider).length) return startPlan(bot, interaction, { id, wizard, provider })
       if (result instanceof Error) return replyError(interaction, result)
       wizards.delete(id)
-      return interaction.editReply({ content: `${provider.name} now uses this login.`, components: [] })
+      return interaction.editReply({ content: `${known(provider)} now uses this login.`, components: [] })
+    }
+    if (value === 'plan') {
+      await interaction.deferUpdate()
+      return startPlan(bot, interaction, { id, wizard, provider })
     }
     if (value.startsWith('oauth:')) {
       await interaction.deferUpdate()
       return startOAuth(bot, interaction, { id, wizard, provider, methodID: value.slice(6) })
     }
     if (value === 'key') {
-      await interaction.showModal(textModal({ customId: `login_key:${id}`, title: `Sign in to ${provider.name}`.slice(0, 45), inputId: 'key', label: 'API key' }))
+      await interaction.showModal(keyWindow(id, provider))
     }
+  }
+
+  const keyWindow = (id: string, provider: IntegrationInfo) => textModal({ customId: `login_key:${id}`, title: `Sign in to ${known(provider)}`.slice(0, 45), inputId: 'key', label: 'API key' })
+
+  async function ownKeyClick(_bot: Bot, interaction: ButtonInteraction) {
+    const found = await attemptOf(interaction)
+    if (found) return interaction.showModal(keyWindow(found.id, found.provider))
+  }
+
+  const connect = (bot: Bot, { wizard, provider, methodID }: { wizard: LoginWizard; provider: IntegrationInfo; methodID: string }) =>
+    oc(bot, 'integration.oauth.connect', (client) => client.integration.oauth.connect({ integrationID: provider.id, methodID: methodID as Way['id'], location: { directory: wizard.directory } }))
+  type Page = Exclude<Awaited<ReturnType<typeof connect>>, Error>['data']
+  const pastes = (page: Page) => page.mode !== 'code' && 'paste' in page && page.paste === true
+
+  async function startPlan(bot: Bot, interaction: StringSelectMenuInteraction | ButtonInteraction, at: { id: string; wizard: LoginWizard; provider: IntegrationInfo }) {
+    let held: { page: Page; methodID: string } | null = null, failed: Error | null = null
+    const drop = (attemptID: string) => oc(bot, 'integration.oauth.cancel', (client) => client.integration.oauth.cancel({ integrationID: at.provider.id, attemptID, location: { directory: at.wizard.directory } }))
+    for (const way of planWays(at.provider)) {
+      if (held && /legacy/i.test(way.label)) break
+      const made = await connect(bot, { ...at, methodID: way.id })
+      if (made instanceof Error) { failed ??= made; continue }
+      if (held) await drop(held.page.attemptID)
+      held = { page: made.data, methodID: way.id }
+      if (made.data.mode === 'code' || pastes(made.data)) break
+    }
+    if (held) return showPage(bot, interaction, { ...at, ...held })
+    if (failed) return replyError(interaction, failed)
+    return showWays(interaction, at)
   }
 
   async function startOAuth(bot: Bot, interaction: StringSelectMenuInteraction | ButtonInteraction, { id, wizard, provider, methodID }: { id: string; wizard: LoginWizard; provider: IntegrationInfo; methodID: string }) {
     const method = provider.methods.find((candidate) => candidate.type === 'oauth' && candidate.id === methodID)
     if (!method || method.type !== 'oauth') return replyError(interaction, new ConfigError({ reason: 'Unknown login method' }))
-    const result = await oc(bot, 'integration.oauth.connect', (client) =>
-      client.integration.oauth.connect({ integrationID: provider.id, methodID: method.id, location: { directory: wizard.directory } }),
-    )
+    const result = await connect(bot, { wizard, provider, methodID: method.id })
     if (result instanceof Error) return replyError(interaction, result)
-    wizards.set(id, { ...wizard, attempt: result.data.attemptID })
-    const code = result.data.mode === 'code'
-    // Browser-callback methods (Sign in with ChatGPT) also take the redirect URL as code, for a
-    // browser on another device (OpenCode 2.3+).
-    // TODO: read `result.data.paste` directly once @opencode/client is past 2.0.29, whose types lack it.
-    const paste = !code && 'paste' in result.data && result.data.paste === true
-    const pasteHint = '-# If your browser is on another device, its last page does not load. Copy the address of that page and press Paste address.'
+    return showPage(bot, interaction, { id, wizard, provider, page: result.data, methodID: method.id })
+  }
+
+  async function showPage(bot: Bot, interaction: StringSelectMenuInteraction | ButtonInteraction, { id, wizard, provider, page, methodID }: { id: string; wizard: LoginWizard; provider: IntegrationInfo; page: Page; methodID: string }) {
+    const code = page.mode === 'code', paste = pastes(page), left = { methodID, paste }, rest = methods(provider, left)
+    wizards.set(id, { ...wizard, provider, attempt: page.attemptID, url: page.url, left, close: () => interaction.editReply({ content: 'Signed in with an API key instead.', components: [] }) })
+    const open = linkButton({ url: page.url, label: `Open ${plan(provider)}`, ...(bot.hubGateway && { most: Infinity }) })
+    const says = paste
+      ? ['Sign in on the page that opens. This message says when it is done.', '-# The last page does not load? Copy its address and press Paste address.']
+      : [page.instructions]
     void watchSignIn(bot, {
-      request: { integrationID: provider.id, attemptID: result.data.attemptID, location: { directory: wizard.directory } },
-      open: () => !told.has(result.data.attemptID),
+      request: { integrationID: provider.id, attemptID: page.attemptID, location: { directory: wizard.directory } },
+      open: () => !told.has(page.attemptID),
       say: async (status) => interaction.editReply(await overWith(bot, { provider, channelId: interaction.channelId, directory: wizard.directory, status })),
     })
     return interaction.editReply({
-      content: [result.data.url, result.data.instructions, ...(paste ? [pasteHint] : [])].join('\n'),
+      content: [`**Sign in to ${plan(provider)}**`, ...(open ? [] : [`[Open ${plan(provider)}](<${page.url}>)`]), ...says].join('\n'),
       components: [
         buttonRow([
-          button({ customId: `login_${code ? 'code' : 'check'}:${id}`, label: code ? 'Enter code' : 'Check login', style: ButtonStyle.Success }),
-          ...(paste ? [button({ customId: `login_paste:${id}`, label: 'Paste address', style: ButtonStyle.Success })] : []),
+          ...(open ? [open] : []),
+          ...(code ? [button({ customId: `login_code:${id}`, label: 'Enter code', style: ButtonStyle.Success })] : []),
+          ...(paste ? [button({ customId: `login_paste:${id}`, label: 'Paste address' })] : []),
+          ...(!code && !paste ? [button({ customId: `login_check:${id}`, label: 'Check login', style: ButtonStyle.Success })] : []),
+          ...(onlyKey(rest) ? [button({ customId: `login_own_key:${id}`, label: 'Use an API key' })] : rest.length ? [button({ customId: `login_ways:${id}`, label: 'Another way' })] : []),
           button({ customId: `login_cancel:${id}`, label: 'Cancel' }),
         ]),
       ],
@@ -446,18 +549,11 @@ export function createLoginRoutes(): InteractionRoutes {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral })
     const target = await resolveTarget(bot, interaction.channelId)
     if (target instanceof Error) return replyError(interaction, target)
-    const look = () => oc(bot, 'integration.get', (client) => client.integration.get({ integrationID: interaction.customId.split(':')[1] ?? '', location: { directory: target.directory } }))
-    let found = await look()
-    for (let poll = 0; poll < COMPLETE_POLLS && (found instanceof Error || !signInMethod(found.data)); poll++) {
-      await sleep(COMPLETE_POLL_MS)
-      found = await look()
-    }
-    if (found instanceof Error) return replyError(interaction, found)
-    const provider = found.data
-    const method = signInMethod(provider)
-    if (!method) return replyError(interaction, new ConfigError({ reason: 'No sign-in for this provider. Use /login.' }))
+    const provider = await providerWithPlan(bot, { integrationID: interaction.customId.split(':')[1] ?? '', directory: target.directory })
+    if (provider instanceof Error) return replyError(interaction, provider)
+    if (!planWays(provider).length) return replyError(interaction, new ConfigError({ reason: 'No sign-in for this provider. Use /login.' }))
     const wizard = { userId: interaction.user.id, directory: target.directory, provider, expires: Date.now() + TTL }
-    return startOAuth(bot, interaction, { id: remember(wizard), wizard, provider, methodID: method.id })
+    return startPlan(bot, interaction, { id: remember(wizard), wizard, provider })
   }
 
   // The wizard of a modal, or null after an error reply.
@@ -484,7 +580,12 @@ export function createLoginRoutes(): InteractionRoutes {
     const result = await connectKey(bot, { provider: provider.id, key: interaction.fields.getTextInputValue('key'), directory: wizard.directory })
     if (result instanceof Error) return replyError(interaction, result)
     wizards.delete(id)
-    await interaction.editReply({ content: `Connected ${provider.name}. ${await whoAnswers(bot, { channelId: interaction.channelId ?? '', directory: wizard.directory, provider })}` })
+    if (wizard.attempt) {
+      told.add(wizard.attempt)
+      await oc(bot, 'integration.oauth.cancel', (client) => client.integration.oauth.cancel({ integrationID: provider.id, attemptID: wizard.attempt!, location: { directory: wizard.directory } }))
+      await wizard.close?.().catch(() => undefined)
+    }
+    await interaction.editReply({ content: `Connected ${known(provider)}. ${await whoAnswers(bot, { channelId: interaction.channelId ?? '', directory: wizard.directory, provider })}` })
   }
 
   async function codeModal(bot: Bot, interaction: ModalSubmitInteraction) {
@@ -494,6 +595,8 @@ export function createLoginRoutes(): InteractionRoutes {
     const attemptID = wizard.attempt
     if (!attemptID) return replyError(interaction, new ConfigError({ reason: 'No pending login attempt' }))
     const code = interaction.fields.getTextInputValue('code')
+    const wrong = wrongAnswer({ url: wizard.url ?? '', answer: code })
+    if (wrong) return replyError(interaction, new ConfigError({ reason: wrong }))
     const request = { integrationID: provider.id, attemptID, location: { directory: wizard.directory } }
     const result = await finishOAuth(bot, { request, code })
     if (result instanceof Error) return replyError(interaction, result)
@@ -520,7 +623,7 @@ export function createLoginRoutes(): InteractionRoutes {
   async function codeClick(_bot: Bot, interaction: ButtonInteraction) {
     const found = await attemptOf(interaction)
     if (!found) return
-    return interaction.showModal(textModal({ customId: `login_code:${found.id}`, title: 'Enter code', inputId: 'code', label: 'The code that page shows' }))
+    return interaction.showModal(textModal({ customId: `login_code:${found.id}`, title: 'Enter code', inputId: 'code', label: 'The code, or the address of the last page' }))
   }
 
   // The pasted redirect URL goes through the same modal: OpenCode completes it like a code.
@@ -577,7 +680,7 @@ export function createLoginRoutes(): InteractionRoutes {
       },
     },
     selects: { 'login_provider:': providerSelect, 'login_method:': methodSelect },
-    buttons: { 'login_start:': startClick, 'login_code:': codeClick, 'login_paste:': pasteClick, 'login_check:': checkClick, 'login_cancel:': cancelClick, [EVERYWHERE]: async (_bot, interaction) => void (await interaction.deferUpdate()) },
+    buttons: { 'login_start:': startClick, 'login_plan:': planClick, 'login_ways:': waysClick, 'login_own_key:': ownKeyClick, 'login_code:': codeClick, 'login_paste:': pasteClick, 'login_check:': checkClick, 'login_cancel:': cancelClick, [EVERYWHERE]: async (_bot, interaction) => void (await interaction.deferUpdate()) },
     modals: {
       'login_key:': keyModal,
       'login_code:': codeModal,

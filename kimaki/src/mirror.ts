@@ -18,6 +18,7 @@ import { channelForDirectory } from './sessions.ts'
 import { copyForHub, rememberHubThread } from './discord-copy.ts'
 import { isBusy, type ThreadEvent } from './thread-reducer.ts'
 import { readPeerDb } from './peer-db.ts'
+import { routineTitle } from './routine-title.ts'
 import { onPlansChanged } from './plans-changed.ts'
 
 const logger = createLogger('MIRROR')
@@ -274,11 +275,11 @@ export async function syncPeerChannels(bot: Bot): Promise<void> {
   logger.log(`project channels from the other chat: ${added} added, in ${joined.size} hub guild(s)`)
 }
 
-export type MirroredRoutine = { id: string; prompt: string; schedule: string; channel_id: string | null; thread_id: string | null; agent: string | null; model: string | null; next_run: string; status: string }
+export type MirroredRoutine = { id: string; prompt: string; schedule: string; channel_id: string | null; thread_id: string | null; agent: string | null; model: string | null; next_run: string; status: string; title?: string }
 
 async function routinesIn(dir: string): Promise<MirroredRoutine[] | Error> {
   const routines: MirroredRoutine[] = []
-  const read = await readPeerDb(dir, "SELECT id, status, schedule_kind, run_at, cron_expr, timezone, next_run_at, prompt_preview, payload_json, channel_id, thread_id FROM scheduled_tasks WHERE status IN ('planned', 'running') ORDER BY next_run_at")
+  const read = await readPeerDb(dir, "SELECT id, status, schedule_kind, run_at, cron_expr, timezone, next_run_at, prompt_preview, payload_json, channel_id, thread_id, project_directory FROM scheduled_tasks WHERE status IN ('planned', 'running') ORDER BY next_run_at")
   if (read instanceof Error) return read
   for (const row of read ?? []) {
     const payload = (() => {
@@ -289,6 +290,7 @@ async function routinesIn(dir: string): Promise<MirroredRoutine[] | Error> {
       }
     })()
     const model = payload['model']
+    const title = await routineTitle({ name: payload['name'], prompt: String(payload['prompt'] ?? row['prompt_preview']), directory: row['project_directory'] ? String(row['project_directory']) : null })
     const schedule = row['schedule_kind'] === 'cron' ? `${String(row['cron_expr'])}${row['timezone'] ? ` (${String(row['timezone'])})` : ''}` : `at ${String(row['run_at'])}`
     routines.push({
       id: String(row['id']),
@@ -300,6 +302,7 @@ async function routinesIn(dir: string): Promise<MirroredRoutine[] | Error> {
       model: typeof model === 'string' ? model : model && typeof model === 'object' && 'id' in model ? `${String((model as Record<string, unknown>)['providerID'])}/${String((model as Record<string, unknown>)['id'])}` : null,
       next_run: String(row['next_run_at']),
       status: String(row['status']),
+      ...(title && { title }),
     })
   }
   return routines

@@ -4,6 +4,7 @@ const PREFIX = 'queue-line:'
 export const QUEUE_KEY = 'queue:'
 export const ASK_KEY = 'agent:'
 export const isKept = (key: string) => key.startsWith(QUEUE_KEY) || key.startsWith(ASK_KEY)
+export const REMOVED = 'Removed from queue'
 export const MERGED = 'Merged into one queued message'
 export const readAt = (ms: number) => `Read <t:${Math.floor(ms / 1000)}:t>`
 export const wasRead = (status: string) => /^Read <t:\d+:t>$/.test(status)

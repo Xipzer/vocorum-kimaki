@@ -46,7 +46,7 @@ import * as errore from 'errore'
 import { fetchConversation, isCoordinatorChannel, oc, projectOf, workingDirectory, type Bot, type PromptFile } from './bot.ts'
 import { asSubtext, button, buttonRow, formatError, NOTIFY_MESSAGE_FLAGS, SILENT_MESSAGE_FLAGS } from './format-parts.ts'
 import { resolveTarget, type InteractionRoutes } from './interaction-context.ts'
-import { ConfigError } from './errors.ts'
+import { ConfigError, OpenCodeMissingError, OpenCodeV1Error, OpenCodeVersionError } from './errors.ts'
 import { createLogger } from './logger.ts'
 import { parseInput, sendInput } from './lock-routes.ts'
 import { dispatch, send } from './prompt.ts'
@@ -63,7 +63,7 @@ import { spelledByHub } from './voice-names.ts'
 import { attachmentName, type VoiceNote } from './voice-note.ts'
 import { createDeliveries, readStart, withDelivery, type Capture, type Obligation, type Start } from './delivery.ts'
 import { pickedModel } from './commands/preference-commands.ts'
-import { noteOrigin } from './old-files.ts'
+import { addressHere, noteOrigin } from './old-files.ts'
 import { obligationReceipt, type Receipt } from './obligation.ts'
 import { forgetTaken, takeRelay, takenBefore } from './remote-wait.ts'
 import { isPost, routePostReply } from './post-relay.ts'
@@ -126,7 +126,7 @@ export async function saveAttachments({
 }: {
   dataDir: string
   messageId: string
-  hub: boolean
+  hub: string | null | undefined
   attachments: readonly Attachment[]
 }): Promise<AttachmentError | PromptFile[]> {
   if (attachments.length === 0) return []
@@ -145,9 +145,9 @@ export async function saveAttachments({
 
 const LARGE_BYTES = 20 * 1024 * 1024
 
-async function saveAttachment({ attachment, messageId, hub, file }: { attachment: Attachment; messageId: string; hub: boolean; file: string }): Promise<AttachmentError | PromptFile> {
+async function saveAttachment({ attachment, messageId, hub, file }: { attachment: Attachment; messageId: string; hub: string | null | undefined; file: string }): Promise<AttachmentError | PromptFile> {
   const source = { id: attachment.id, ...(attachment.contentType && { contentType: attachment.contentType }) }
-  const [bytes, small] = await Promise.all([downloadWithRetry(attachment.url), hub && isPicture(attachment) ? smallPicture(attachment.url) : null])
+  const [bytes, small] = await Promise.all([fromHere(attachment.url, hub), hub && isPicture(attachment) ? smallPicture(addressHere(attachment.url, hub)) : null])
   if (bytes instanceof Error) {
     logger.warn(`attachment ${attachment.name} of message ${messageId} not downloaded`, bytes)
     return { uri: '', name: attachment.name, source, missing: true }
@@ -198,6 +198,13 @@ export async function downloadWithRetry(url: string, { delays = [2_000, 5_000, 1
   return result
 }
 
+async function fromHere(url: string, hub: string | null | undefined) {
+  const here = addressHere(url, hub), result = await downloadWithRetry(here)
+  if (here === url || !(result instanceof Error) || !/\(HTTP 4\d\d\)/.test(result.message)) return result
+  const there = await downloadWithRetry(url)
+  return there instanceof Error ? result : there
+}
+
 async function download(url: string): Promise<AttachmentError | Buffer> {
   const file = URL.canParse(url) ? new URL(url).host : 'attachment'
   const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) }).catch((e) => new AttachmentError({ file, cause: e }))
@@ -225,13 +232,13 @@ async function voiceRoute(
   { message, attachment, projectDirectory, sessionId, onRetry }: { message: Message; attachment: Attachment; projectDirectory: string; sessionId: string | undefined; onRetry: (text: string) => void },
 ): Promise<Error | { route: Route; voiceNote: VoiceNote; heard: string }> {
   const begun = Date.now()
-  let audio = await downloadWithRetry(attachment.url)
+  let audio = await fromHere(attachment.url, bot.hubGateway)
   const fetched = Date.now() - begun
   if (audio instanceof Error) return /\(HTTP 4(04|10)\)/.test(audio.message) ? new VoiceNoteIncompleteError({ state: 'incomplete', cause: audio }) : audio
   const whole = (bytes: Buffer) => bytes.length > 0 && !(attachment.size > 0 && bytes.length < attachment.size)
   if (!whole(audio)) {
     logger.warn(`voice message ${message.id}: ${audio.length} of ${attachment.size} bytes arrived, downloading again`)
-    const again = await downloadWithRetry(attachment.url)
+    const again = await fromHere(attachment.url, bot.hubGateway)
     if (!(again instanceof Error)) audio = again
     if (!whole(audio)) return new VoiceNoteIncompleteError({ state: audio.length === 0 ? 'empty' : 'incomplete' })
   }
@@ -374,7 +381,7 @@ async function handleRemoteEnvelope(bot: Bot, { message, channelId, threadId, cu
   const cut = cutOff ? new ConfigError({ reason: 'Kimaki stopped here while it was starting this, so it may have begun. Look there before you send it again.' }) : null
   const input = cut ?? (prompt instanceof Error ? prompt : parseInput(sendInput, { ...value.options, ...target, prompt }))
   const attachments = [...message.attachments.values()].filter((attachment) => attachment !== promptAttachment)
-  const saved = await saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId: message.id, attachments })
+  const saved = await saveAttachments({ dataDir: bot.dataDir, hub: bot.hubGateway, messageId: message.id, attachments })
   const lost = saved instanceof Error ? null : saved.find((file) => file.missing)
   const files = lost ? new AttachmentError({ file: lost.name }) : saved
   const result = input instanceof Error ? input : files instanceof Error ? files : await send(bot, { ...input, files }, { localOnly: true, shownIn: message.id })
@@ -471,6 +478,7 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
   if (bot.mentions) for (const user of message.mentions.users.values()) bot.mentions.remember(user.id,user.username)
   const reportError = async (error: Error) => {
     logger.error(`message ${message.id} failed`, error)
+    if (captured.obligation && bot.features.ingress.closing()) return
     if (conversation) bot.features.queues.undelivered(conversation, message.id, error.message)
     receipt(sessionId ?? null,'Could not submit the message to the agent.')
     await message.reply({ content: formatError(error.message), flags: NOTIFY_MESSAGE_FLAGS }).catch(() => undefined)
@@ -481,12 +489,13 @@ async function handleMessage(bot: Bot, { message, statusMessage = null, captured
   const status = voice ? voiceStatus(message, statusMessage) : null
   // Until the voice message has a route, every failure can be retried.
   const routeError = async (error: Error) => {
+    if (captured.obligation && bot.features.ingress.closing()) return logger.error(`message ${message.id} failed`, error)
     if (status) { await status.failed(error); receipt(sessionId ?? null,'Voice message could not be delivered.') }
     else await reportError(error)
   }
   const target = repliedTo(bot, message)
   const [files, spoken] = await Promise.all([
-    saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId: message.id, attachments: attachments.filter((attachment) => attachment !== voice) }),
+    saveAttachments({ dataDir: bot.dataDir, hub: bot.hubGateway, messageId: message.id, attachments: attachments.filter((attachment) => attachment !== voice) }),
     voice && status ? voiceRoute(bot, { message, attachment: voice, projectDirectory: project.directory, sessionId, onRetry: (text) => void status.retrying(text) }) : null,
   ])
   if (files instanceof Error) return routeError(files)
@@ -604,7 +613,7 @@ export async function filesAgain(bot: Bot, { threadId, messageId }: { threadId: 
   for (const place of places) {
     const message = 'messages' in place ? await place.messages.fetch(messageId).catch(() => null) : null
     if (!message) continue
-    const saved = await saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId, attachments: [...message.attachments.values()] })
+    const saved = await saveAttachments({ dataDir: bot.dataDir, hub: bot.hubGateway, messageId, attachments: [...message.attachments.values()] })
     return saved instanceof Error ? saved : saved.flatMap((file) => (file.missing ? [] : [fileURLToPath(file.uri)]))
   }
   return new ConfigError({ reason: `Message ${messageId} is neither in this thread nor where it began` })
@@ -613,10 +622,12 @@ export async function filesAgain(bot: Bot, { threadId, messageId }: { threadId: 
 export function createIngress() {
   const deliveries = createDeliveries()
   const chains = new Map<string, Promise<void>>()
+  let closing = false
 
   function serialize({ bot, channelId, task, message, failed }: { bot: Bot; channelId: string; task: () => Promise<void>; message?: Message; failed?:()=>void }) {
     const tell = (text: string) => {
       failed?.()
+      if (closing && failed) return
       if (!message || message.author.bot) return
       if (message.channel.isThread() || isCoordinatorChannel(bot, message.channelId)) bot.features.queues.undelivered(message.channelId, message.id, text)
       return message.reply({ content: formatError(text), flags: NOTIFY_MESSAGE_FLAGS }).then(() => undefined, () => undefined)
@@ -628,6 +639,7 @@ export function createIngress() {
       const ready = await bot.opencode.ready
       if (ready instanceof Error) {
         logger.warn(`ingress skipped, OpenCode not ready`, ready)
+        closing ||= !(ready instanceof OpenCodeVersionError || ready instanceof OpenCodeV1Error || ready instanceof OpenCodeMissingError)
         return tell('OpenCode is not available, so this message was not delivered. Send it again in a minute.')
       }
       await task().catch((error: Error) => {
@@ -721,7 +733,7 @@ export function createIngress() {
           before: old.content,
           voice: full.attachments.find((attachment) => isVoiceAttachment(attachmentLike(attachment))),
           waited: [old.content, full.content].some((content) => content && parseTextMessage({ content })?.kind === 'queue') || deliveries.of(full.id) === 'queue',
-          save: (attachments) => saveAttachments({ dataDir: bot.dataDir, hub: Boolean(bot.hubGateway), messageId: full.id, attachments }),
+          save: (attachments) => saveAttachments({ dataDir: bot.dataDir, hub: bot.hubGateway, messageId: full.id, attachments }),
         })
       } })
     })
@@ -736,6 +748,6 @@ export function createIngress() {
     serialize({ bot, channelId: message.channelId, task: () => handleMessage(bot, { message,captured }), message })
   }
 
-  return { register, retry, holdThread, redeliver, spoken: (messageId: string) => deliveries.capture(messageId).spoken,
+  return { register, retry, holdThread, close: () => { closing = true }, closing: () => closing, redeliver, spoken: (messageId: string) => deliveries.capture(messageId).spoken,
     replied: (messageId: string) => deliveries.capture(messageId).replied, repliesTo: (messageId: string, replied: Replied) => deliveries.add(messageId, { replied }) }
 }

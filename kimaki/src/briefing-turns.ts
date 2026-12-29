@@ -17,6 +17,7 @@ const TELL_AFTER_MS = 5 * 60_000
 
 type Turn = { sessionId: string; threadId: string; item: string; v: number; briefing: string; prompt: string; user?: string; username?: string
   answers: string; first?: Try
+  since?: number
   told?: true
 }
 
@@ -43,7 +44,7 @@ function schedule(bot: Bot, id: string, turn: Turn, at: number, { again }: { aga
   }
   const attempt = async () => {
     if (tried) {
-      const there = await arrived(bot, { sessionId: turn.sessionId, messageId: id })
+      const there = await arrived(bot, { sessionId: turn.sessionId, messageId: id, since: turn.since ?? at })
       if (there instanceof Error) return there
       if (there !== null) return settle(there)
     }
@@ -55,7 +56,7 @@ function schedule(bot: Bot, id: string, turn: Turn, at: number, { again }: { aga
     ).catch((error: Error) => error)
     if (sent instanceof Error) return sent
     if (!turn.first) return true
-    const there = await arrived(bot, { sessionId: turn.sessionId, messageId: id })
+    const there = await arrived(bot, { sessionId: turn.sessionId, messageId: id, since: turn.since ?? at })
     return there instanceof Error ? there : settle(there ?? turn.prompt)
   }
   hubSender(bot).submit(`briefing-turn:${id}`, { send: async () => {
@@ -96,8 +97,8 @@ export async function givePageAnswers(bot: Bot, turn: Turn, acknowledge: () => P
   try {
     before = lastTry(bot, turn)
     id = before?.messageId ?? crypto.randomUUID()
-    if (before) turn = { ...turn, first: before }
-    saveTry(bot, turn, { messageId: id, answers: turn.answers, prompt: turn.prompt, ...(before && { first: before }) })
+    if (before) turn = { ...turn, first: before, since: before.at ?? 0 }
+    saveTry(bot, turn, { messageId: id, at: turn.since ?? at, answers: turn.answers, prompt: turn.prompt, ...(before && { first: before }) })
     turns(bot).prepare('INSERT OR REPLACE INTO briefing_turns VALUES(?,?,?)').run(id, JSON.stringify(turn), at)
   } catch (error) {
     freeReceipt(bot, choice)

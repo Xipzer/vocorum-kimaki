@@ -8,7 +8,7 @@ import { asSubtext, textOnly } from './format-parts.ts'
 import { filesNamed, record, storedParts } from './merged-prompt.ts'
 import { saidHere, typedHere } from './run-origin.ts'
 import { stripTurnContext } from './system-prompt.ts'
-import { MERGED, QUEUE_KEY, wasRead } from './queue-lines.ts'
+import { MERGED, QUEUE_KEY, REMOVED, wasRead } from './queue-lines.ts'
 import { markdownPayloads, type DiscordPayload } from './markdown/components.ts'
 import { BLANK_QUOTE_LINE, DISCORD_TEXT_LIMIT } from './markdown/render-markdown.ts'
 import type { Emit, ThreadView } from './thread-reducer.ts'
@@ -74,6 +74,9 @@ function ackKey(inboxID: string): string {
 export function discordMessageId(messageId: string): string | null {
   return /^\d+$/.test(messageId) ? messageId : null
 }
+
+const HOUR_MS = 60 * 60_000
+export const sentSince = (messageId: string): number | null => (/^\d{17,20}$/.test(messageId) ? Number(BigInt(messageId) >> 22n) + 1_420_070_400_000 - HOUR_MS : null)
 
 export function originOf(metadata: unknown): Pick<PendingInput, 'sent' | 'question' | 'fromSession' | 'source'> {
   const sender = record(record(metadata)['sender'])
@@ -205,7 +208,7 @@ function cut(text: string, limit: number): string {
 const CLEARED_PREVIEW_CHARS = 120
 
 export function formatCleared({ status, texts, unseen = 0 }: { status: string; texts: readonly string[]; unseen?: number }): string {
-  const previews = texts.map((text) => asSubtext(`» ${cut(text.replace(/\s+/g, ' ').trim(), CLEARED_PREVIEW_CHARS) || '(no text)'}`))
+  const previews = texts.map((text) => asSubtext(`» ${cut(text.replace(/\s+/g, ' ').trim(), CLEARED_PREVIEW_CHARS) || 'a message without words'}`))
   if (unseen > 0) previews.unshift(asSubtext(`${unseen} from Vocorum, not shown here`))
   return cut([asSubtext(status), ...previews].join('\n'), DISCORD_TEXT_LIMIT)
 }
@@ -301,7 +304,7 @@ export function deliverQueued(slice: Slice & { inboxID: string }) {
 
 export function cancelQueued(slice: Slice & { inboxID: string }) {
   const item = takeQueued(slice, slice.inboxID)
-  if (item) closeAck(slice, item, item.replaced ?? 'Removed from queue')
+  if (item) closeAck(slice, item, item.replaced ?? REMOVED)
 }
 
 export function replacingQueued({ draft }: Slice, { inboxIDs, status }: { inboxIDs: readonly string[]; status: string }) {

@@ -21,10 +21,18 @@ type Prompt = { id: string; time: { created: number }; payload: Source['payload'
 
 export const record = (value: unknown): Record<string, unknown> => (value && typeof value === 'object' ? (value as Record<string, unknown>) : {})
 
+export const firstId = (id: string) => id.replace(/_f\d+$/, '')
+
 export function storedParts(metadata: unknown): StoredPart[] | null {
   const { merged, corrects } = record(metadata)
   const parts = Array.isArray(merged) ? merged : corrects ? [corrects] : []
   return parts.length > 0 && parts.every((part) => typeof record(part)['end'] === 'number') ? (parts as StoredPart[]) : null
+}
+
+export function wordsSent(prompt: { id: string; text: string; metadata?: unknown }, id: string): string | null {
+  if (firstId(prompt.id) === firstId(id)) return prompt.text
+  const part = storedParts(prompt.metadata)?.find((one) => firstId(one.id) === firstId(id))
+  return part ? prompt.text.slice(part.start, part.end) : null
 }
 
 export function promptParts(item: Prompt): PromptPart[] {
@@ -59,7 +67,7 @@ export function promptParts(item: Prompt): PromptPart[] {
   }]
 }
 
-function personOf({ payload: { metadata } }: Source): unknown {
+export function personOf({ payload: { metadata } }: Source): unknown {
   const sender = record(metadata)['sender']
   return sender && record(sender)['clicked'] !== true ? null : (record(record(metadata)['discord'])['userId'] ?? null)
 }

@@ -27,6 +27,7 @@ import { firstTitles, putThreadMeta, sendFirstTitles } from './hub-threads.ts'
 import { hubRoles, listAgents, saveRole } from './agents-directory.ts'
 import { callBot, RESTART_EXIT_CODE } from './lock-server.ts'
 import { promptParts } from './merged-prompt.ts'
+import { putBack, tellCleared, type Cleared } from './put-back.ts'
 import { abort, cancelQueuedPrompt, clearQueue, handOver, interrupt, send, shell, upload } from './prompt.ts'
 import { createTask, deleteTask, editTask, runTaskNow } from './scheduler.ts'
 import * as schema from './schema.ts'
@@ -293,6 +294,14 @@ const sessionInput = <T extends z.ZodRawShape>(shape: T) => z.object({ ...sessio
 const sessionText = sessionInput({ text: text('text') })
 
 const UPLOAD_PATIENCE_MS = Number(process.env['KIMAKI_UPLOAD_PATIENCE_MS']) || 20_000
+
+async function cleared(bot: Bot, threadId: string, stopped: boolean, result: Error | Cleared) {
+  if (result instanceof Error) return result
+  const told = await tellCleared(bot, { threadId, stopped, result })
+  if (told instanceof Error) createLogger('QUEUE').warn(`what was cleared in ${threadId} is not said there`, told)
+  const { back, ...rest } = result
+  return { ...rest, ...(back && { putBack: `kimaki session queue back ${back}` }) }
+}
 
 const cliAuthor = (bot: Bot) => ({ id: bot.discord.user!.id, username: 'CLI' })
 
@@ -1199,7 +1208,7 @@ export const lockRoutes = {
         if (interrupted instanceof Error) return interrupted
         return { cleared: [] }
       }
-      return abort(bot, { threadId: target.threadId })
+      return cleared(bot, target.threadId, true, await abort(bot, { threadId: target.threadId }))
     },
   }),
   'session.compact': route({
@@ -1309,7 +1318,15 @@ export const lockRoutes = {
     run: async (bot, input) => {
       const target = localSession(bot, input)
       if (target instanceof Error) return target
-      return clearQueue(bot, { threadId: target.threadId })
+      return cleared(bot, target.threadId, false, await clearQueue(bot, { threadId: target.threadId }))
+    },
+  }),
+  'queue.back': route({
+    input: z.object({ id: text('id') }),
+    run: async (bot, input) => {
+      const sent = await putBack(bot, input.id)
+      if (sent instanceof Error) return sent
+      return sent > 0 ? { sent } : new ConfigError({ reason: 'Nothing is kept under this id: it was sent again already, or a day has passed' })
     },
   }),
 }

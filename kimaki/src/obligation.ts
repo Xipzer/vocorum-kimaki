@@ -2,6 +2,9 @@ import type { Bot } from './bot.ts'
 import type { Obligation } from './delivery.ts'
 import { journal } from './delivery-store.ts'
 import { hubJson, hubSender } from './hub-sender.ts'
+import { createLogger } from './logger.ts'
+
+const logger = createLogger('INGRESS')
 
 export type Receipt = (sessionId:string|null, reason?:string)=>void
 
@@ -30,6 +33,7 @@ export function obligationReceipt(bot: Bot, obligation: Obligation | undefined, 
     return null
   }
   const finish:Receipt = (sessionId,reason)=>{
+    if (reason && bot.features.ingress.closing()) return logger.log(`message ${messageId} is left for the next start: ${reason}`)
     const body={messageId,threadId,sessionId,revision,outcome:reason?'undelivered':'accepted',...(reason && {reason})}
     db.exec('BEGIN IMMEDIATE')
     try {

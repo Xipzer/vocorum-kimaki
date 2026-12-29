@@ -1,6 +1,4 @@
 import fs from 'node:fs'
-import { createRequire } from 'node:module'
-import path from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { Events } from 'discord.js'
 
@@ -13,7 +11,7 @@ import { maskSecrets } from './secret-mask.ts'
 import { nameOfCommand } from './shell-name.ts'
 import { jobOf, lastEnd } from './shell-time.ts'
 import type { ThreadView } from './thread-reducer.ts'
-import { STEP_FILE } from './workspace-steps.ts'
+import { readWorkspaceSteps, type StepRow } from './workspace-steps.ts'
 
 export const BACKGROUND_FEATURE = 'thread-background'
 const logger = createLogger('BACKGROUND')
@@ -60,22 +58,6 @@ async function readTail(file: string): Promise<{ text: string; at: number } | nu
   }
 }
 
-type StepRow = { tool: string | null; label: string | null; at: number }
-function readSteps(bot: Bot) {
-  const file = path.join(bot.dataDir, STEP_FILE)
-  if (!fs.existsSync(file)) return { nameOf: () => null, lastOf: (): StepRow[] => [], close: () => undefined }
-  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
-  const db = new DatabaseSync(file, { readOnly: true })
-  return {
-    nameOf: (thread: string, call: unknown) => typeof call !== 'string' ? null
-      : (db.prepare(`SELECT label FROM steps WHERE thread = ? AND kind = 'tool' AND label IS NOT NULL AND substr(part, -length(?)) = ? ORDER BY id DESC LIMIT 1`)
-        .get(thread, `/${call}`, `/${call}`) as { label: string } | undefined)?.label ?? null,
-    lastOf: (thread: string, source: string) => db.prepare(`SELECT tool, label, at FROM steps WHERE thread = ? AND source = ? AND kind = 'tool' AND at IS NOT NULL ORDER BY at DESC, id DESC LIMIT ?`)
-      .all(thread, source, STEPS_SHOWN) as StepRow[],
-    close: () => db.close(),
-  }
-}
-
 async function runningShells(bot: Bot, ids: ReadonlySet<string>) {
   if (!ids.size) return []
   const locations = await oc(bot, 'debug.location.list', (client) => client.debug.location.list())
@@ -102,7 +84,7 @@ async function told(bot: Bot, { thread, now, open, stop }: Ask): Promise<{ items
     if (result instanceof Error) throw result
     return { items: [], stopped: result !== null }
   }
-  const steps = readSteps(bot)
+  const steps = readWorkspaceSteps(bot.dataDir)
   try {
     let opened: Opened | undefined
     const items = await Promise.all([
@@ -112,12 +94,12 @@ async function told(bot: Bot, { thread, now, open, stop }: Ask): Promise<{ items
         if (open === shell.id) opened = { id: shell.id, command: command.slice(0, COMMAND_CHARS), text: tail?.text.slice(-OPENED_CHARS) ?? '' }
         const line = oneLine(tail?.text.split('\n').findLast((one) => /[\p{L}\p{N}]/u.test(one)) ?? '', LINE_CHARS)
         const job = jobOf(shell.command), endsAt = view.shellTimes?.[shell.id]?.at
-        const name = view.shells[shell.id] || steps.nameOf(thread, shell.metadata['callID'])
+        const name = view.shells[shell.id] || steps.nameOf(thread, shell)
         return { id: shell.id, kind: 'shell', title: oneLine(safe(name || nameOfCommand(command)), TITLE_CHARS), startedAt: shell.time.started - ahead, ...(line && { line }), ...(tail && { lineAt: tail.at - ahead }), ...(endsAt && { endsAt: endsAt - ahead }), ...(job && { job }) }
       }),
       ...tasks.map(async ([id, child]): Promise<Item> => {
         const session = await oc(bot, 'session.get', (client) => client.session.get({ sessionID: id }))
-        const rows = steps.lastOf(thread, id)
+        const rows = steps.lastOf(thread, id, STEPS_SHOWN)
         const said = ({ tool, label }: StepRow) => oneLine(safe(label ?? tool ?? ''), LINE_CHARS)
         if (open === id) opened = { id, text: rows.map(said).reverse().join('\n') }
         return { id, kind: 'task', title: oneLine(safe(child.description || child.agent), TITLE_CHARS), startedAt: (session instanceof Error ? Date.now() : session.time.created) - ahead, ...(rows[0] && { line: said(rows[0]), lineAt: rows[0].at - ahead }) }

@@ -79,6 +79,8 @@ export function contextOf(tokens: { input: number; output: number; reasoning: nu
   return tokens ? tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write : null
 }
 
+const READ_AT_ONCE = 6
+
 export async function listAgents(bot: Bot, { all = false }: { all?: boolean } = {}): Promise<Error | AgentRow[]> {
   const bound = await bot.db.query.thread_sessions.findMany({ columns: { thread_id: true, session_id: true } }).catch((cause) => new DbError({ operation: 'read threads', cause }))
   if (bound instanceof Error) return bound
@@ -95,7 +97,7 @@ export async function listAgents(bot: Bot, { all = false }: { all?: boolean } = 
   const machine = os.hostname()
   const hub = bot.hubGateway !== null
 
-  const rows = await Promise.all(bound.map(async ({ thread_id: thread, session_id: session }): Promise<AgentRow | null> => {
+  const rowOf = async ({ thread_id: thread, session_id: session }: (typeof bound)[number]): Promise<AgentRow | null> => {
     if (roots[thread] !== session) return null
     const channel = bot.discord.channels.cache.get(thread)
     const archived = channel?.isThread() ? channel.archived === true : true
@@ -121,6 +123,10 @@ export async function listAgents(bot: Bot, { all = false }: { all?: boolean } = 
       lastActive: new Date(status === 'busy' ? Date.now() : (info.time.idle ?? info.time.updated)).toISOString(),
       url: !hub && channel && 'guildId' in channel && channel.guildId ? `https://discord.com/channels/${channel.guildId}/${thread}` : null,
     }
+  }
+  const rows: AgentRow[] = [], left = bound.values()
+  await Promise.all(Array.from({ length: READ_AT_ONCE }, async () => {
+    for (const one of left) { const row = await rowOf(one); if (row) rows.push(row) }
   }))
-  return rows.filter((row): row is AgentRow => row !== null).sort((a, b) => b.lastActive.localeCompare(a.lastActive))
+  return rows.sort((a, b) => b.lastActive.localeCompare(a.lastActive))
 }

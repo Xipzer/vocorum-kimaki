@@ -5,18 +5,18 @@ import { OpenCodeError } from './errors.ts'
 import { allMessages } from './session-events.ts'
 import { hubSender } from './hub-sender.ts'
 import { freeQueueLocks, withQueueLock } from './queue-lock.ts'
-import { handedOver, mergedPrompt, withoutAgents } from './merged-prompt.ts'
+import { firstId, handedOver, mergedPrompt, withoutAgents, wordsSent } from './merged-prompt.ts'
 
 export type Submission = Parameters<OpenCodeClient['session']['prompt']>[0] & { id: string }
 export type Source = Extract<Awaited<ReturnType<OpenCodeClient['session']['inbox']['list']>>[number], { type: 'user' }>
 type Merge = { id?: string; sources: Source[]; only?: 'agents' | 'others'; stands?: boolean }
-type Changes = { replacements: { old: string; next?: Submission; late?: Submission }[]; merge?: Merge[] }
-type Plan = Changes & { sessionID: string; posting?: Submission[] }
+type Changes = { replacements: { old: string; next?: Submission; late?: Submission }[]; merge?: Merge[]; row?: string }
+type Plan = Omit<Changes, 'row'> & { sessionID: string; posting?: Submission[] }
 
 export function resubmission(item: Source): Submission {
   const { text, files = [], skills = [], metadata } = item.payload
   return {
-    sessionID: item.sessionID, id: `${item.id.replace(/_f\d+$/, '')}_f${Date.now()}`, text, delivery: item.delivery,
+    sessionID: item.sessionID, id: `${firstId(item.id)}_f${Date.now()}`, text, delivery: item.delivery,
     files: files.map((f) => ({ uri: f.source.type === 'uri' ? f.source.uri : `data:${f.mime};base64,${f.data}`, ...(f.name && { name: f.name }) })),
     ...(skills.length > 0 && { skills: skills.map((skill) => ({ id: skill.id })) }), ...(metadata && { metadata }),
   } as Submission
@@ -43,6 +43,34 @@ async function present(bot: Bot, sessionID: string, ids: string[]) {
     for (const message of history) seen.add(message.id)
   }
   return seen
+}
+
+export type Sent = { id: string; text: string; waits: boolean }
+const PAGE_PROMPTS = 20
+
+export async function findSent(bot: Bot, sessionID: string, ids: readonly string[], since: number): Promise<Map<string, Sent> | Error> {
+  const found = new Map<string, Sent>()
+  const look = (prompt: { id: string; text: string; metadata?: unknown }, waits: boolean) => {
+    for (const id of ids) {
+      const text = found.has(id) ? null : wordsSent(prompt, id)
+      if (text !== null) found.set(id, { id: prompt.id, text, waits })
+    }
+  }
+  const inbox = await queueTurn(bot, sessionID, async () => {
+    const settled = await settle(bot, sessionID)
+    return settled instanceof Error ? settled : oc(bot, 'session.inbox.list', c => c.session.inbox.list({sessionID}))
+  })
+  if (inbox instanceof Error) return inbox
+  for (const item of inbox) look({ id: item.id, ...(item.type === 'user' ? item.payload : { text: '' }) }, true)
+  let cursor: string | undefined
+  while (found.size < new Set(ids).size) {
+    const page = await oc(bot, 'message.list', c => c.message.list({ sessionID, type: 'user', limit: PAGE_PROMPTS, ...(cursor ? { cursor } : { order: 'desc' as const }) }))
+    if (page instanceof Error) return page
+    for (const message of page.data) if (message.type === 'user') look(message, false)
+    cursor = page.cursor.next ?? undefined
+    if (!cursor || page.data.some((message) => message.time.created < since)) break
+  }
+  return found
 }
 
 async function apply(bot: Bot, plan: Plan, recovering: boolean) {
@@ -84,10 +112,19 @@ async function apply(bot: Bot, plan: Plan, recovering: boolean) {
   return taken
 }
 
-async function settle(bot: Bot, sessionID: string, plan?: Plan) {
+function begin(db: ReturnType<typeof journal>, plan: Plan, row?: string) {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    db.prepare('INSERT INTO plans VALUES(?,?)').run(plan.sessionID, JSON.stringify(plan))
+    if (row) db.prepare('DELETE FROM actions WHERE id=?').run(row)
+    db.exec('COMMIT')
+  } catch (cause) { if (db.isTransaction) db.exec('ROLLBACK'); throw cause }
+}
+
+async function settle(bot: Bot, sessionID: string, plan?: Plan, from?: string) {
   try {
     const db = journal(bot)
-    if (plan) db.prepare('INSERT INTO plans VALUES(?,?)').run(sessionID, JSON.stringify(plan))
+    if (plan) begin(db, plan, from)
     const row = db.prepare('SELECT plan FROM plans WHERE session=?').get(sessionID)
     return row ? await apply(bot, plan ?? JSON.parse(String(row.plan)), !plan) : []
   } catch (cause) { return new OpenCodeError({operation:'recover queue replacement', cause}) }
@@ -109,7 +146,9 @@ export async function changeQueue<E extends Error = never>(bot: Bot, sessionID: 
     if (inbox instanceof Error) return inbox
     const change = await changes(inbox.flatMap(item => item.type === 'user' ? [item] : []))
     if (change instanceof Error) return change
-    return change ? settle(bot, sessionID, {sessionID, ...change}) : []
+    if (!change) return []
+    const { row, ...plan } = change
+    return settle(bot, sessionID, {sessionID, ...plan}, row)
   })
   if (result instanceof Error) retry(bot, sessionID)
   return result

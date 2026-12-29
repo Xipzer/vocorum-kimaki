@@ -9,7 +9,7 @@ import type { KimakiDb } from './db.ts'
 import { DbError, DiscordError } from './errors.ts'
 import { memberCanUseKimaki } from './ingress.ts'
 import { createLogger } from './logger.ts'
-import { record, storedParts } from './merged-prompt.ts'
+import { firstId, record, storedParts } from './merged-prompt.ts'
 import { mayPass, rightsOf, type Circle } from './rights.ts'
 import * as schema from './schema.ts'
 import { answersHere, eventSessionId, isKimakiEvent, type ThreadEvent, type ThreadView } from './thread-reducer.ts'
@@ -26,7 +26,7 @@ export type AskerSource = 'hub' | 'discord' | 'peer' | 'claimed' | 'routine' | '
 export type Writers = { people: string[]; asking: string[]; bots: string[]; channels: number; unknown: number; circle: Circle }
 
 const text = (value: unknown) => (typeof value === 'string' ? value : null)
-const idOf = (promptId: string) => promptId.replace(/^msg_discord_/, '').replace(/_f\d+$/, '')
+const idOf = (promptId: string) => firstId(promptId).replace(/^msg_discord_/, '')
 
 export function sameGround(a: string, b: string): boolean {
   const inside = (outer: string, inner: string) => inner === outer || inner.startsWith(outer.endsWith(path.sep) ? outer : outer + path.sep)

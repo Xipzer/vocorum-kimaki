@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags, ModalBuilder, StringSelectMenuBuilder, TextInputBuilder, TextInputStyle,
@@ -52,6 +53,7 @@ const PILLOW = [
   'im.thumbnail((side, side))',
   'im.save(out, "JPEG", quality=82)',
 ].join('\n')
+const SMALL_JPEG = fileURLToPath(new URL(`./small-jpeg-run${path.extname(import.meta.url)}`, import.meta.url))
 export async function shrink(absolute: string, sides = SIDES, most = PICTURE_BYTES): Promise<Buffer | null> {
   const out = path.join(os.tmpdir(), `kimaki-picture-${crypto.randomUUID()}.jpg`)
   const source = /\.gif$/i.test(absolute) ? `${absolute}[0]` : absolute
@@ -61,14 +63,17 @@ export async function shrink(absolute: string, sides = SIDES, most = PICTURE_BYT
         ...(process.platform === 'darwin' ? [['sips', ['-Z', String(side), '-s', 'format', 'jpeg', '-s', 'formatOptions', '82', absolute, '--out', out]] as [string, string[]]] : []),
         ['python3', ['-c', PILLOW, absolute, out, String(side)]],
         ['magick', [source, '-auto-orient', '-resize', `${side}x${side}>`, '-quality', '82', out]],
-        ['convert', [source, '-auto-orient', '-resize', `${side}x${side}>`, '-quality', '82', out]],
+        ...(process.platform === 'win32' ? [] : [['convert', [source, '-auto-orient', '-resize', `${side}x${side}>`, '-quality', '82', out]] as [string, string[]]]),
+        ...(/\.webp$/i.test(absolute) ? [['ffmpeg', ['-v', 'error', '-y', '-f', 'webp_pipe', '-i', absolute, '-frames:v', '1', '-vf', `scale='min(${side},iw)':'min(${side},ih)':force_original_aspect_ratio=decrease`, '-q:v', '3', out]] as [string, string[]]] : []),
+        [process.execPath, [SMALL_JPEG, absolute, out, String(side)]],
       ]
+      let bytes: Buffer | null = null
       for (const [command, args] of tries) {
-        if (!(await run(command, args, { timeout: 60_000 }).then(() => true, () => false))) continue
-        const bytes = await fs.promises.readFile(out).catch(() => null)
-        if (bytes && bytes.length <= most) return bytes
+        if (await run(command, args, { timeout: 60_000, windowsHide: true }).then(() => true, () => false)) bytes = await fs.promises.readFile(out).catch(() => null)
         if (bytes) break
       }
+      if (!bytes) return null
+      if (bytes.length <= most) return bytes
     }
     return null
   } finally {
@@ -255,7 +260,7 @@ export function freshBriefing(bot: Bot, sessionId: string, item: string) {
 }
 
 const TRY = 'briefing-try'
-export type Try = { messageId: string; answers: string; prompt: string; body?: AnswersBody; first?: Try }
+export type Try = { messageId: string; at?: number; answers: string; prompt: string; body?: AnswersBody; first?: Try }
 type AnswersBody = { v: number; briefing: string; picks: Picks; answers: Answer[]; text: string; user_id: string }
 type Version = Parameters<typeof briefingChoice>[0]
 export const lastTry = (bot: Bot, version: Version) => choiceNote<Try>(bot, { ...briefingChoice(version), kind: TRY })
@@ -265,7 +270,7 @@ export function settleTry(bot: Bot, version: Version, tried: Try) {
 export const saveTry = (bot: Bot, version: Version, tried: Try) => saveChoiceNote(bot, { ...briefingChoice(version), kind: TRY }, tried)
 
 async function whichArrived(bot: Bot, sessionId: string, tried: Try): Promise<Try | false | Error> {
-  const text = await arrived(bot, { sessionId, messageId: tried.messageId })
+  const text = await arrived(bot, { sessionId, messageId: tried.messageId, since: tried.at ?? 0 })
   if (text instanceof Error) return text
   return text !== null && whose(tried, text)
 }
@@ -469,7 +474,7 @@ async function sendAnswers(bot: Bot, interaction: ButtonInteraction, c: Context)
       }
     }
     const first = before?.prompt === prompt ? before.first : before
-    const mine: Try = { messageId, answers, prompt, body, ...(first && { first }) }
+    const mine: Try = { messageId, at: before ? before.at ?? 0 : Date.now(), answers, prompt, body, ...(first && { first }) }
     if (before) settleTry(bot, version, mine)
     else saveTry(bot, version, mine)
     const sent = await send(bot, { threadId: at.threadId, prompt, user: [interaction.user.id] }, { localOnly: true, messageId, username: interaction.user.username }).catch((error: Error) => error)

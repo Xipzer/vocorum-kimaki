@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { hubRequest } from './hub-sender.ts'
+import { smallPictureOf } from './remote-send.ts'
 import { sessionEventsDir } from './session-events.ts'
 
 const DAY = 24 * 60 * 60_000
@@ -17,6 +18,8 @@ const inside = (dir: string) => fs.readdir(dir, { withFileTypes: true }).catch((
 type Origin = { at: string; size: number; sha256: string }
 const originOf = (file: string) => path.join(path.dirname(file), `.${path.basename(file)}.hub`)
 const placeOf = (url: string) => (URL.canParse(url) ? (/^\/attachments\/\d+\/[^/]+$/.exec(new URL(url).pathname)?.[0] ?? null) : null)
+
+export const addressHere = (url: string, hub: string | null | undefined) => (hub && placeOf(url) ? new URL(new URL(url).pathname + new URL(url).search, hub).href : url)
 
 export async function noteOrigin(file: string, url: string, bytes: Buffer): Promise<void> {
   const at = placeOf(url), note = originOf(file)
@@ -72,7 +75,7 @@ export async function removeOldFiles({ dataDir, has, letGo, now = Date.now() }: 
       }
       if (!/^\d+-/.test(name) || !(await old(file, (size) => (size > LARGE_BYTES ? LARGE_MS : FILE_MS), isThere))) continue
       removed = true
-      await fs.rm(originOf(file), { force: true }).catch(() => {})
+      for (const its of [originOf(file), smallPictureOf(file)]) await fs.rm(its, { force: true }).catch(() => {})
     }
     if (removed) await fs.writeFile(path.join(dir, REMOVED_NOTE), `Kimaki keeps files for a while only. To have those of this message again: kimaki thread files ${message.name}\n`).catch(() => {})
   }

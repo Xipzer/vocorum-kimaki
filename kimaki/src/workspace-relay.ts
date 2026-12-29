@@ -73,6 +73,7 @@ for(const k of["input","change"])addEventListener(k,({target:el,isTrusted})=>{if
 addEventListener("scroll",({target:el})=>{if(el instanceof Element)scrolled.add(el);save()},{capture:true,passive:true});
 const keepAt=async({key,back})=>{going=true;try{seal=await crypto.subtle.importKey("raw",key,SEAL,false,["encrypt","decrypt"]);if(back)await come(await kept());else sessionStorage.removeItem(PLACE)}catch{}
 going=false;if(back)parent.postMessage({type:"vocorum/site-back"},"*");save()};
+let high=innerHeight;addEventListener("resize",()=>{const was=high,el=document.activeElement;high=innerHeight;if(high>=was||!el||!(field(el)||el.isContentEditable))return;const{top,bottom}=el.getBoundingClientRect();if(bottom>0&&top<was)el.scrollIntoView({block:"nearest"})});
 addEventListener("load",tell);addEventListener("popstate",tell);addEventListener("hashchange",tell);
 addEventListener("message",(e)=>{if(e.source!==parent||!e.data)return;if(e.data.type==="vocorum/site-history")history.go(e.data.go);if(e.data.type==="vocorum/site-keep"&&!seal)keepAt(e.data)});
 if(parent!==window)parent.postMessage({type:"vocorum/site-ready"},"*")

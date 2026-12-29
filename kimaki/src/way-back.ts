@@ -3,7 +3,7 @@ import { actionsWith, saveAction } from './delivery-store.ts'
 import { ConfigError } from './errors.ts'
 import { lastRunMessages } from './last-run.ts'
 import { createLogger } from './logger.ts'
-import { byItself, storedParts } from './merged-prompt.ts'
+import { byItself, firstId, storedParts } from './merged-prompt.ts'
 import { promptIdForMessage, send } from './prompt.ts'
 import { listLinks } from './session-links.ts'
 import { shownThere } from './thread-questions.ts'
@@ -130,7 +130,7 @@ export function createWayBack() {
         return
       }
       const parts = (message: { type: string; metadata?: unknown }) => (message.type === 'user' ? storedParts(message.metadata) : null) ?? []
-      const mine = (message: { id: string; type: string; metadata?: unknown }) => message.id === entry.prompt || parts(message).some((part) => part.id === entry.prompt)
+      const mine = (message: { id: string; type: string; metadata?: unknown }) => [message, ...parts(message)].some(({ id }) => firstId(id) === firstId(entry.prompt))
       const messages = await lastRunMessages(b, entry.sessionId, mine)
       if (messages instanceof Error || owed.get(id) !== entry) return
       const at = messages.findIndex(mine), later = messages.slice(at + 1)

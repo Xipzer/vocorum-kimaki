@@ -56,7 +56,7 @@ export class AnthropicOAuthError extends errore.createTaggedError({
 const SECRET = ['code', 'state', 'code_verifier', 'refresh_token']
 const without = (sent: Record<string, string>, text: string) => SECRET.reduce((words, key) => (sent[key] ? words.replaceAll(sent[key], '…') : words), text)
 export async function requestToken({ body, methodID }: { body: Record<string, string>; methodID: Integration.MethodID }) {
-  const response = await fetch(TOKEN_URL, {
+  const response = await fetch(tokenUrl(), {
     method: 'POST',
     // OpenCode sets `user-agent: opencode/...` on every fetch; the token endpoint answers 429 to it.
     headers: { accept: 'application/json', 'content-type': 'application/json', 'user-agent': CLAUDE_CODE_USER_AGENT },
@@ -103,25 +103,49 @@ export function parseAuthorizationInput(input: string) {
   return { code, state }
 }
 
-// Serves the localhost redirect and resolves with its code.
-async function startCallbackServer({ state }: { state: string }) {
-  const received = Promise.withResolvers<string>()
+function pastedCode(input: string, state: string) {
+  const pasted = parseAuthorizationInput(input)
+  if (pasted.state !== undefined && pasted.state !== state) return new AnthropicOAuthError({ reason: 'wrong state in the pasted text. Start the login again.' })
+  return pasted.code || new AnthropicOAuthError({ reason: 'no authorization code in the pasted text' })
+}
+
+const waiting = new Map<string, (code: string) => void>()
+let listening: { server: http.Server; error: Promise<Error | null> } | null = null
+
+function listen() {
   const server = http.createServer((request, response) => {
     const url = new URL(request.url ?? '/', REDIRECT_URI)
-    const code = url.searchParams.get('code')
-    if (url.pathname !== '/callback' || !code || url.searchParams.get('state') !== state) {
-      response.writeHead(400, { 'content-type': 'text/plain' }).end('Claude login failed: missing code or wrong state. Start the login again.')
+    const code = url.searchParams.get('code'), take = waiting.get(url.searchParams.get('state') ?? '')
+    if (url.pathname !== '/callback' || !code || !take) {
+      response.writeHead(400, { 'content-type': 'text/plain', connection: 'close' }).end(code ? 'This sign-in was begun on another computer, or is over. Copy the address of this page and paste it where you began.' : 'Claude did not send a code. Begin the sign-in again.')
       return
     }
-    received.resolve(code)
-    response.writeHead(200, { 'content-type': 'text/plain' }).end('Claude authorized. You can close this page.')
+    take(code)
+    response.writeHead(200, { 'content-type': 'text/plain', connection: 'close' }).end('Claude authorized. You can close this page.')
   })
-  const error = await new Promise<Error | null>((resolve) => {
+  const error = new Promise<Error | null>((resolve) => {
     server.once('error', (error) => resolve(error))
     server.listen(CALLBACK_PORT, '127.0.0.1', () => resolve(null))
   })
-  if (error) return new AnthropicOAuthError({ reason: `cannot bind callback port ${CALLBACK_PORT}. Cancel any pending Claude login or free the port, then retry.`, cause: error })
-  return { code: received.promise, close: () => server.close() }
+  return { server, error }
+}
+
+export async function waitForCallback({ state }: { state: string }) {
+  const received = Promise.withResolvers<string>()
+  waiting.set(state, received.resolve)
+  const here = (listening ??= listen())
+  const close = () => {
+    waiting.delete(state)
+    if (waiting.size || listening !== here) return
+    listening = null
+    here.server.close()
+  }
+  const error = await here.error
+  if (error) {
+    close()
+    return new AnthropicOAuthError({ reason: `cannot bind callback port ${CALLBACK_PORT}. Free the port, then retry.`, cause: error })
+  }
+  return { code: received.promise, take: received.resolve, close }
 }
 
 const pkce = Effect.gen(function* () {
@@ -149,7 +173,7 @@ const pkce = Effect.gen(function* () {
 const authorize = () =>
   Effect.gen(function* () {
     const { url, state, exchange } = yield* pkce
-    const callbackServer = yield* Effect.promise(() => startCallbackServer({ state }))
+    const callbackServer = yield* Effect.promise(() => waitForCallback({ state }))
     if (callbackServer instanceof Error) return yield* Effect.fail(callbackServer)
     // The attempt scope closes on success, failure, cancel, expiry, and plugin unload.
     yield* Effect.addFinalizer(() => Effect.sync(() => callbackServer.close()))
@@ -158,6 +182,10 @@ const authorize = () =>
       url,
       instructions: 'Open the link and sign in. It finishes by itself.',
       callback: Effect.promise(() => callbackServer.code).pipe(Effect.flatMap((code) => exchange({ code, methodID: METHOD_ID }))),
+      submit: (input: string) => Effect.suspend(() => {
+        const code = pastedCode(input, state)
+        return code instanceof Error ? Effect.fail(code) : Effect.sync(() => callbackServer.take(code))
+      }),
     }
   })
 
@@ -169,10 +197,8 @@ const authorizeHeadless = () =>
       url,
       instructions: 'Open the link and sign in. The last page (localhost:53692) does not load: copy its address and paste it here.',
       callback: (input: string) => {
-        const pasted = parseAuthorizationInput(input)
-        if (pasted.state !== undefined && pasted.state !== state) return Effect.fail(new AnthropicOAuthError({ reason: 'wrong state in the pasted text. Start the login again.' }))
-        if (!pasted.code) return Effect.fail(new AnthropicOAuthError({ reason: 'no authorization code in the pasted text' }))
-        return exchange({ code: pasted.code, methodID: HEADLESS_METHOD_ID })
+        const code = pastedCode(input, state)
+        return code instanceof Error ? Effect.fail(code) : exchange({ code, methodID: HEADLESS_METHOD_ID })
       },
     }
   })
@@ -195,14 +221,14 @@ export const requestRefreshAt = (url: string) => async (refreshToken: string, si
   return { access: json.access_token, refresh: json.refresh_token || refreshToken, expires: Date.now() + json.expires_in * 1000, ...(ends && { ends }) }
 }
 
-function refreshUrl(): string {
+function tokenUrl(): string {
   const override = process.env['KIMAKI_ANTHROPIC_TOKEN_URL']
   const url = override ? errore.try(() => new URL(override)) : null
   return url && !(url instanceof Error) && url.protocol === 'http:' && url.hostname === '127.0.0.1' ? url.toString() : TOKEN_URL
 }
 const envMs = (name: string, fallback: number) => (/^\d+$/.test(process.env[name] ?? '') ? Number(process.env[name]) : fallback)
 
-const refresher = createRefresher({ dir: refreshDir(), request: requestRefreshAt(refreshUrl()), log: fileLog() })
+const refresher = createRefresher({ dir: refreshDir(), request: requestRefreshAt(tokenUrl()), log: fileLog() })
 
 const refresh = (credential: Credential.OAuth) =>
   Effect.promise(() => refresher.refresh(credential.refresh)).pipe(

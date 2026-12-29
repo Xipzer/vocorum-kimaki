@@ -21,7 +21,6 @@ import { notByAgents } from './lent-list.ts'
 import crypto from 'node:crypto'
 import { Events, MessageFlags, type Message } from 'discord.js'
 import * as errore from 'errore'
-import { isMessageNotFoundError } from '@opencode/client'
 
 import { HUB_TEXT_LIMIT,
   fetchConversation,
@@ -46,7 +45,7 @@ import { formatError, NOTIFY_MESSAGE_FLAGS } from './format-parts.ts'
 import { createLogger } from './logger.ts'
 import { NO_CAPTION, OPENCODE_MAX_PROMPT_BYTES, byItself, mergeGroups, promptParts } from './merged-prompt.ts'
 import type { SendInput } from './lock-routes.ts'
-import { discordMessageId, formatEcho, FYI, waitingItems, wasAdded } from './queue.ts'
+import { discordMessageId, formatEcho, FYI, sentSince, waitingItems, wasAdded } from './queue.ts'
 import { MERGED, NEWS, STILL, readAt } from './queue-lines.ts'
 import { copyOf, showsRun } from './discord-copy.ts'
 import { replacing } from './mirror.ts'
@@ -125,7 +124,8 @@ export function promptIdForMessage(messageId: string): string {
   return `msg_discord_${messageId}`
 }
 
-import { changeQueue, queueTurn, resubmission, type Submission } from './queue-plan.ts'
+import { keepCleared, saidIn, tellCleared, type Cleared } from './put-back.ts'
+import { changeQueue, findSent, queueTurn, resubmission, type Submission } from './queue-plan.ts'
 import { forgetUnsettled, once } from './delivery-store.ts'
 export async function prompt(
   bot: Bot,
@@ -231,10 +231,10 @@ export async function splitPromptFiles(files: readonly PromptFile[], keepSource 
 
 // Questions and permissions of the thread that wait for the user. `sessionId`: only those of
 // that session and its subagents (a steer of the root leaves a btw's questions alone), else all.
-export async function cancelPendingUi(bot: Bot, { threadId, sessionId }: { threadId: string; sessionId?: string }): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
+export async function cancelPendingUi(bot: Bot, { threadId, sessionId }: { threadId: string; sessionId?: string }): Promise<OpenCodeUnavailableError | OpenCodeError | { settled: number }> {
   if (!bot.opencode.endpoint) return new OpenCodeUnavailableError({ reason: 'not connected' })
   const view = bot.store.getState().threads[threadId]
-  if (!view) return
+  if (!view) return { settled: 0 }
   const tree = sessionId ? sessionTree(view, sessionId) : null
   const owned = (item: { sessionId: string }) => !tree || tree.has(item.sessionId)
   const forms = Object.entries(view.forms).filter(([, form]) => owned(form)).map(([formID, form]) =>
@@ -247,7 +247,18 @@ export async function cancelPendingUi(bot: Bot, { threadId, sessionId }: { threa
   for (const result of await Promise.all([...forms, ...permissions])) {
     if (result instanceof Error) logger.warn(`cancel pending UI in ${threadId}`, result)
   }
+  return { settled: forms.length + permissions.length }
 }
+
+async function makeWay(bot: Bot, { threadId, sessionId }: { threadId: string; sessionId: string }): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
+  const cancelled = await cancelPendingUi(bot, { threadId, sessionId })
+  if (cancelled instanceof Error) return cancelled
+  const interrupted = await interrupt(bot, sessionId)
+  if (interrupted instanceof Error || !cancelled.settled) return interrupted
+  const ended = await oc(bot, 'session.wait', (client) => client.session.wait({ sessionID: sessionId }, { signal: AbortSignal.timeout(END_MS) }))
+  if (ended instanceof Error) logger.warn(`the run in ${threadId} has not ended yet`, ended)
+}
+const END_MS = 10_000
 
 export async function interrupt(bot: Bot, sessionId: string): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
   const result = await oc(bot, 'session.interrupt', (client) => client.session.interrupt({ sessionID: sessionId, resume: false }))
@@ -267,17 +278,14 @@ export async function stopRun(bot: Bot, { sessionId, threadId }: { sessionId: st
   if (again instanceof Error) return again
 }
 
+const DAY_MS = 24 * 60 * 60_000
 const interruptKey = (sessionId: string, messageId: string) => `interrupt:${sessionId}:${messageId}`
 
-export async function arrived(bot: Bot, { sessionId, messageId }: { sessionId: string; messageId: string }): Promise<string | null | Error> {
-  const messageID = promptIdForMessage(messageId)
-  const inbox = await oc(bot, 'session.inbox.list', (client) => client.session.inbox.list({ sessionID: sessionId }))
-  if (inbox instanceof Error) return inbox
-  const waiting = inbox.find((item) => item.id === messageID)
-  if (waiting) return waiting.type === 'user' ? waiting.payload.text : ''
-  const message = await oc(bot, 'session.message.get', (client) => client.session.message.get({ sessionID: sessionId, messageID }))
-  if (!(message instanceof Error)) return message.type === 'user' ? message.text : ''
-  if (!(message instanceof OpenCodeError && isMessageNotFoundError(message.cause))) return message
+export async function arrived(bot: Bot, { sessionId, messageId, since = sentSince(messageId) ?? Date.now() - DAY_MS }: { sessionId: string; messageId: string; since?: number }): Promise<string | null | Error> {
+  const id = promptIdForMessage(messageId), found = await findSent(bot, sessionId, [id], since)
+  if (found instanceof Error) return found
+  const there = found.get(id)
+  if (there) return there.text
   forgetUnsettled(bot, interruptKey(sessionId, messageId))
   return null
 }
@@ -301,10 +309,8 @@ export async function steer(
 ): Promise<OpenCodeUnavailableError | OpenCodeError | void> {
   const work = await once(bot, interruptKey(input.sessionId, input.messageId), async () => {
     const work = runningWork(bot.store.getState().threads[input.threadId])
-    const cancelled = await cancelPendingUi(bot, { threadId: input.threadId, sessionId: input.sessionId })
-    if (cancelled instanceof Error) return cancelled
-    const interrupted = await interrupt(bot, input.sessionId)
-    if (interrupted instanceof Error) return interrupted
+    const stopped = await makeWay(bot, { threadId: input.threadId, sessionId: input.sessionId })
+    if (stopped instanceof Error) return stopped
     return work
   })
   if (work instanceof Error) return work
@@ -386,7 +392,7 @@ export async function cancelQueuedPrompt(bot: Bot, { threadId, inboxID }: { thre
 export async function clearQueue(
   bot: Bot,
   { threadId, position }: { threadId: string; position?: number | null },
-): Promise<OpenCodeUnavailableError | OpenCodeError | { cleared: string[]; unseen?: number }> {
+): Promise<OpenCodeUnavailableError | OpenCodeError | Cleared> {
   const sessionId = rootSession(bot, threadId)
   if (sessionId instanceof Error) return sessionId
   return queueTurn(bot, sessionId, async () => {
@@ -397,15 +403,25 @@ export async function clearQueue(
     const shown = new Map(view ? waitingItems(view).map((item) => [item.inboxID, item]) : [])
     const items = inbox.flatMap((item) => (item.type === 'user' ? [item] : []))
     const targets = position ? items.filter((item) => item.delivery === 'queue').slice(position - 1, position) : items.filter((item) => item.delivery === 'queue' || shown.has(item.id) || wasAdded(item.payload.metadata))
-    for (const item of targets) {
-      const result = await oc(bot, 'session.inbox.cancel', (client) => client.session.inbox.cancel({ sessionID: sessionId, inboxID: item.id }))
-      if (result instanceof Error) return result
-    }
+    const back = keepCleared(bot, { threadId, sessionId, items: targets })
     const ours = ({ id, payload }: (typeof targets)[number]) => cameFrom(payload.metadata, { threadId: null, home: bot.home ?? null }) || (shown.has(id) && !shown.get(id)!.away)
-    const said = copyOf(bot, threadId) === 'all' ? targets : targets.filter(ours)
-    const unseen = targets.length - said.length
-    return { cleared: said.map((item) => shown.get(item.id)?.text ?? stripTurnContext(item.payload.text)), ...(unseen > 0 && { unseen }) }
+    const outcome = (gone: typeof targets): Cleared => {
+      const said = copyOf(bot, threadId) === 'all' ? gone : gone.filter(ours)
+      const unseen = gone.length - said.length
+      return { cleared: said.map((item) => saidIn(item, shown.get(item.id)?.text ?? stripTurnContext(item.payload.text))), ...(unseen > 0 && { unseen }), ...(back && { back }) }
+    }
+    for (const [i, item] of targets.entries()) {
+      const result = await oc(bot, 'session.inbox.cancel', (client) => client.session.inbox.cancel({ sessionID: sessionId, inboxID: item.id }))
+      if (result instanceof Error) return clearedSoFar(bot, threadId, outcome(targets.slice(0, i + 1)), result)
+    }
+    return outcome(targets)
   })
+}
+
+async function clearedSoFar<E extends Error>(bot: Bot, threadId: string, result: Cleared, error: E): Promise<E> {
+  const told = await tellCleared(bot, { threadId, stopped: false, result })
+  if (told instanceof Error) logger.warn(`what was cleared in ${threadId} is not said there`, told)
+  return error
 }
 
 // /abort: stop the run and the running btws, drop the queue, cancel pending questions and permissions.
@@ -416,15 +432,15 @@ export async function abort(bot: Bot, { threadId }: { threadId: string }) {
   const cleared = await clearQueue(bot, { threadId })
   if (cleared instanceof Error) return cleared
   const cancelled = await cancelPendingUi(bot, { threadId })
-  if (cancelled instanceof Error) return cancelled
+  if (cancelled instanceof Error) return clearedSoFar(bot, threadId, cleared, cancelled)
   const btws = Object.entries(bot.store.getState().threads[threadId]?.btws ?? {}).flatMap(([id, btw]) => (btw.running ? [id] : []))
   for (const id of [sessionId, ...btws]) {
     const interrupted = await interrupt(bot, id)
-    if (interrupted instanceof Error) return interrupted
+    if (interrupted instanceof Error) return clearedSoFar(bot, threadId, cleared, interrupted)
   }
   // interrupt does not stop user shells (`!cmd`): they run in the background.
   const killed = await killShells(bot, { sessionId })
-  if (killed instanceof Error) return killed
+  if (killed instanceof Error) return clearedSoFar(bot, threadId, cleared, killed)
   return cleared
 }
 
@@ -487,10 +503,8 @@ async function command(
   const waits = route.queue || (route.add && joinsUnseen(bot, input.threadId))
   const adding = route.add && !waits && !retrying(bot, input.threadId)
   if (!waits && !adding) {
-    const cancelled = await cancelPendingUi(bot, { threadId: input.threadId, sessionId: input.sessionId })
-    if (cancelled instanceof Error) return cancelled
-    const interrupted = await interrupt(bot, input.sessionId)
-    if (interrupted instanceof Error) return interrupted
+    const stopped = await makeWay(bot, { threadId: input.threadId, sessionId: input.sessionId })
+    if (stopped instanceof Error) return stopped
   }
   const added = adding && working(bot, input.threadId)
   const { attached, attachments } = await splitPromptFiles(input.files)

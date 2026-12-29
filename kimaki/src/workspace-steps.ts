@@ -30,7 +30,8 @@ export function openWorkspaceSteps(dir: string) {
       UNIQUE(thread,root,source,part));
     CREATE INDEX IF NOT EXISTS steps_history ON steps(thread,root,at DESC,id DESC) WHERE at IS NOT NULL;
     CREATE INDEX IF NOT EXISTS steps_open ON steps(thread,root,at DESC,id DESC) WHERE at IS NOT NULL AND ended IS NULL;
-    CREATE INDEX IF NOT EXISTS steps_edges ON steps(thread,root,at DESC,id DESC) WHERE kind='edge';`)
+    CREATE INDEX IF NOT EXISTS steps_edges ON steps(thread,root,at DESC,id DESC) WHERE kind='edge';
+    CREATE INDEX IF NOT EXISTS steps_last ON steps(thread,source,at DESC,id DESC) WHERE kind='tool' AND at IS NOT NULL;`)
   const write = db.prepare(`INSERT INTO steps(thread,root,source,part,kind,tool,label,at,started,ended,outcome)
     VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(thread,root,source,part) DO UPDATE SET
       tool=coalesce(steps.tool,excluded.tool),label=coalesce(steps.label,excluded.label),
@@ -107,5 +108,29 @@ export function openWorkspaceSteps(dir: string) {
         }
       }
     },
+  }
+}
+
+export const LAST_STEPS = `SELECT tool, label, at FROM steps WHERE thread = ? AND source = ? AND kind = 'tool' AND at IS NOT NULL
+  ORDER BY at DESC, id DESC LIMIT ?`
+export const SHELL_NAME = `SELECT label FROM steps WHERE thread = ? AND source = ? AND kind = 'tool' AND at BETWEEN ? AND ?
+  AND label IS NOT NULL AND substr(part, -length(?)) = ? ORDER BY at DESC, id DESC LIMIT 1`
+const BEFORE_SHELL_MS = 60 * 60_000, AFTER_SHELL_MS = 60_000
+
+export type StepRow = { tool: string | null; label: string | null; at: number }
+export function readWorkspaceSteps(dir: string) {
+  const file = path.join(dir, STEP_FILE)
+  if (!fs.existsSync(file)) return { nameOf: () => null, lastOf: (): StepRow[] => [], close: () => undefined }
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite')
+  const db = new DatabaseSync(file, { readOnly: true })
+  return {
+    nameOf(thread: string, shell: { metadata: Record<string, unknown>; time: { started: number } }) {
+      const { sessionID: source, callID } = shell.metadata, { started } = shell.time
+      if (typeof source !== 'string' || typeof callID !== 'string') return null
+      const row = db.prepare(SHELL_NAME).get(thread, source, started - BEFORE_SHELL_MS, started + AFTER_SHELL_MS, `/${callID}`, `/${callID}`)
+      return (row as { label: string } | undefined)?.label ?? null
+    },
+    lastOf: (thread: string, source: string, most: number) => db.prepare(LAST_STEPS).all(thread, source, most) as StepRow[],
+    close: () => db.close(),
   }
 }

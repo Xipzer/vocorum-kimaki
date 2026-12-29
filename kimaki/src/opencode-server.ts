@@ -19,6 +19,8 @@
 
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -287,6 +289,27 @@ export async function serviceCommand({ binary, serviceFile, dataDir }: { binary:
   return ['systemd-run', ...scope, `--unit=kimaki-opencode-${crypto.randomUUID().slice(0, 8)}`, '--', ...through(true)]
 }
 
+const SERVICE_PORT = 49374, OTHER_PORTS = 27374
+const takes = (port: number) => new Promise<boolean>((resolve) => {
+  const server = net.createServer().once('error', (error: NodeJS.ErrnoException) => resolve(error.code !== 'EADDRINUSE')).listen({ port, host: '127.0.0.1', exclusive: true }, () => server.close(() => resolve(true)))
+})
+const maybeOpencode = (port: number) => new Promise<boolean>((resolve) => {
+  const request = http.get({ port, host: '127.0.0.1', path: '/api/info', agent: false, timeout: 3_000 }, (response) => {
+    response.resume()
+    resolve(response.statusCode === 503 || (/json/.test(response.headers['content-type'] ?? '') && [200, 401].includes(response.statusCode!)))
+  })
+  request.once('timeout', () => { resolve(true); request.destroy() }).once('error', () => resolve(false))
+})
+export async function portBeside(usual: number, others = OTHER_PORTS): Promise<number | null> {
+  if ((await takes(usual)) || (await maybeOpencode(usual))) return null
+  for (let port = others; port < others + 20; port++) if (await takes(port)) return port
+  return null
+}
+function usualPort(): number {
+  const own = Reflect.get(Object(errore.try((): unknown => JSON.parse(fs.readFileSync(path.join(opencodeConfigDir(), 'service.json'), 'utf8')))), 'port')
+  return typeof own === 'number' ? own : SERVICE_PORT
+}
+
 export async function resolveOpencode({
   serviceFile,
   ensure,
@@ -306,7 +329,13 @@ export async function resolveOpencode({
     const binary = await resolveOpencodeBinary()
     if (binary instanceof Error) return binary
     logger.log(`no OpenCode service found, starting \`${binary} serve --service --hostname 127.0.0.1\``)
-    return Service.ensure({ file: serviceFile, command: await serviceCommand({ binary, serviceFile, dataDir }) }).catch(
+    const command = await serviceCommand({ binary, serviceFile, dataDir })
+    const port = serviceFile ? null : await portBeside(usualPort())
+    if (port !== null) {
+      logger.log(`something else has the port of OpenCode, it starts on ${port}`)
+      command.push('--port', String(port))
+    }
+    return Service.ensure({ file: serviceFile, command }).catch(
       (e) => new OpenCodeUnavailableError({ reason: `${binary} serve --service failed: ${errorText(e)}`, cause: e }),
     )
   })()

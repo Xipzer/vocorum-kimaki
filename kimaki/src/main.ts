@@ -68,8 +68,9 @@ import { createHubLive } from './hub-live.ts'
 import { startAccountUsage } from './account-usage.ts'
 import { startSoon } from './soon.ts'
 import { askHub, removeOldFiles, startOldFiles } from './old-files.ts'
+import { startForgetCleared } from './put-back.ts'
 import { besideLogins } from './extras.ts'
-import { createTerminal } from './terminal.ts'
+import { clearTerminals, createTerminal } from './terminal.ts'
 import { startLoginKeepalive } from './login-keepalive.ts'
 import { installDnsCache } from './dns-cache.ts'
 import { maskBody, maskOutgoingFetch } from './secret-mask.ts'
@@ -382,10 +383,11 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   lock.handle((route, input, signal) => runLockRoute(bot, { route: route.slice('/kimaki/'.length), input, signal }))
   // Before login: gateway-proxy replays missed messages right after READY.
   ingress.register(bot)
-  for (const stop of [startLoginKeepalive(bot), startAccountUsage(bot, { beside: besideLogins(bot) }), startSoon(bot), startOldFiles(async () => {
+  for (const stop of [startLoginKeepalive(bot), startAccountUsage(bot, { beside: besideLogins(bot) }), startSoon(bot), startForgetCleared(bot), startOldFiles(async () => {
     const { files, bytes } = await removeOldFiles({ dataDir: options.dataDir, has: bot.hubGateway && bot.discord.isReady() ? askHub(bot) : null, letGo: recorder.letGo })
     if (files) logger.log(`${files} old files removed from ${options.dataDir}, ${Math.round(bytes / 1e6)} MB`)
   })]) cleanup.defer(async () => stop())
+  clearTerminals()
   const stopTerminal = createTerminal().start(bot, { onSwitch: () => bot.features.queues.rehello() })
   cleanup.defer(async () => stopTerminal())
   const stopRenames = watchRenames(bot)
@@ -485,5 +487,5 @@ export async function startBot(options: StartBotOptions): Promise<Error | BotHan
   })
   const resources = cleanup.move()
   let stopping: Promise<void> | undefined
-  return { ...bot, lock, scheduler: { runDueTasks: scheduler.runDueTasks }, stop: () => (stopping ??= resources.disposeAsync()) }
+  return { ...bot, lock, scheduler: { runDueTasks: scheduler.runDueTasks }, stop: () => { ingress.close(); return (stopping ??= resources.disposeAsync()) } }
 }

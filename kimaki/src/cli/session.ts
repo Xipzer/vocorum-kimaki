@@ -196,7 +196,7 @@ export function registerSessionActionCommands(cli: Goke) {
     .option('--all', 'Also threads that are archived')
     .option('--json', 'Output as JSON')
     .action(async (options) => {
-      const result = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'agents.list', input: { ...(options.all && { all: true }) } })
+      const result = await callBot({ dataDir: dataDirOrDefault(options.dataDir), route: 'agents.list', input: { ...(options.all && { all: true }) }, signal: AbortSignal.timeout(120_000) })
       if (result instanceof Error) fail(result)
       printRows({ json: options.json, rows: result.data.agents, line: (row) => `${row.thread} ${row.status} ${row.lifecycle} ${row.contextTokens ?? '-'} ${row.name}${row.role ? ` | ${row.role}` : ''}` })
     })
@@ -257,6 +257,9 @@ export function registerSessionActionCommands(cli: Goke) {
       if (options.json) return printJson(result.data)
       process.stdout.write(readLine(result.data))
     })
+  cli.command('session queue back <id>', 'Send again what a Stop or a clear took out of the queue, for a day (the id is in what they print)')
+    .option('--data-dir <path>', DATA_DIR_HELP)
+    .action(async (id, options) => action({ route: 'queue.back', dataDir: options.dataDir, input: { id: String(id) } }))
   cli.command('session queue merge', 'Fold the queued messages into one prompt (each with sender and time); --auto on|off keeps doing it in this thread')
     .option('--data-dir <path>', DATA_DIR_HELP)
     .option('-s, --session <id>', SESSION_HELP)

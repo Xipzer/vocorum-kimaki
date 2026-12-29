@@ -11,6 +11,7 @@ import {
   MessageFlags,
   type APIActionRowComponent,
   type APIButtonComponentWithCustomId,
+  type APIButtonComponentWithURL,
   type APIComponentInMessageActionRow,
 } from 'discord.js'
 import { z } from 'zod'
@@ -61,8 +62,12 @@ export function button({
   return { type: ComponentType.Button, custom_id: customId, label, style }
 }
 
+export function linkButton({ url, label, most = 512 }: { url: string; label: string; most?: number }): APIButtonComponentWithURL | null {
+  return url.length <= most && /^https?:\/\//.test(url) ? { type: ComponentType.Button, style: ButtonStyle.Link, url, label } : null
+}
+
 export function buttonRow(
-  buttons: readonly APIButtonComponentWithCustomId[],
+  buttons: readonly (APIButtonComponentWithCustomId | APIButtonComponentWithURL)[],
 ): APIActionRowComponent<APIComponentInMessageActionRow> {
   return { type: ComponentType.ActionRow, components: [...buttons] }
 }

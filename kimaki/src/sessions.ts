@@ -9,7 +9,7 @@ import crypto from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { SessionMetadata } from '@opencode/client'
 import { API } from '@discordjs/core/http-only'
-import { DiscordAPIError, RESTJSONErrorCodes, type TextChannel } from 'discord.js'
+import { ChannelType, DiscordAPIError, RESTJSONErrorCodes, type PublicThreadChannel, type TextChannel } from 'discord.js'
 import * as orm from 'drizzle-orm'
 
 import {
@@ -40,7 +40,7 @@ import { hubHasFriendJobs } from './friend-jobs.ts'
 import { isPeerMarker } from './mirror.ts'
 import { createLogger } from './logger.ts'
 import type { OpenCodeClient, OpencodeEndpoint } from './opencode-server.ts'
-import { logPrompt, prompt, runInSession, type Sender } from './prompt.ts'
+import { arrived, logPrompt, prompt, runInSession, type Sender } from './prompt.ts'
 import { boundChannel } from './bound-channels.ts'
 import { replaceProjectChannel } from './project.ts'
 import { discordMessageId, formatEcho, formatEchoReply } from './queue.ts'
@@ -599,6 +599,13 @@ async function agentAndModel(
   return { model, agent: selected?.agent }
 }
 
+async function threadLeft(bot: Bot, messageId: string): Promise<PublicThreadChannel | null> {
+  const thread = await bot.discord.channels.fetch(messageId).catch(() => null)
+  if (thread?.type !== ChannelType.PublicThread || thread.ownerId !== bot.discord.user?.id) return null
+  const bound = await bot.db.query.thread_sessions.findFirst({ where: { thread_id: messageId } }).catch(() => true)
+  return bound ? null : (thread as PublicThreadChannel)
+}
+
 export async function startSession(
   bot: Bot,
   {
@@ -674,13 +681,22 @@ export async function startSession(
   const threadName = explicitName ?? (useWorktree ? slug : words.replace(/\s+/g, ' ').slice(0, 80) || 'Kimaki session')
   const followers = [...new Set([author.id, ...members])].filter((id) => id !== bot.discord.user?.id)
 
+  const bound = startMessageId ? bot.store.getState().roots[startMessageId] : undefined
+  if (bound && startMessageId === messageId && route.kind === 'steer') {
+    const there = await arrived(bot, { sessionId: bound, messageId })
+    const sent = there === null
+      ? await prompt(bot, { sessionId: bound, threadId: messageId, threadName, author, messageId, files: requestedFiles, voiceNote, sender, text: route.text, delivery: 'steer' })
+      : there
+    return sent instanceof Error ? sent : { threadId: messageId, sessionId: bound }
+  }
+
   // The thread shows in Discord while the checkout, plugin, agent and model are resolved.
   const creating = (async () => {
     const channel = await textChannel(bot, channelId)
     if (channel instanceof Error) return channel
     const thread = await channel.threads
       .create({ name: threadName, autoArchiveDuration: 1440, ...(startMessageId && { startMessage: startMessageId }) })
-      .catch((cause) => new DiscordError({ operation: 'create thread', cause }))
+      .catch(async (cause) => (startMessageId && (await threadLeft(bot, startMessageId))) || new DiscordError({ operation: 'create thread', cause }))
     if (thread instanceof Error) return thread
     // Discord only adds the thread creator (the bot); users must be added to see it in the sidebar.
     // Not awaited: the session does not need them, and each add is a Discord round trip.
@@ -750,8 +766,8 @@ export async function startSession(
   })
   if (instructions instanceof Error) return instructions
 
-  const bound = await bindThread(bot, { threadId: thread.id, sessionId: session.id, channelId, directory, isNew: true })
-  if (bound instanceof Error) return bound
+  const binding = await bindThread(bot, { threadId: thread.id, sessionId: session.id, channelId, directory, isNew: true })
+  if (binding instanceof Error) return binding
   await recordPromptLinks(bot, { sessionId: session.id, text, senderSessionId: sender?.sessionId, parentSessionId })
   if (!run) {
     const ready = checkout ? [`Worktree ready: \`${directory}\``, `Branch: \`${checkout.branch ?? 'detached'}\``] : []

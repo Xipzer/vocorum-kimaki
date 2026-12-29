@@ -5,10 +5,11 @@ import { isCoordinatorChannel, rootSession, type Bot } from './bot.ts'
 import type { InteractionRoutes } from './interaction-context.ts'
 import { LENT_FEATURE } from './lent-models.ts'
 import { createLogger } from './logger.ts'
+import { firstId } from './merged-prompt.ts'
 import { cancelQueuedPrompt } from './prompt.ts'
 import { STILL } from './queue-lines.ts'
-import { changeQueue, resubmission } from './queue-plan.ts'
-import { discordMessageId, waitingItems, type PendingInput } from './queue.ts'
+import { changeQueue, findSent, resubmission } from './queue-plan.ts'
+import { discordMessageId, sentSince, waitingItems, type PendingInput } from './queue.ts'
 import { oc } from './bot.ts'
 import { syncCopies } from './discord-copy.ts'
 import { accountFeatures } from './account-usage.ts'
@@ -35,8 +36,10 @@ const logger = createLogger('QUEUES')
 
 export const QUEUE_ACTION_PREFIX = 'queue:'
 const FLUSH_MS = 300
+const KEPT_MS = 10_000, KEPT_LOOK_MS = 1_000
 const SLEEP_POLL_MS = 15_000
 const KEEP = 500
+const HOUR_MS = 60 * 60_000, DAY_MS = 24 * HOUR_MS
 
 export type QueueFrom = { kind: 'person'; userId: string; name: string } | { kind: 'agent' | 'routine' | 'button'; name: string; thread?: string; machine?: string }
 export type QueuePart = { id: string; messageId?: string; from?: QueueFrom; text?: string; queuedAt: number }
@@ -49,7 +52,7 @@ type Report = { seq: number; items: QueueItem[]; left: Left[]; sleep: Sleep; mer
 
 export function itemIdOf(inboxID: string): string {
   const message = inboxID.match(/^msg_discord_(\d{17,20})(?![0-9a-f-])/)
-  return message ? `m${message[1]}` : inboxID.replace(/_f\d+$/, '').slice(0, 64)
+  return message ? `m${message[1]}` : firstId(inboxID).slice(0, 64)
 }
 
 const clip = (s: string, n: number) => {
@@ -88,6 +91,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
   const forks = new Map<string, Map<string, QueueItem>>()
   const undelivered = new Map<string, Map<string, QueueItem & { messageId: string }>>()
   const moving = new Map<string, number>()
+  const kept = new Map<string, number>()
   const timers = new Map<string, NodeJS.Timeout>()
   let sleeps = new Map<string, Sleep>()
 
@@ -184,6 +188,14 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
   async function reportThread(threadId: string) {
     if (moving.has(threadId)) return true
     if (folding(threadId).length) return true
+    const unsaid = () => {
+      const listed = new Set(listOf(threadId).map((item) => item.id))
+      return [...sent.get(threadId)?.items.keys() ?? []].filter((id) => !listed.has(id) && !outcomes.has(id) && !merging.has(id))
+    }
+    const comes = () => unsaid().some((id) => Date.now() - (kept.get(id) ?? 0) < KEPT_MS) && (changed(threadId, KEPT_LOOK_MS), true)
+    if (comes()) return true
+    if (unsaid().length) await recheck(threadId)
+    if (moving.has(threadId) || folding(threadId).length || comes()) return true
     const report = reportOf(threadId)
     const body = JSON.stringify({ items: report.items, sleep: report.sleep, merge_auto: report.merge_auto ?? false })
     if (report.left.length === 0 && sent.get(threadId)?.body === body) return true
@@ -301,30 +313,36 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     return true
   }
 
-  async function recheck() {
+  async function recheck(only?: string) {
     const b = bot
     if (!b || !on) return
-    const waiting = new Map<string, string>(chosen)
-    for (const [threadId, report] of sent) for (const item of report.items.values()) if (item.messageId) waiting.set(item.messageId, threadId)
+    const waiting = new Map<string, Set<string>>()
+    const add = (threadId: string, id: string) => waiting.set(threadId, (waiting.get(threadId) ?? new Set()).add(id))
+    for (const [messageId, threadId] of chosen) add(threadId, `m${messageId}`)
+    for (const [threadId, report] of sent) for (const id of report.items.keys()) add(threadId, id)
     const { roots, threads } = b.store.getState()
-    for (const [messageId, threadId] of waiting) {
-      const id = `m${messageId}`
-      const sessionID = roots[threadId]
-      if (!sessionID || outcomes.has(id) || waitingItems(threads[threadId] ?? { inbox: [] }).some((item) => item.messageId === messageId)) continue
-      const found = await oc(b, 'session.message.get', (client) => client.session.message.get({ sessionID, messageID: `msg_discord_${messageId}` }))
-      if (found instanceof Error) continue
-      bounded(outcomes, id, { outcome: 'delivered', thread: threadId })
-      mergedInto.delete(id)
-      logger.log(`message ${messageId} in thread ${threadId} was delivered while the stream to OpenCode was down`)
-      changed(threadId)
-    }
-    for (const threadId of sent.keys()) for (const id of folding(threadId)) {
+    for (const [threadId, ids] of waiting) {
+      if (only && threadId !== only) continue
       const sessionID = roots[threadId]
       if (!sessionID) continue
-      const found = await oc(b, 'session.message.get', (client) => client.session.message.get({ sessionID, messageID: id }))
+      const listed = new Set(waitingItems(threads[threadId] ?? { inbox: [] }).map((item) => itemIdOf(item.inboxID)))
+      const open = [...new Set([...ids].filter((id) => !outcomes.has(id) && !listed.has(id)).concat(folding(threadId)))]
+        .flatMap((id) => { const prompt = /^m\d/.test(id) ? `msg_discord_${id.slice(1)}` : id; return prompt.startsWith('msg_') ? [{ id, prompt }] : [] })
+      if (open.length === 0) continue
+      const came = [...ids].map((id) => sentSince(id.slice(1)) ?? (sent.get(threadId)?.items.get(id)?.queuedAt ?? 0) - HOUR_MS)
+      const since = Math.max(Math.min(...came), Date.now() - DAY_MS)
+      const at = Date.now()
+      const found = await findSent(b, sessionID, open.map(({ prompt }) => prompt), since)
       if (found instanceof Error) continue
-      bounded(outcomes, id, { outcome: 'delivered', thread: threadId })
-      changed(threadId)
+      for (const { id, prompt } of open) {
+        const by = found.get(prompt)
+        if (by?.waits) bounded(kept, id, at)
+        if (!by || by.waits) continue
+        bounded(outcomes, id, { outcome: 'delivered', thread: threadId })
+        if (firstId(by.id) === prompt) mergedInto.delete(id)
+        logger.log(`message ${id} in thread ${threadId} was delivered while the stream to OpenCode was down`)
+        changed(threadId)
+      }
     }
   }
 
@@ -335,6 +353,7 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     if (event.type === 'session.inbox.delivery.changed' && event.data.delivery !== 'steer') return
     const thread = bot?.store.getState().sessionThreads[event.data.sessionID] ?? null
     const id = itemIdOf(event.data.inboxID)
+    if (event.type === 'session.inbox.cancelled' && event.created <= (kept.get(id) ?? 0)) return
     bounded(outcomes, id, { outcome: event.type === 'session.inbox.cancelled' && !merging.has(id) ? 'removed' : 'delivered', thread })
     if (event.type === 'session.inbox.delivered') mergedInto.delete(id)
     if (thread) changed(thread)
@@ -364,12 +383,17 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     try {
       return await task()
     } finally {
+      const sessionID = bot?.store.getState().roots[threadId]
+      const at = Date.now()
+      const held = bot && sessionID ? await oc(bot, 'session.inbox.list', (client) => client.session.inbox.list({ sessionID })) : []
+      const ids = held instanceof Error ? waitingItems(bot?.store.getState().threads[threadId] ?? { inbox: [] }).map((item) => item.inboxID) : held.map((item) => item.id)
+      for (const id of ids.map(itemIdOf)) {
+        if (outcomes.get(id)?.outcome === 'removed') outcomes.delete(id)
+        if (!(held instanceof Error)) bounded(kept, id, at)
+      }
       const others = moving.get(threadId)! - 1
       if (others > 0) moving.set(threadId, others)
       else moving.delete(threadId)
-      for (const p of waitingItems(bot?.store.getState().threads[threadId] ?? { inbox: [] })) {
-        if (outcomes.get(itemIdOf(p.inboxID))?.outcome === 'removed') outcomes.delete(itemIdOf(p.inboxID))
-      }
       changed(threadId)
     }
   }
@@ -482,6 +506,10 @@ export function createHubQueues({ hubUrl }: { hubUrl: string | null }) {
     chose(threadId: string, messageId: string) {
       if (!on) return
       bounded(chosen, messageId, threadId)
+    },
+    cameBack(threadId: string, messageId: string) {
+      outcomes.delete(`m${messageId}`)
+      if (on) bounded(chosen, messageId, threadId)
     },
     forking(threadId: string, messageId: string) {
       if (!on) return

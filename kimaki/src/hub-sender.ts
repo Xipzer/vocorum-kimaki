@@ -44,6 +44,7 @@ export function createHubSender() {
         schedule(key, lane)
         return
       }
+      if (!lane.failures) lane.warnAfter = Math.max(lane.warnAfter, Date.now() + 10_000)
       if (Date.now() >= lane.warnAfter) {
         logger.warn(`hub ${key}: waiting for acknowledgement`)
         lane.warnAfter = Date.now() + 60_000
